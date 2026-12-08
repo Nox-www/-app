@@ -1,17 +1,18 @@
 /**
  * src/features/core-study/ZhToEnFlashcardView.tsx
  * --------------------------------------------------------
- * 日系文具感「汉→英」正反等大翻转闪卡（米白纸感 + 薄荷绿/深绿点缀 + 纯线条图标）：
- *   - 正反严格等大（固定统一卡片容器，绝不因背面内容撑高跳动）
- *   - 正面：大字号极简居中展示精简中文释义与词性
- *   - 背面：仅展示英文拼写 + 线条发音钮 + 音标 + 最少 1 行补充信息（音节/词根或简义）
- *   - 点击「放大卡片」线条图标（maximize-2）：弹出完整大卡片，展示来源原句、AI 妙记、i+1 例句与追问
+ * Parro v3.02 日系文具感双向 3D 旋转闪卡（中文模式：看中文想英文；英文模式：看英文想中文）：
+ *   - 统一连续 3D 角度共享值 angle（以手机屏幕水平朝上为基准，12点=朝上，3点=右侧）：
+ *       · 点击卡片右侧：始终顺时针 +180° 翻转（右缘压入，12→3→6）
+ *       · 点击卡片左侧：始终逆时针 -180° 翻转（左缘压入，12→9→6）
+ *       · 切换「中文/英文」模式：顺时针 +180° 翻转到对应语言面
+ *       · 点击「洗牌」：顺时针完整旋转 360° 一圈，翻转中切换为洗牌后的第 1 个单词并直接展示中文面
+ *   - 正反严格等大（固定 376px 舞台，绝不因背面内容撑高跳动）
+ *   - 英文模式下英文面严格隐藏中文释义，防止透题
  */
 
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
-  Animated,
-  Easing,
   Modal,
   Pressable,
   ScrollView,
@@ -19,11 +20,18 @@ import {
   Text,
   View,
 } from 'react-native';
+import Animated, {
+  Easing,
+  useAnimatedStyle,
+  useSharedValue,
+  withTiming,
+} from 'react-native-reanimated';
 
 import { LineIcon } from '@core/components/LineIcon';
 import type { UserProficiencyProfile, Word } from '@core/contracts/types';
 import { SlotRenderer } from '@core/plugin-system/SlotRenderer';
 import { fontSize, radius, spacing, type AppTheme } from '@core/theme/theme';
+import { hapticSelection } from '@core/ui';
 import { conciseWordMeanings } from '@core/utils/conciseMeaning';
 
 import { useStudyPrefsStore } from './studyPrefs';
@@ -35,7 +43,10 @@ import {
 } from './studyHelpers';
 import type { FeedbackMap, SessionWordItem, StudyFeedback } from './types';
 
+export type FlashcardFrontMode = 'zh' | 'en';
+
 const FLIP_DURATION_MS = 380;
+const SHUFFLE_SPIN_MS = 600;
 const CARD_OUT_MS = 140;
 const CARD_IN_MS = 190;
 
@@ -47,11 +58,20 @@ const ABSOLUTE_FILL = {
   bottom: 0,
 } as const;
 
+function isZhFacingAngle(deg: number): boolean {
+  const mod = ((Math.round(deg) % 360) + 360) % 360;
+  return mod < 90 || mod >= 270;
+}
+
 export interface ZhToEnFlashcardViewProps {
   theme: AppTheme;
   items: SessionWordItem[];
   feedbackById: FeedbackMap;
   profile: UserProficiencyProfile;
+  cardMode?: FlashcardFrontMode;
+  modeSwitchSeq?: number;
+  shuffleSeq?: number;
+  hideProgressBar?: boolean;
   onSpeak: (word: Word) => void;
   onFeedback: (item: SessionWordItem, feedback: StudyFeedback) => void;
   onOpenDetail: (item: SessionWordItem) => void;
@@ -62,54 +82,140 @@ export function ZhToEnFlashcardView({
   items,
   feedbackById,
   profile,
+  cardMode = 'zh',
+  modeSwitchSeq = 0,
+  shuffleSeq = 0,
+  hideProgressBar = false,
   onSpeak,
   onFeedback,
   onOpenDetail,
 }: ZhToEnFlashcardViewProps) {
   const autoSpeakOnFlip = useStudyPrefsStore((state) => state.autoSpeakOnFlip);
 
+  const [displayItems, setDisplayItems] = useState<SessionWordItem[]>(items);
   const [index, setIndex] = useState(0);
-  const [isFlipped, setIsFlipped] = useState(false);
+  const [visibleSide, setVisibleSide] = useState<'zh' | 'en'>(cardMode);
   const [expandedOpen, setExpandedOpen] = useState(false);
 
-  const flip = useRef(new Animated.Value(0)).current;
-  const cardOpacity = useRef(new Animated.Value(1)).current;
-  const cardSlide = useRef(new Animated.Value(0)).current;
-  const advancingRef = useRef(false);
+  // 连续角度（度）：偶数×180° = 中文面朝上，奇数×180° = 英文面朝上
+  const initialAngle = cardMode === 'en' ? 180 : 0;
+  const angle = useSharedValue(initialAngle);
+  const angleRef = useRef(initialAngle);
+  const cardOpacity = useSharedValue(1);
+  const cardSlide = useSharedValue(0);
 
-  const current: SessionWordItem | null = index >= 0 && index < items.length ? items[index] : null;
+  const advancingRef = useRef(false);
+  const prevShuffleSeqRef = useRef(shuffleSeq);
+  const prevModeSwitchSeqRef = useRef(modeSwitchSeq);
+  const itemsRef = useRef(items);
+  itemsRef.current = items;
+  const handledShuffleItemsRef = useRef<SessionWordItem[] | null>(null);
+
+  const swapTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const advanceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
-    setIndex(0);
-    setIsFlipped(false);
-    setExpandedOpen(false);
-    flip.setValue(0);
-    cardOpacity.setValue(1);
-    cardSlide.setValue(0);
-    advancingRef.current = false;
-  }, [items, flip, cardOpacity, cardSlide]);
+    return () => {
+      if (swapTimerRef.current) clearTimeout(swapTimerRef.current);
+      if (advanceTimerRef.current) clearTimeout(advanceTimerRef.current);
+    };
+  }, []);
 
-  const flipTo = useCallback(
-    (next: boolean) => {
-      setIsFlipped(next);
-      Animated.timing(flip, {
-        toValue: next ? 1 : 0,
+  // 响应「洗牌」：顺时针 360° 旋转一圈，并在旋转背面瞬间换入洗牌后第一个单词，最终稳定落于中文面
+  useEffect(() => {
+    if (shuffleSeq === prevShuffleSeqRef.current) return;
+    prevShuffleSeqRef.current = shuffleSeq;
+    handledShuffleItemsRef.current = itemsRef.current;
+    if (swapTimerRef.current) clearTimeout(swapTimerRef.current);
+    setExpandedOpen(false);
+    advancingRef.current = false;
+
+    const currentlyZh = isZhFacingAngle(angleRef.current);
+    // 顺时针旋转：若当前为中文面，转整圈 +360°；若当前在英文面，顺时针 +540° 落回中文面
+    const delta = currentlyZh ? 360 : 540;
+    const duration = currentlyZh ? SHUFFLE_SPIN_MS : SHUFFLE_SPIN_MS + 100;
+    const target = angleRef.current + delta;
+    angleRef.current = target;
+    setVisibleSide('zh');
+
+    angle.value = withTiming(target, {
+      duration,
+      easing: Easing.inOut(Easing.cubic),
+    });
+
+    // 卡片转至背对用户时悄然换入洗牌后的新词表第 1 词
+    swapTimerRef.current = setTimeout(() => {
+      setDisplayItems(itemsRef.current);
+      setIndex(0);
+    }, Math.round(duration * 0.42));
+  }, [shuffleSeq, angle]);
+
+  // 响应「中文 ↔ 英文」模式切换：始终顺时针 +180° 旋转切到目标语言面
+  useEffect(() => {
+    if (modeSwitchSeq === prevModeSwitchSeqRef.current) return;
+    prevModeSwitchSeqRef.current = modeSwitchSeq;
+    setExpandedOpen(false);
+
+    const currentlyZh = isZhFacingAngle(angleRef.current);
+    const wantZh = cardMode === 'zh';
+    // 目标面与当前可见面不同 -> 顺时针 +180°；若恰好已在目标面 -> 顺时针 +360° 保持目标面朝上
+    const delta = currentlyZh !== wantZh ? 180 : 360;
+    const target = angleRef.current + delta;
+    angleRef.current = target;
+    setVisibleSide(cardMode);
+
+    angle.value = withTiming(target, {
+      duration: delta === 180 ? FLIP_DURATION_MS : SHUFFLE_SPIN_MS,
+      easing: Easing.inOut(Easing.cubic),
+    });
+
+    if (cardMode === 'en' && autoSpeakOnFlip) {
+      const curr = displayItems[index];
+      if (curr) onSpeak(curr.word);
+    }
+  }, [modeSwitchSeq, cardMode, angle, autoSpeakOnFlip, displayItems, index, onSpeak]);
+
+  // 切换单元/词表（非洗牌触发）时直接同步
+  useEffect(() => {
+    if (handledShuffleItemsRef.current === items) return;
+    setDisplayItems(items);
+    setIndex(0);
+    setExpandedOpen(false);
+    const resetAngle = cardMode === 'en' ? 180 : 0;
+    angleRef.current = resetAngle;
+    angle.value = resetAngle;
+    setVisibleSide(cardMode);
+    cardOpacity.value = 1;
+    cardSlide.value = 0;
+    advancingRef.current = false;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [items]);
+
+  const current: SessionWordItem | null =
+    index >= 0 && index < displayItems.length ? displayItems[index] : null;
+
+  // 点击左侧 = 始终逆时针 (-180°)，点击右侧 = 始终顺时针 (+180°)
+  const handleSidePress = useCallback(
+    (side: 'left' | 'right') => {
+      if (current === null) return;
+      hapticSelection();
+      const delta = side === 'right' ? 180 : -180;
+      const target = angleRef.current + delta;
+      angleRef.current = target;
+      const nextSide: 'zh' | 'en' = isZhFacingAngle(target) ? 'zh' : 'en';
+      setVisibleSide(nextSide);
+
+      angle.value = withTiming(target, {
         duration: FLIP_DURATION_MS,
         easing: Easing.inOut(Easing.cubic),
-        useNativeDriver: true,
-      }).start();
-    },
-    [flip]
-  );
+      });
 
-  const handleCardPress = useCallback(() => {
-    if (current === null) return;
-    const next = !isFlipped;
-    flipTo(next);
-    if (next && autoSpeakOnFlip) {
-      onSpeak(current.word);
-    }
-  }, [current, isFlipped, flipTo, autoSpeakOnFlip, onSpeak]);
+      if (nextSide === 'en' && autoSpeakOnFlip) {
+        onSpeak(current.word);
+      }
+    },
+    [current, angle, autoSpeakOnFlip, onSpeak]
+  );
 
   const handleFeedback = useCallback(
     (feedback: StudyFeedback) => {
@@ -119,59 +225,84 @@ export function ZhToEnFlashcardView({
       onFeedback(current, feedback);
 
       const direction = feedback === 'unfamiliar' || feedback === 'fuzzy' ? -1 : 1;
-      Animated.parallel([
-        Animated.timing(cardOpacity, {
-          toValue: 0,
-          duration: CARD_OUT_MS,
-          useNativeDriver: true,
-        }),
-        Animated.timing(cardSlide, {
-          toValue: direction * 40,
-          duration: CARD_OUT_MS,
-          useNativeDriver: true,
-        }),
-      ]).start(() => {
-        flip.setValue(0);
-        setIsFlipped(false);
-        setIndex((prev) => prev + 1);
-        cardSlide.setValue(-direction * 24);
-        Animated.parallel([
-          Animated.timing(cardOpacity, {
-            toValue: 1,
-            duration: CARD_IN_MS,
-            useNativeDriver: true,
-          }),
-          Animated.timing(cardSlide, {
-            toValue: 0,
-            duration: CARD_IN_MS,
-            easing: Easing.out(Easing.cubic),
-            useNativeDriver: true,
-          }),
-        ]).start(() => {
-          advancingRef.current = false;
+      cardOpacity.value = withTiming(0, { duration: CARD_OUT_MS });
+      cardSlide.value = withTiming(direction * 40, { duration: CARD_OUT_MS });
+
+      if (advanceTimerRef.current) clearTimeout(advanceTimerRef.current);
+      advanceTimerRef.current = setTimeout(() => {
+        const nextIdx = index + 1;
+        const resetAngle = cardMode === 'en' ? 180 : 0;
+        angleRef.current = resetAngle;
+        angle.value = resetAngle;
+        setVisibleSide(cardMode);
+        setIndex(nextIdx);
+
+        cardSlide.value = -direction * 24;
+        cardOpacity.value = withTiming(1, { duration: CARD_IN_MS });
+        cardSlide.value = withTiming(0, {
+          duration: CARD_IN_MS,
+          easing: Easing.out(Easing.cubic),
         });
-      });
+
+        if (cardMode === 'en' && autoSpeakOnFlip) {
+          const nextItem = displayItems[nextIdx];
+          if (nextItem) onSpeak(nextItem.word);
+        }
+
+        advanceTimerRef.current = setTimeout(() => {
+          advancingRef.current = false;
+        }, CARD_IN_MS);
+      }, CARD_OUT_MS);
     },
-    [current, onFeedback, cardOpacity, cardSlide, flip]
+    [
+      current,
+      onFeedback,
+      cardOpacity,
+      cardSlide,
+      index,
+      cardMode,
+      angle,
+      autoSpeakOnFlip,
+      displayItems,
+      onSpeak,
+    ]
   );
 
-  const frontRotateY = flip.interpolate({
-    inputRange: [0, 1],
-    outputRange: ['0deg', '180deg'],
-  });
-  const backRotateY = flip.interpolate({
-    inputRange: [0, 1],
-    outputRange: ['180deg', '360deg'],
+  const stageAnimStyle = useAnimatedStyle(() => ({
+    opacity: cardOpacity.value,
+    transform: [{ translateX: cardSlide.value }],
+  }));
+
+  const zhFaceAnimStyle = useAnimatedStyle(() => {
+    const rad = (angle.value * Math.PI) / 180;
+    return {
+      transform: [{ perspective: 1200 }, { rotateY: `${angle.value}deg` }],
+      opacity: Math.cos(rad) >= 0 ? 1 : 0,
+    };
   });
 
-  const total = items.length;
+  const enFaceAnimStyle = useAnimatedStyle(() => {
+    const deg = angle.value + 180;
+    const rad = (deg * Math.PI) / 180;
+    return {
+      transform: [{ perspective: 1200 }, { rotateY: `${deg}deg` }],
+      opacity: Math.cos(rad) >= 0 ? 1 : 0,
+    };
+  });
+
+  const total = displayItems.length;
   const doneCount = total > 0 ? Math.min(index, total) : 0;
   const progressPercent = total > 0 ? Math.round((doneCount / total) * 100) : 0;
 
   if (current === null) {
     return (
       <View style={styles.container}>
-        <View style={[styles.doneCard, { backgroundColor: theme.card, borderColor: theme.cardBorder }]}>
+        <View
+          style={[
+            styles.doneCard,
+            { backgroundColor: theme.card, borderColor: theme.cardBorder },
+          ]}
+        >
           <View style={[styles.doneIconCircle, { backgroundColor: theme.accentSoft }]}>
             <LineIcon name="check" size={26} color={theme.accent} />
           </View>
@@ -180,7 +311,7 @@ export function ZhToEnFlashcardView({
           </Text>
           <Text style={[styles.doneHint, { color: theme.textSecondary }]}>
             {total === 0
-              ? '去学习计划切换词书，或在我的内容里添加明日额外单词。'
+              ? '去词书计划切换词书，或在我的内容里添加明日额外单词。'
               : `共 ${total} 词已记录反馈，复习节奏已同步更新。`}
           </Text>
         </View>
@@ -198,53 +329,68 @@ export function ZhToEnFlashcardView({
     current.extra !== null && current.extra.contextSentence !== undefined
       ? current.extra.contextSentence
       : null;
-  const currentFeedback = feedbackById[current.key];
+  const currentFeedback = feedbackById[current.word.id] ?? feedbackById[current.key];
 
-  // 背面仅保留最少 1 行核心补充信息，保证正反卡片大小 100% 一致
-  const minimalBackSupplement =
-    current.word.rootAffix && current.word.rootAffix.trim().length > 0
-      ? current.word.rootAffix.trim()
+  // 中文模式下英文（反面）展示最少 1 行补充；英文模式下英文（正面）不展示中文防止透题
+  const minimalEnSupplement =
+    cardMode === 'zh'
+      ? current.word.rootAffix && current.word.rootAffix.trim().length > 0
+        ? current.word.rootAffix.trim()
+        : syllables
+          ? `音节 · ${syllables}`
+          : frontMeanings.map((m) => (m.pos ? `${m.pos} ${m.zh}` : m.zh)).join('；')
       : syllables
         ? `音节 · ${syllables}`
-        : frontMeanings.map((m) => (m.pos ? `${m.pos} ${m.zh}` : m.zh)).join('；');
+        : '';
 
   return (
     <View style={styles.container}>
-      {/* 顶部极简进度条 */}
-      <View style={styles.progressRow}>
-        <View style={[styles.progressTrack, { backgroundColor: theme.sunken }]}>
-          <View
-            style={[
-              styles.progressFill,
-              { backgroundColor: theme.accent, width: `${progressPercent}%` },
-            ]}
-          />
+      {!hideProgressBar && (
+        <View style={styles.progressRow}>
+          <View style={[styles.progressTrack, { backgroundColor: theme.sunken }]}>
+            <View
+              style={[
+                styles.progressFill,
+                { backgroundColor: theme.accent, width: `${progressPercent}%` },
+              ]}
+            />
+          </View>
+          <Text style={[styles.progressText, { color: theme.textTertiary }]}>
+            {Math.min(index + 1, total)} / {total}
+          </Text>
         </View>
-        <Text style={[styles.progressText, { color: theme.textTertiary }]}>
-          {Math.min(index + 1, total)} / {total}
-        </Text>
-      </View>
+      )}
 
       {/* 居中固定比例卡片舞台：正反两面严格保持 100% 等大 */}
       <View style={styles.stageWrap}>
-        <Animated.View
-          style={[
-            styles.stage,
-            { opacity: cardOpacity, transform: [{ translateX: cardSlide }] },
-          ]}
-        >
-          {/* ================= 正面：极简中文释义 ================= */}
+        <Animated.View style={[styles.stage, stageAnimStyle]}>
+          {/* ================= 中文面（angle = 偶数×180°） ================= */}
           <Animated.View
-            pointerEvents={isFlipped ? 'none' : 'auto'}
+            pointerEvents={visibleSide === 'zh' ? 'auto' : 'none'}
             style={[
               styles.face,
               { backgroundColor: theme.card, borderColor: theme.cardBorder },
-              { transform: [{ perspective: 1200 }, { rotateY: frontRotateY }] },
+              zhFaceAnimStyle,
             ]}
           >
-            <Pressable style={styles.faceInner} onPress={handleCardPress}>
-              <View style={styles.faceTop}>
+            {/* 底层左右分半点击区：左侧逆时针 -180° | 右侧顺时针 +180° */}
+            <View style={styles.splitTapUnderlay}>
+              <Pressable
+                accessibilityLabel="逆时针翻转卡片"
+                style={styles.splitHalf}
+                onPress={() => handleSidePress('left')}
+              />
+              <Pressable
+                accessibilityLabel="顺时针翻转卡片"
+                style={styles.splitHalf}
+                onPress={() => handleSidePress('right')}
+              />
+            </View>
+
+            <View style={styles.faceInner} pointerEvents="box-none">
+              <View style={styles.faceTop} pointerEvents="box-none">
                 <View
+                  pointerEvents="none"
                   style={[
                     styles.sourceBadge,
                     {
@@ -269,12 +415,27 @@ export function ZhToEnFlashcardView({
                     {sourceLabel(current)}
                   </Text>
                 </View>
-                {currentFeedback !== undefined ? (
-                  <Text style={[styles.markedTag, { color: theme.textTertiary }]}>已标记</Text>
+
+                {cardMode === 'en' ? (
+                  <Pressable
+                    accessibilityLabel="放大卡片查看完整解析"
+                    hitSlop={10}
+                    style={[styles.expandPillBtn, { backgroundColor: theme.sunken }]}
+                    onPress={() => setExpandedOpen(true)}
+                  >
+                    <LineIcon name="maximize-2" size={13} color={theme.accent} />
+                    <Text style={{ color: theme.accent, fontSize: 12, fontWeight: '600' }}>
+                      放大详情
+                    </Text>
+                  </Pressable>
+                ) : currentFeedback !== undefined ? (
+                  <Text pointerEvents="none" style={[styles.markedTag, { color: theme.textTertiary }]}>
+                    已标记
+                  </Text>
                 ) : null}
               </View>
 
-              <View style={styles.centerBlock}>
+              <View style={styles.centerBlock} pointerEvents="none">
                 {frontMeanings.length === 0 ? (
                   <Text style={[styles.frontMeaning, { color: theme.textPrimary }]}>暂无释义</Text>
                 ) : (
@@ -296,48 +457,86 @@ export function ZhToEnFlashcardView({
                 )}
               </View>
 
-              <View style={styles.bottomHintRow}>
-                <LineIcon name="rotate-cw" size={13} color={theme.textTertiary} />
-                <Text style={[styles.flipHint, { color: theme.textTertiary }]}>
-                  轻点翻转查看英文
-                </Text>
-              </View>
-            </Pressable>
+              {cardMode === 'en' ? (
+                <Pressable
+                  style={styles.bottomHintRow}
+                  hitSlop={8}
+                  onPress={() => setExpandedOpen(true)}
+                >
+                  <LineIcon name="maximize-2" size={13} color={theme.accent} />
+                  <Text style={[styles.flipHint, { color: theme.accent, fontWeight: '600' }]}>
+                    点击放大卡片查看 AI 妙记与例句
+                  </Text>
+                </Pressable>
+              ) : (
+                <View style={styles.bottomHintRow} pointerEvents="none">
+                  <LineIcon name="rotate-ccw" size={12} color={theme.textTertiary} />
+                  <Text style={[styles.flipHint, { color: theme.textTertiary }]}>
+                    点左逆转 · 点右顺转
+                  </Text>
+                  <LineIcon name="rotate-cw" size={12} color={theme.textTertiary} />
+                </View>
+              )}
+            </View>
           </Animated.View>
 
-          {/* ================= 反面：英文 + 音标 + 最少 1 行补充 + 放大详情钮 ================= */}
+          {/* ================= 英文面（angle = 奇数×180°） ================= */}
           <Animated.View
-            pointerEvents={isFlipped ? 'auto' : 'none'}
+            pointerEvents={visibleSide === 'en' ? 'auto' : 'none'}
             style={[
               styles.face,
               { backgroundColor: theme.card, borderColor: theme.cardBorder },
-              { transform: [{ perspective: 1200 }, { rotateY: backRotateY }] },
+              enFaceAnimStyle,
             ]}
           >
-            <Pressable style={styles.faceInner} onPress={handleCardPress}>
-              <View style={styles.faceTop}>
-                <View style={[styles.sourceBadge, { backgroundColor: theme.accentSoft }]}>
+            {/* 底层左右分半点击区：左侧逆时针 -180° | 右侧顺时针 +180° */}
+            <View style={styles.splitTapUnderlay}>
+              <Pressable
+                accessibilityLabel="逆时针翻转卡片"
+                style={styles.splitHalf}
+                onPress={() => handleSidePress('left')}
+              />
+              <Pressable
+                accessibilityLabel="顺时针翻转卡片"
+                style={styles.splitHalf}
+                onPress={() => handleSidePress('right')}
+              />
+            </View>
+
+            <View style={styles.faceInner} pointerEvents="box-none">
+              <View style={styles.faceTop} pointerEvents="box-none">
+                <View
+                  pointerEvents="none"
+                  style={[styles.sourceBadge, { backgroundColor: theme.accentSoft }]}
+                >
                   <Text style={[styles.sourceTag, { color: theme.accent }]}>
                     {sourceLabel(current)}
                   </Text>
                 </View>
 
-                <Pressable
-                  accessibilityLabel="放大卡片查看完整解析"
-                  hitSlop={10}
-                  style={[styles.expandPillBtn, { backgroundColor: theme.sunken }]}
-                  onPress={() => setExpandedOpen(true)}
-                >
-                  <LineIcon name="maximize-2" size={13} color={theme.accent} />
-                  <Text style={{ color: theme.accent, fontSize: 12, fontWeight: '600' }}>
-                    放大详情
+                {cardMode === 'zh' ? (
+                  <Pressable
+                    accessibilityLabel="放大卡片查看完整解析"
+                    hitSlop={10}
+                    style={[styles.expandPillBtn, { backgroundColor: theme.sunken }]}
+                    onPress={() => setExpandedOpen(true)}
+                  >
+                    <LineIcon name="maximize-2" size={13} color={theme.accent} />
+                    <Text style={{ color: theme.accent, fontSize: 12, fontWeight: '600' }}>
+                      放大详情
+                    </Text>
+                  </Pressable>
+                ) : currentFeedback !== undefined ? (
+                  <Text pointerEvents="none" style={[styles.markedTag, { color: theme.textTertiary }]}>
+                    已标记
                   </Text>
-                </Pressable>
+                ) : null}
               </View>
 
-              <View style={styles.centerBlock}>
-                <View style={styles.backTitleRow}>
+              <View style={styles.centerBlock} pointerEvents="box-none">
+                <View style={styles.backTitleRow} pointerEvents="box-none">
                   <Text
+                    pointerEvents="none"
                     style={[styles.backSpelling, { color: theme.textPrimary }]}
                     numberOfLines={1}
                     adjustsFontSizeToFit
@@ -354,40 +553,55 @@ export function ZhToEnFlashcardView({
                 </View>
 
                 {(usPhonetic || ukPhonetic) && (
-                  <Text style={[styles.phoneticLine, { color: theme.textSecondary }]}>
+                  <Text pointerEvents="none" style={[styles.phoneticLine, { color: theme.textSecondary }]}>
                     {[usPhonetic ? `美 ${usPhonetic}` : '', ukPhonetic ? `英 ${ukPhonetic}` : '']
                       .filter(Boolean)
                       .join('  ·  ')}
                   </Text>
                 )}
 
-                {/* 最少补充信息胶囊（严格单行，保证正反尺寸 100% 一致） */}
-                {minimalBackSupplement.length > 0 && (
+                {minimalEnSupplement.length > 0 && (
                   <Pressable
                     style={[styles.minimalSupplementPill, { backgroundColor: theme.highlightYellow }]}
-                    onPress={() => setExpandedOpen(true)}
+                    onPress={() => {
+                      if (cardMode === 'zh') setExpandedOpen(true);
+                    }}
                   >
                     <Text
-                      style={{ color: theme.highlightYellowText, fontSize: 13, fontWeight: '500' }}
+                      style={{
+                        color: theme.highlightYellowText,
+                        fontSize: 13,
+                        fontWeight: '500',
+                      }}
                       numberOfLines={1}
                     >
-                      {minimalBackSupplement}
+                      {minimalEnSupplement}
                     </Text>
                   </Pressable>
                 )}
               </View>
 
-              <Pressable
-                style={styles.bottomHintRow}
-                hitSlop={8}
-                onPress={() => setExpandedOpen(true)}
-              >
-                <LineIcon name="maximize-2" size={13} color={theme.accent} />
-                <Text style={[styles.flipHint, { color: theme.accent, fontWeight: '600' }]}>
-                  点击放大卡片查看 AI 妙记与例句
-                </Text>
-              </Pressable>
-            </Pressable>
+              {cardMode === 'zh' ? (
+                <Pressable
+                  style={styles.bottomHintRow}
+                  hitSlop={8}
+                  onPress={() => setExpandedOpen(true)}
+                >
+                  <LineIcon name="maximize-2" size={13} color={theme.accent} />
+                  <Text style={[styles.flipHint, { color: theme.accent, fontWeight: '600' }]}>
+                    点击放大卡片查看 AI 妙记与例句
+                  </Text>
+                </Pressable>
+              ) : (
+                <View style={styles.bottomHintRow} pointerEvents="none">
+                  <LineIcon name="rotate-ccw" size={12} color={theme.textTertiary} />
+                  <Text style={[styles.flipHint, { color: theme.textTertiary }]}>
+                    点左逆转 · 点右顺转
+                  </Text>
+                  <LineIcon name="rotate-cw" size={12} color={theme.textTertiary} />
+                </View>
+              )}
+            </View>
           </Animated.View>
         </Animated.View>
       </View>
@@ -470,7 +684,6 @@ export function ZhToEnFlashcardView({
               contentContainerStyle={styles.expandedScroll}
               showsVerticalScrollIndicator={false}
             >
-              {/* 完整简明释义 */}
               <View style={[styles.infoPanel, { backgroundColor: theme.sunken }]}>
                 {frontMeanings.map((m, idx) => (
                   <Text key={idx} style={{ color: theme.textPrimary, fontSize: 15, lineHeight: 23 }}>
@@ -494,7 +707,14 @@ export function ZhToEnFlashcardView({
 
               {contextSentence !== null && (
                 <View style={[styles.infoPanel, { backgroundColor: theme.highlightYellow }]}>
-                  <Text style={{ color: theme.highlightYellowText, fontSize: 12, fontWeight: '700', marginBottom: 4 }}>
+                  <Text
+                    style={{
+                      color: theme.highlightYellowText,
+                      fontSize: 12,
+                      fontWeight: '700',
+                      marginBottom: 4,
+                    }}
+                  >
                     来源语境原句
                   </Text>
                   <Text style={{ color: theme.textPrimary, fontSize: 14, lineHeight: 21 }}>
@@ -503,7 +723,6 @@ export function ZhToEnFlashcardView({
                 </View>
               )}
 
-              {/* 完整 AI 妙记 / 搭配 / i+1 例句 / 继续追问 */}
               <SlotRenderer
                 name="wordDetail.bottomSection"
                 context={{ word: current.word, profile }}
@@ -565,6 +784,13 @@ const styles = StyleSheet.create({
     borderRadius: radius.xl,
     backfaceVisibility: 'hidden',
     overflow: 'hidden',
+  },
+  splitTapUnderlay: {
+    ...ABSOLUTE_FILL,
+    flexDirection: 'row',
+  },
+  splitHalf: {
+    flex: 1,
   },
   faceInner: {
     flex: 1,

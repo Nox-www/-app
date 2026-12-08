@@ -662,7 +662,6 @@ export default function MainWordListScreen() {
                 >
                   {activeUnit?.shortLabel ?? 'List 1'}
                 </Text>
-                {open ? <LineIcon name="x" size={14} color={theme.onMint} /> : null}
               </Pressable>
             )}
           />

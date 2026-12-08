@@ -71,9 +71,11 @@ interface AnchorRect {
 /** 方向性自然平滑滑入容器（无弹性过冲、无放大缩小） */
 function DirectionalSlide({
   direction,
+  fullWidth = false,
   children,
 }: {
   direction: ExpandDirection;
+  fullWidth?: boolean;
   children: React.ReactNode;
 }) {
   const progress = useSharedValue(0);
@@ -105,14 +107,17 @@ function DirectionalSlide({
         transform: [{ translateY: (1 - p) * 14 }],
       };
     }
-    // down
     return {
       opacity: p,
       transform: [{ translateY: (1 - p) * -10 }],
     };
   });
 
-  return <Animated.View style={animatedStyle}>{children}</Animated.View>;
+  return (
+    <Animated.View style={[fullWidth ? { width: '100%', flex: 1 } : null, animatedStyle]}>
+      {children}
+    </Animated.View>
+  );
 }
 
 export function CapsuleExpand({
@@ -124,7 +129,7 @@ export function CapsuleExpand({
   renderTrigger,
   onOpenChange,
   closeOnSelect = true,
-  gap = 6,
+  gap = 10,
 }: CapsuleExpandProps) {
   const theme = useAppTheme();
   const portal = usePortal();
@@ -367,18 +372,24 @@ export function CapsuleExpand({
             {
               top: topY - 8,
               right: rightEdge,
-              maxWidth: maxAvailableW,
+              width: maxAvailableW,
               height: capsuleHeight + 16,
               justifyContent: 'flex-end',
               overflow: 'hidden',
             },
           ]}
         >
-          <DirectionalSlide direction="left">
+          <DirectionalSlide direction="left" fullWidth>
             <ScrollView
               horizontal
+              nestedScrollEnabled
+              bounces={false}
               showsHorizontalScrollIndicator={false}
-              contentContainerStyle={[styles.horizontalRow, { gap, paddingVertical: 8 }]}
+              style={{ width: '100%' }}
+              contentContainerStyle={[
+                styles.horizontalRow,
+                { gap: 6, paddingVertical: 8, flexGrow: 1, justifyContent: 'flex-end' },
+              ]}
             >
               {options.map(renderPill)}
             </ScrollView>
@@ -386,7 +397,7 @@ export function CapsuleExpand({
         </View>
       );
     } else {
-      // direction === 'right'：从触发器右边缘裁剪区内由左向右平滑滑出
+      // direction === 'right'：严格限定视口 width=maxAvailableW，横向超出即可顺滑左右滑动
       const leftEdge = rect.x + rect.width + gap;
       const maxAvailableW = Math.max(80, screen.width - leftEdge - 16);
 
@@ -398,17 +409,20 @@ export function CapsuleExpand({
             {
               top: topY - 8,
               left: leftEdge,
-              maxWidth: maxAvailableW,
+              width: maxAvailableW,
               height: capsuleHeight + 16,
               overflow: 'hidden',
             },
           ]}
         >
-          <DirectionalSlide direction="right">
+          <DirectionalSlide direction="right" fullWidth>
             <ScrollView
               horizontal
+              nestedScrollEnabled
+              bounces={false}
               showsHorizontalScrollIndicator={false}
-              contentContainerStyle={[styles.horizontalRow, { gap, paddingVertical: 8 }]}
+              style={{ width: '100%' }}
+              contentContainerStyle={[styles.horizontalRow, { gap: 6, paddingVertical: 8 }]}
             >
               {options.map(renderPill)}
             </ScrollView>

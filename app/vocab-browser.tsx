@@ -39,7 +39,7 @@ export default function VocabBrowserScreen() {
 
   useEffect(() => {
     let alive = true;
-    void listWords(12000, 0)
+    void listWords(25000, 0)
       .then((loaded) => {
         if (!alive) return;
         const sorted = loaded.slice().sort((a, b) =>

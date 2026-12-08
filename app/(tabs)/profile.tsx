@@ -51,11 +51,12 @@ function formatRelativeSync(ts: number): string {
 }
 
 /**
- * 纯 RN 双半圆精准进度圆环（零 SVG 依赖，全端 100% 清晰一致）：
- *   - 底环：在当前主题色相上叠加柔和中性灰层，既一眼明显又完全融入背景
- *   - 进度弧：取当前主题更深一度的强调色，清晰克制不跳脱
+ * 纯 RN 双半圆精准进度圆环（从 12 点钟方向逆时针积累，百分比与弧度 1:1 严格精准对齐）：
+ *   - 0% → 50%：填充左半圆（12点 → 9点 → 6点，逆时针）
+ *   - 50% → 100%：左半圆满格 + 填充右半圆（6点 → 3点 → 12点，逆时针）
+ *   - 底环：在当前主题色相上叠加柔和中性灰层；进度弧：取当前主题更深一度强调色
  */
-function AdaptiveProgressRing({ pct }: { pct: number }) {
+function AdaptiveProgressRing({ pct, label }: { pct: number; label: string }) {
   const theme = useAppTheme();
   const size = 58;
   const stroke = 6;
@@ -63,10 +64,19 @@ function AdaptiveProgressRing({ pct }: { pct: number }) {
   const clamped = Math.max(0, Math.min(100, pct));
 
   const trackColor = hslToHex(theme.hue, 18, theme.mode === 'dark' ? 28 : 83);
-  const arcColor = hslToHex(theme.hue, theme.mode === 'dark' ? 62 : 52, theme.mode === 'dark' ? 74 : 40);
+  const arcColor = hslToHex(
+    theme.hue,
+    theme.mode === 'dark' ? 62 : 52,
+    theme.mode === 'dark' ? 74 : 40
+  );
 
-  const rightDeg = clamped <= 50 ? -180 + (clamped / 50) * 180 : 0;
-  const leftDeg = clamped <= 50 ? -180 : -180 + ((clamped - 50) / 50) * 180;
+  // 0~50% 逆时针扫过左半圆：borderTop+borderRight 在 +45deg 时位于右半圆(12->6)，递减角度逆时针进入左半圆
+  const leftSweepDeg = (Math.min(clamped, 50) / 50) * 180;
+  const leftRotate = 45 - leftSweepDeg;
+
+  // 50~100% 逆时针扫过右半圆：borderBottom+borderLeft 在 +45deg 时位于左半圆(6->12)，递减角度逆时针进入右半圆
+  const rightSweepDeg = clamped > 50 ? ((clamped - 50) / 50) * 180 : 0;
+  const rightRotate = 45 - rightSweepDeg;
 
   return (
     <View style={{ width: size, height: size, alignItems: 'center', justifyContent: 'center' }}>
@@ -82,36 +92,8 @@ function AdaptiveProgressRing({ pct }: { pct: number }) {
         }}
       />
 
-      {/* 右半圆裁剪区（0% ~ 50%） */}
-      <View
-        style={{
-          position: 'absolute',
-          top: 0,
-          right: 0,
-          width: half,
-          height: size,
-          overflow: 'hidden',
-        }}
-      >
-        <View
-          style={{
-            position: 'absolute',
-            top: 0,
-            right: 0,
-            width: size,
-            height: size,
-            borderRadius: half,
-            borderWidth: stroke,
-            borderColor: 'transparent',
-            borderTopColor: clamped > 0 ? arcColor : 'transparent',
-            borderRightColor: clamped > 0 ? arcColor : 'transparent',
-            transform: [{ rotate: `${rightDeg - 45}deg` }],
-          }}
-        />
-      </View>
-
-      {/* 左半圆裁剪区（50% ~ 100%） */}
-      {clamped > 50 && (
+      {/* 左半圆裁剪区（0% → 50%，12 点钟逆时针到 6 点钟） */}
+      {clamped > 0 && (
         <View
           style={{
             position: 'absolute',
@@ -132,16 +114,46 @@ function AdaptiveProgressRing({ pct }: { pct: number }) {
               borderRadius: half,
               borderWidth: stroke,
               borderColor: 'transparent',
-              borderBottomColor: arcColor,
-              borderLeftColor: arcColor,
-              transform: [{ rotate: `${leftDeg - 45}deg` }],
+              borderTopColor: arcColor,
+              borderRightColor: arcColor,
+              transform: [{ rotate: `${leftRotate}deg` }],
             }}
           />
         </View>
       )}
 
-      {/* 圆环中心迷你百分比 */}
-      <Text style={{ color: arcColor, fontSize: 12, fontWeight: '800' }}>{clamped}%</Text>
+      {/* 右半圆裁剪区（50% → 100%，6 点钟逆时针到 12 点钟） */}
+      {clamped > 50 && (
+        <View
+          style={{
+            position: 'absolute',
+            top: 0,
+            right: 0,
+            width: half,
+            height: size,
+            overflow: 'hidden',
+          }}
+        >
+          <View
+            style={{
+              position: 'absolute',
+              top: 0,
+              right: 0,
+              width: size,
+              height: size,
+              borderRadius: half,
+              borderWidth: stroke,
+              borderColor: 'transparent',
+              borderBottomColor: arcColor,
+              borderLeftColor: arcColor,
+              transform: [{ rotate: `${rightRotate}deg` }],
+            }}
+          />
+        </View>
+      )}
+
+      {/* 圆环中心精准百分比 */}
+      <Text style={{ color: arcColor, fontSize: 11, fontWeight: '800' }}>{label}</Text>
     </View>
   );
 }
@@ -295,10 +307,16 @@ export default function ParroProfileScreen() {
     }, [])
   );
 
-  const progressPct =
+  const rawPct =
     targetVocabGoal.count > 0
-      ? Math.min(100, Math.round((learnedCount / targetVocabGoal.count) * 100))
+      ? Math.min(100, (learnedCount / targetVocabGoal.count) * 100)
       : 0;
+  const pctLabel =
+    rawPct === 0
+      ? '0%'
+      : rawPct < 1
+        ? `${rawPct.toFixed(1)}%`
+        : `${Math.round(rawPct)}%`;
 
   const handleSyncPress = async () => {
     hapticSelection();
@@ -319,10 +337,10 @@ export default function ParroProfileScreen() {
         {/* 顶部进度卡：自适应进度圆环 + 进度 XX% */}
         <Card style={styles.heroCard}>
           <View style={styles.heroTop}>
-            <AdaptiveProgressRing pct={progressPct} />
+            <AdaptiveProgressRing pct={rawPct} label={pctLabel} />
             <View style={{ flex: 1 }}>
               <Text style={[styles.brandName, { color: theme.textPrimary }]}>
-                进度 {progressPct}%
+                进度 {pctLabel}
               </Text>
               <Text style={{ color: theme.textSecondary, fontSize: 13, marginTop: 3 }}>
                 {targetVocabGoal.label} · 已学 {learnedCount} / {targetVocabGoal.count} 词

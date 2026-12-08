@@ -46,7 +46,11 @@ export {
   type UseStudySessionOptions,
 } from './useStudySession';
 export { ListMaskView, type ListMaskViewProps } from './ListMaskView';
-export { ZhToEnFlashcardView, type ZhToEnFlashcardViewProps } from './ZhToEnFlashcardView';
+export {
+  ZhToEnFlashcardView,
+  type FlashcardFrontMode,
+  type ZhToEnFlashcardViewProps,
+} from './ZhToEnFlashcardView';
 export { WordLongPressSheet, type WordLongPressSheetProps } from './WordLongPressSheet';
 export {
   StudyPrefsSettingsSection,

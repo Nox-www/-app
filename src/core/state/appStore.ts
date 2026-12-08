@@ -49,9 +49,10 @@ import cet4CoreBook from '../../../assets/wordbooks/cet4_core.json';
 import cet6CoreBook from '../../../assets/wordbooks/cet6_core.json';
 import kaoyanCoreBook from '../../../assets/wordbooks/kaoyan_core.json';
 import essentialBaseBook from '../../../assets/wordbooks/essential_base.json';
+import ielts8000Book from '../../../assets/wordbooks/ielts_8000.json';
 
 const BUILTIN_SEED_VERSION_KEY = 'builtin_vocab_seed_version';
-const BUILTIN_SEED_VERSION = 'v2_concise_3046';
+const BUILTIN_SEED_VERSION = 'v3_ielts_10963';
 
 // ==========================================================
 // 设置模型与持久化
@@ -68,6 +69,7 @@ export const TARGET_VOCAB_PRESETS: readonly TargetVocabGoal[] = [
   { label: '英语4级', count: 4500 },
   { label: '英语6级', count: 6000 },
   { label: '考研英语', count: 5500 },
+  { label: '雅思词汇', count: 8000 },
 ] as const;
 
 export interface AppSettings {
@@ -229,15 +231,16 @@ export const useAppStore = create<AppStoreState>()((set, get) => ({
     initializePromise = (async () => {
       await initDatabase();
 
-      // 启动自动校验/升级全量内置精简词库（四级 / 六级 / 考研 / 基础日常全库共 3000+ 词，单事务极速批量写入）
+      // 启动自动校验/升级全量内置精简词库（四级 / 六级 / 考研 / 基础日常 / 雅思全库共 10,900+ 词，单事务极速批量写入）
       const seededVersion = await PluginKVStore.get<string>(CORE_PLUGIN_ID, BUILTIN_SEED_VERSION_KEY);
       const existingWordCount = await countWords();
-      if (seededVersion !== BUILTIN_SEED_VERSION || existingWordCount < 1000) {
+      if (seededVersion !== BUILTIN_SEED_VERSION || existingWordCount < 8000) {
         await seedBuiltinWordBooks([
-          essentialBaseBook,
-          kaoyanCoreBook,
-          cet6CoreBook,
           cet4CoreBook,
+          cet6CoreBook,
+          kaoyanCoreBook,
+          essentialBaseBook,
+          ielts8000Book,
         ]);
         await PluginKVStore.set(CORE_PLUGIN_ID, BUILTIN_SEED_VERSION_KEY, BUILTIN_SEED_VERSION);
       }

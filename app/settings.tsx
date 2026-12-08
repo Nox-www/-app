@@ -771,7 +771,7 @@ export default function ParroSettingsScreen() {
         </View>
 
         <Text style={[styles.versionFoot, { color: theme.textTertiary }]}>
-          Parro · 版本 v3.01 (3.0.1)
+          Parro · 版本 v3.02 (3.0.2)
         </Text>
       </ScrollView>
     </SafeAreaView>

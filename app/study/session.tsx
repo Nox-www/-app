@@ -1,13 +1,14 @@
 /**
  * app/study/session.tsx
  * --------------------------------------------------------
- * Parro v3.01 随机闪卡页：
- *   - 顶栏：细进度条 + 关闭 ×
- *   - 进度条下方功能栏：
- *       · 左下方：单元选择胶囊（初始显示主界面当前 `List X`），点击向右展开可横滑胶囊列表：
- *         目前已选/可用单元（倒序排列）+ 最右侧「全部已学」
- *       · 右下方：带卡牌图标的「洗牌」按钮，点击立即重新随机排列当前词表
- *   - 闪卡默认随机模式；做完一组后支持「下一组」、「再来一遍」、「错词交给 AI 教练」与「完成」
+ * Parro v3.02 双向 3D 旋转随机闪卡页：
+ *   - 顶栏：细进度条 + 计数 + 关闭 ×（已移除 List 下方重复进度条）
+ *   - 功能控制栏：
+ *       · 左：单元选择胶囊（初始显示主界面当前 `List X`），展开后仅包含「已学习的 List」（倒序）与最右侧「全部已学」
+ *       · 紧邻 List 右侧：「中文 | 英文」切换按钮（中文=看中文想英文；英文=看英文想中文；切换时卡片顺时针 180° 旋转）
+ *       · 右：带卡牌图标的「洗牌」按钮（点击后卡片顺时针 360° 旋转一圈，翻转后直接显示洗牌后第一个单词的中文）
+ *   - 卡片交互：点击右侧始终顺时针翻转，点击左侧始终逆时针翻转
+ *   - 做完一组支持「再来一遍」、「下一组」、「错词交给 AI 教练」与「完成」
  */
 
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
@@ -49,6 +50,7 @@ import {
   buildUserProficiencyProfile,
   useStudyPrefsStore,
   type FeedbackMap,
+  type FlashcardFrontMode,
   type SessionWordItem,
   type StudyFeedback,
 } from '@features/core-study';
@@ -85,6 +87,7 @@ export default function StudySessionScreen() {
       : null;
 
   const [bookLists, setBookLists] = useState<StudyList[]>([]);
+  const [learnedListIds, setLearnedListIds] = useState<Set<string>>(() => new Set());
   const [selectedUnitId, setSelectedUnitId] = useState<string>(initialListId ?? '');
   const [deckItems, setDeckItems] = useState<SessionWordItem[]>([]);
   const [feedbackById, setFeedbackById] = useState<FeedbackMap>({});
@@ -92,7 +95,12 @@ export default function StudySessionScreen() {
   const [finished, setFinished] = useState(false);
   const [profile, setProfile] = useState<UserProficiencyProfile>(DEFAULT_USER_PROFILE);
   const [toast, setToast] = useState<string | null>(null);
+
+  // 仅在切换单元时变更 deckKey；洗牌与模式切换通过独立序号驱动原卡片 3D 连续旋转动画
   const [deckKey, setDeckKey] = useState(0);
+  const [cardMode, setCardMode] = useState<FlashcardFrontMode>('zh');
+  const [modeSwitchSeq, setModeSwitchSeq] = useState(0);
+  const [shuffleSeq, setShuffleSeq] = useState(0);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -113,17 +121,41 @@ export default function StudySessionScreen() {
     };
   }, [hydratePrefs]);
 
-  // 加载当前词书全部 List（供单元倒序选择 + 下一组切换）
+  // 加载当前词书全部 List 以及已学习的 List 集合
   useEffect(() => {
     let alive = true;
     void (async () => {
-      const books = await listWordBooks();
+      const [books, allProg] = await Promise.all([listWordBooks(), listAllWordProgress()]);
       const activeBook = books.find((b) => b.id === settings.activeBookId) ?? books[0] ?? null;
       const lists = activeBook
         ? await listStudyListsByBook(activeBook.id)
         : await listAllStudyLists();
       if (!alive) return;
+
+      const learnedWordIdSet = new Set<string>();
+      for (const p of allProg) {
+        if (
+          p.colorTag !== 'unlearned' ||
+          p.totalReviewCount > 0 ||
+          (p.unfamiliarCount ?? 0) > 0
+        ) {
+          learnedWordIdSet.add(p.wordId);
+        }
+      }
+
+      const studiedIds = new Set<string>();
+      for (const list of lists) {
+        if (
+          Boolean(list.firstStudiedDate) ||
+          list.completedReviewStages.length > 0 ||
+          list.wordIds.some((wid) => learnedWordIdSet.has(wid))
+        ) {
+          studiedIds.add(list.id);
+        }
+      }
+
       setBookLists(lists);
+      setLearnedListIds(studiedIds);
       setSelectedUnitId((prev) => {
         if (prev === ALL_LEARNED_ID) return prev;
         if (prev && lists.some((l) => l.id === prev)) return prev;
@@ -159,9 +191,6 @@ export default function StudySessionScreen() {
           .map((p) => p.wordId);
         if (learnedIds.length > 0) {
           words = await getWordsByIds(learnedIds);
-        } else if (lists[0]) {
-          resolvedListId = lists[0].id;
-          words = await getWordsByIds(lists[0].wordIds);
         }
       } else {
         const target = lists.find((l) => l.id === unitId) ?? lists[0];
@@ -212,23 +241,20 @@ export default function StudySessionScreen() {
     return currentListIndex + 1 < bookLists.length ? bookLists[currentListIndex + 1] : null;
   }, [bookLists, currentListIndex, selectedUnitId]);
 
-  // 单元选择弹窗项：已选/可用单元倒序排列，最右侧固定为「全部已学」
+  // 展开后仅显示「已学习的 List」（倒序排列）+ 最右侧「全部已学」
   const unitPickerOptions = useMemo<CapsuleExpandOption[]>(() => {
-    const uptoIdx = Math.max(
-      currentListIndex >= 0 ? currentListIndex : 0,
-      Math.min(bookLists.length - 1, 7)
-    );
-    const slice = bookLists.slice(0, uptoIdx + 1);
-    const reversedOpts: CapsuleExpandOption[] = slice
-      .map((list, idx) => ({
+    const studiedOpts: CapsuleExpandOption[] = bookLists
+      .map((list, idx) => ({ list, idx }))
+      .filter(({ list }) => learnedListIds.has(list.id))
+      .reverse()
+      .map(({ list, idx }) => ({
         id: list.id,
         label: formatShortListLabel(list, idx),
         active: list.id === selectedUnitId,
         onPress: () => setSelectedUnitId(list.id),
-      }))
-      .reverse();
+      }));
 
-    reversedOpts.push({
+    studiedOpts.push({
       id: ALL_LEARNED_ID,
       label: '全部已学',
       active: selectedUnitId === ALL_LEARNED_ID,
@@ -236,18 +262,30 @@ export default function StudySessionScreen() {
       onPress: () => setSelectedUnitId(ALL_LEARNED_ID),
     });
 
-    return reversedOpts;
-  }, [bookLists, currentListIndex, selectedUnitId]);
+    return studiedOpts;
+  }, [bookLists, learnedListIds, selectedUnitId]);
 
-  // 手动洗牌按钮：重新随机排列当前词表并从头开始
+  // 切换「中文 / 英文」模式：卡片顺时针 180° 旋转
+  const handleSelectCardMode = useCallback(
+    (nextMode: FlashcardFrontMode) => {
+      if (nextMode === cardMode) return;
+      hapticSelection();
+      setCardMode(nextMode);
+      setModeSwitchSeq((n) => n + 1);
+    },
+    [cardMode]
+  );
+
+  // 洗牌按钮：卡片顺时针 360° 旋转一圈，翻转后直接展示洗牌后第 1 个单词的中文
   const handleReshuffle = useCallback(() => {
     if (deckItems.length === 0) return;
     hapticSelection();
     setDeckItems((prev) => fisherYatesShuffle(prev));
     setFeedbackById({});
     setFinished(false);
-    setDeckKey((k) => k + 1);
-    showToast('已重新随机洗牌');
+    setCardMode('zh');
+    setShuffleSeq((n) => n + 1);
+    showToast('已重新洗牌');
   }, [deckItems.length, showToast]);
 
   const handleRetryCurrent = useCallback(() => {
@@ -255,6 +293,7 @@ export default function StudySessionScreen() {
     setDeckItems((prev) => fisherYatesShuffle(prev));
     setFeedbackById({});
     setFinished(false);
+    setCardMode('zh');
     setDeckKey((k) => k + 1);
   }, []);
 
@@ -275,6 +314,15 @@ export default function StudySessionScreen() {
     async (item: SessionWordItem, feedback: StudyFeedback) => {
       const nextMap: FeedbackMap = { ...feedbackById, [item.word.id]: feedback };
       setFeedbackById(nextMap);
+
+      if (item.listId) {
+        setLearnedListIds((prev) => {
+          if (prev.has(item.listId!)) return prev;
+          const next = new Set(prev);
+          next.add(item.listId!);
+          return next;
+        });
+      }
 
       const curr = await getOrCreateWordProgress(item.word.id);
       const resultKind =
@@ -362,41 +410,88 @@ export default function StudySessionScreen() {
         </Pressable>
       </View>
 
-      {/* 进度条下方操作行：左下单元选择（倒序 + 最右全部已学，支持横向滚动） | 右下洗牌钮（带卡牌图标） */}
+      {/* 操作行：左 [List X ›] + [中文 | 英文]  |  右 [洗牌] */}
       <View style={styles.subControlBar}>
-        <CapsuleExpand
-          direction="right"
-          capsuleHeight={34}
-          options={unitPickerOptions}
-          renderTrigger={({ open, toggle }) => (
+        <View style={styles.leftControlGroup}>
+          <CapsuleExpand
+            direction="right"
+            capsuleHeight={34}
+            options={unitPickerOptions}
+            renderTrigger={({ open, toggle }) => (
+              <Pressable
+                hitSlop={4}
+                onPress={toggle}
+                style={[
+                  styles.unitPill,
+                  {
+                    backgroundColor: open ? theme.mint : theme.card,
+                    borderColor: open ? theme.accent : theme.cardBorder,
+                  },
+                ]}
+              >
+                <Text
+                  style={{
+                    color: open ? theme.onMint : theme.textPrimary,
+                    fontSize: 13,
+                    fontWeight: '700',
+                  }}
+                >
+                  {selectedUnitLabel}
+                </Text>
+                <LineIcon
+                  name={open ? 'chevron-left' : 'chevron-right'}
+                  size={14}
+                  color={open ? theme.onMint : theme.textSecondary}
+                />
+              </Pressable>
+            )}
+          />
+
+          {/* 紧邻 List 旁：「中文 / 英文」切换双胶囊 */}
+          <View
+            style={[
+              styles.langSegment,
+              { backgroundColor: theme.sunken, borderColor: theme.cardBorder },
+            ]}
+          >
             <Pressable
               hitSlop={4}
-              onPress={toggle}
+              onPress={() => handleSelectCardMode('zh')}
               style={[
-                styles.unitPill,
-                {
-                  backgroundColor: open ? theme.mint : theme.card,
-                  borderColor: open ? theme.accent : theme.cardBorder,
-                },
+                styles.langSegBtn,
+                cardMode === 'zh' && { backgroundColor: theme.mint },
               ]}
             >
               <Text
                 style={{
-                  color: open ? theme.onMint : theme.textPrimary,
-                  fontSize: 13,
-                  fontWeight: '700',
+                  color: cardMode === 'zh' ? theme.onMint : theme.textSecondary,
+                  fontSize: 12,
+                  fontWeight: cardMode === 'zh' ? '700' : '500',
                 }}
               >
-                {selectedUnitLabel}
+                中文
               </Text>
-              <LineIcon
-                name={open ? 'chevron-left' : 'chevron-right'}
-                size={14}
-                color={open ? theme.onMint : theme.textSecondary}
-              />
             </Pressable>
-          )}
-        />
+            <Pressable
+              hitSlop={4}
+              onPress={() => handleSelectCardMode('en')}
+              style={[
+                styles.langSegBtn,
+                cardMode === 'en' && { backgroundColor: theme.mint },
+              ]}
+            >
+              <Text
+                style={{
+                  color: cardMode === 'en' ? theme.onMint : theme.textSecondary,
+                  fontSize: 12,
+                  fontWeight: cardMode === 'en' ? '700' : '500',
+                }}
+              >
+                英文
+              </Text>
+            </Pressable>
+          </View>
+        </View>
 
         <Pressable
           hitSlop={4}
@@ -423,8 +518,8 @@ export default function StudySessionScreen() {
         <View style={styles.loadingWrap}>
           <EmptyState
             icon="layers"
-            title="当前单元暂无可复习单词"
-            description="请切换其他 List 单元，或先在首页背诵一组新词。"
+            title={selectedUnitId === ALL_LEARNED_ID ? '暂无已学单词' : '当前单元暂无可复习单词'}
+            description="请先在首页背诵并标记单词，已学单元会自动出现在上方列表。"
             actionLabel="返回首页"
             onAction={handleClose}
           />
@@ -486,6 +581,10 @@ export default function StudySessionScreen() {
           items={deckItems}
           feedbackById={feedbackById}
           profile={profile}
+          cardMode={cardMode}
+          modeSwitchSeq={modeSwitchSeq}
+          shuffleSeq={shuffleSeq}
+          hideProgressBar
           onSpeak={handleSpeak}
           onFeedback={(item, fb) => void handleFeedback(item, fb)}
           onOpenDetail={handleOpenDetail}
@@ -532,6 +631,13 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
+    gap: 8,
+  },
+  leftControlGroup: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    flexShrink: 1,
   },
   unitPill: {
     height: 34,
@@ -541,6 +647,22 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 5,
+  },
+  langSegment: {
+    height: 34,
+    padding: 3,
+    borderRadius: radius.pill,
+    borderWidth: StyleSheet.hairlineWidth,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 2,
+  },
+  langSegBtn: {
+    height: 28,
+    paddingHorizontal: 11,
+    borderRadius: radius.pill,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   shufflePill: {
     height: 34,
