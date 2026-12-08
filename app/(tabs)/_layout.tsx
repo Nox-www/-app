@@ -1,15 +1,14 @@
 /**
  * app/(tabs)/_layout.tsx
  * --------------------------------------------------------
- * Parro V3.2 悬浮胶囊 TabBar（4 项：背词 / 精听 / AI 教练 / 我的）：
- *   - 选中态严格使用浅马卡龙底 theme.mint + 深墨字 theme.onMint（§1.1 粉质轻表面）
- *   - 浅色使用柔光阴影 floatingShadow(theme)，深色关闭阴影改用 1px cardBorder
- *   - 切换 Tab 触发轻触感反馈并自动关闭任意已展开的 CapsuleExpand 浮层
+ * Parro V3.2 悬浮胶囊 TabBar（修复 Expo SDK 58 createStandardBottomTabNavigator 跳转接口）：
+ *   - Expo SDK 58 Tabs 的 tabBar 回调传入 { state, emitter, navigateToTab, insets }（无旧版 navigation）
+ *   - 切换 Tab 调用 navigateToTab(route.key)，并兼容 router.navigate 兜底，确保四页 100% 可点击切换
  */
 
 import React from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
-import { Tabs } from 'expo-router';
+import { Tabs, useRouter } from 'expo-router';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { LineIcon, type LineIconName } from '@core/components/LineIcon';
@@ -17,15 +16,23 @@ import { useAppTheme } from '@core/state/appStore';
 import { floatingShadow, radius } from '@core/theme/theme';
 import { hapticSelection, usePortal } from '@core/ui';
 
-interface BottomTabBarProps {
-  state: { index: number; routes: { key: string; name: string }[] };
-  navigation: {
+interface Sdk58TabBarProps {
+  state: { index: number; routes: Array<{ key: string; name: string }> };
+  navigateToTab?: (routeKey: string) => void;
+  navigation?: {
+    emit?: (e: {
+      type: 'tabPress';
+      target: string;
+      canPreventDefault: true;
+    }) => { defaultPrevented: boolean };
+    navigate?: (name: string) => void;
+  };
+  emitter?: {
     emit: (e: {
       type: 'tabPress';
       target: string;
       canPreventDefault: true;
     }) => { defaultPrevented: boolean };
-    navigate: (name: string) => void;
   };
 }
 
@@ -36,10 +43,16 @@ const TAB_META: Record<string, { label: string; icon: LineIconName }> = {
   profile: { label: '我的', icon: 'user' },
 };
 
-function ParroFloatingTabBar({ state, navigation }: BottomTabBarProps) {
+function ParroFloatingTabBar({
+  state,
+  navigateToTab,
+  navigation,
+  emitter,
+}: Sdk58TabBarProps) {
   const theme = useAppTheme();
   const insets = useSafeAreaInsets();
   const portal = usePortal();
+  const router = useRouter();
 
   return (
     <View
@@ -62,18 +75,28 @@ function ParroFloatingTabBar({ state, navigation }: BottomTabBarProps) {
           const meta = TAB_META[route.name];
           if (!meta) return null;
           const focused = state.index === index;
+
           const onPress = () => {
             portal.closeAllExpands();
             hapticSelection();
-            const event = navigation.emit({
-              type: 'tabPress',
-              target: route.key,
-              canPreventDefault: true,
-            });
+
+            const event = emitter
+              ? emitter.emit({ type: 'tabPress', target: route.key, canPreventDefault: true })
+              : navigation?.emit
+                ? navigation.emit({ type: 'tabPress', target: route.key, canPreventDefault: true })
+                : { defaultPrevented: false };
+
             if (!focused && !event.defaultPrevented) {
-              navigation.navigate(route.name);
+              if (typeof navigateToTab === 'function') {
+                navigateToTab(route.key);
+              } else if (typeof navigation?.navigate === 'function') {
+                navigation.navigate(route.name);
+              } else {
+                router.navigate(route.name === 'index' ? '/(tabs)' : (`/(tabs)/${route.name}` as any));
+              }
             }
           };
+
           return (
             <Pressable
               key={route.key}
@@ -110,7 +133,7 @@ export default function TabsLayout() {
   const theme = useAppTheme();
   return (
     <Tabs
-      tabBar={(props) => <ParroFloatingTabBar {...(props as unknown as BottomTabBarProps)} />}
+      tabBar={(props) => <ParroFloatingTabBar {...(props as unknown as Sdk58TabBarProps)} />}
       screenOptions={{
         headerShown: false,
         animation: 'shift',
@@ -121,7 +144,6 @@ export default function TabsLayout() {
       <Tabs.Screen name="listen" options={{ title: '精听' }} />
       <Tabs.Screen name="coach" options={{ title: 'AI 教练' }} />
       <Tabs.Screen name="profile" options={{ title: '我的' }} />
-      <Tabs.Screen name="books" options={{ href: null, title: '词书与学习计划' }} />
     </Tabs>
   );
 }

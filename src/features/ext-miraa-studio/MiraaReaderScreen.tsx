@@ -492,8 +492,8 @@ export function MiraaReaderScreen({ studio, onAttachText }: MiraaReaderScreenPro
         </Text>
 
         <CapsuleExpand
-          direction="left"
-          capsuleHeight={34}
+          direction="down"
+          dropdownWidth={126}
           options={captionOptions}
           renderTrigger={({ open, toggle }) => (
             <Pressable

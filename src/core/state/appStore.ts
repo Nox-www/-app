@@ -59,6 +59,17 @@ const BUILTIN_SEED_VERSION = 'v2_concise_3046';
 
 export type PreferredStudyMode = Extract<PracticeMode, 'list_mask' | 'zh_to_en_flashcard'>;
 
+export interface TargetVocabGoal {
+  label: string;
+  count: number;
+}
+
+export const TARGET_VOCAB_PRESETS: readonly TargetVocabGoal[] = [
+  { label: '英语4级', count: 4500 },
+  { label: '英语6级', count: 6000 },
+  { label: '考研英语', count: 5500 },
+] as const;
+
 export interface AppSettings {
   themeMode: ThemeMode;
   themeSeed: ThemeSeed;
@@ -69,7 +80,9 @@ export interface AppSettings {
   preferredStudyMode: PreferredStudyMode;
   reminderEnabled: boolean;
   reminderTime: string;
+  reminderTimes: string[];
   hasCompletedOnboarding: boolean;
+  targetVocabGoal: TargetVocabGoal;
 }
 
 const SETTINGS_KV_KEY = 'app_settings';
@@ -84,7 +97,9 @@ const DEFAULT_SETTINGS: AppSettings = {
   preferredStudyMode: 'list_mask',
   reminderEnabled: false,
   reminderTime: '21:00',
+  reminderTimes: ['21:00'],
   hasCompletedOnboarding: true,
+  targetVocabGoal: { label: '英语4级', count: 4500 },
 };
 
 function sanitizeThemeSeed(raw: Partial<ThemeSeed> | undefined): ThemeSeed {
@@ -123,7 +138,21 @@ function sanitizeSettings(raw: Partial<AppSettings> | null): AppSettings {
     typeof raw.reminderTime === 'string' && /^\d{2}:\d{2}$/.test(raw.reminderTime)
       ? raw.reminderTime
       : DEFAULT_SETTINGS.reminderTime;
+  const rawTimes = Array.isArray(raw.reminderTimes)
+    ? raw.reminderTimes.filter((t): t is string => typeof t === 'string' && /^\d{2}:\d{2}$/.test(t))
+    : [];
+  const reminderTimes = rawTimes.length > 0 ? Array.from(new Set(rawTimes)).sort() : [reminderTime];
   const hasCompletedOnboarding = raw.hasCompletedOnboarding !== false;
+  const rawGoal = raw.targetVocabGoal;
+  const targetVocabGoal: TargetVocabGoal =
+    rawGoal &&
+    typeof rawGoal === 'object' &&
+    typeof rawGoal.label === 'string' &&
+    rawGoal.label.trim().length > 0 &&
+    typeof rawGoal.count === 'number' &&
+    rawGoal.count >= 500
+      ? { label: rawGoal.label.trim(), count: Math.round(rawGoal.count) }
+      : { ...DEFAULT_SETTINGS.targetVocabGoal };
   return {
     themeMode,
     themeSeed,
@@ -134,7 +163,9 @@ function sanitizeSettings(raw: Partial<AppSettings> | null): AppSettings {
     preferredStudyMode,
     reminderEnabled,
     reminderTime,
+    reminderTimes,
     hasCompletedOnboarding,
+    targetVocabGoal,
   };
 }
 
@@ -173,6 +204,8 @@ interface AppStoreState {
   setActiveBookId: (bookId: string | null) => void;
   setPreferredStudyMode: (mode: PreferredStudyMode) => void;
   setReminder: (enabled: boolean, time?: string) => void;
+  setReminderTimes: (times: string[]) => void;
+  setTargetVocabGoal: (goal: TargetVocabGoal) => void;
   completeOnboarding: () => void;
 }
 
@@ -352,11 +385,37 @@ export const useAppStore = create<AppStoreState>()((set, get) => ({
 
   setReminder: (reminderEnabled, time) => {
     const prev = get().settings;
+    const nextTimes =
+      time && /^\d{2}:\d{2}$/.test(time)
+        ? Array.from(new Set([...prev.reminderTimes, time])).sort()
+        : prev.reminderTimes;
     const settings: AppSettings = {
       ...prev,
       reminderEnabled,
-      reminderTime: time ?? prev.reminderTime,
+      reminderTime: time ?? nextTimes[0] ?? prev.reminderTime,
+      reminderTimes: nextTimes,
     };
+    set({ settings });
+    persistSettings(settings);
+  },
+
+  setReminderTimes: (times) => {
+    const prev = get().settings;
+    const cleaned = Array.from(
+      new Set(times.filter((t) => /^\d{2}:\d{2}$/.test(t)))
+    ).sort();
+    const finalTimes = cleaned.length > 0 ? cleaned : ['21:00'];
+    const settings: AppSettings = {
+      ...prev,
+      reminderTimes: finalTimes,
+      reminderTime: finalTimes[0],
+    };
+    set({ settings });
+    persistSettings(settings);
+  },
+
+  setTargetVocabGoal: (targetVocabGoal) => {
+    const settings = { ...get().settings, targetVocabGoal };
     set({ settings });
     persistSettings(settings);
   },

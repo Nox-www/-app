@@ -1,14 +1,14 @@
 /**
  * app/(tabs)/index.tsx
  * --------------------------------------------------------
- * Parro V3.2 背词首页（严格遵循 design_system.md §3.2、§4.2、§5.1）：
- *   - 紧凑顶栏（固定高 44px）：左侧轻量进度 `Today · 38/60`，右侧 `[12月9日 ⌄]` 向左浮层弹出近 7 天等高胶囊
- *   - 细进度条（4px）+ peach 连续打卡标记（纯展示）
- *   - 高密度单词列表（60px/行，首屏 8~10 行；单行互斥侧滑：左滑不熟+1 / 右滑掌握；长按开全 App 唯一统一查词卡）
- *   - 底部单元控制栏（严格锁死高 52px，零高度跳动）：
- *       · [List 1] 向右浮层弹出 3 颗独立 36px 胶囊：(闪卡) (测验) (遮单词)
- *       · [»] 向右浮层弹出今日其余单元独立 36px 胶囊：(1天后 L6) (2天后 L5) (加餐)
- *       · 右侧 `完成打卡` 按钮（浮层展开时平滑淡出避让，收起后淡入）
+ * Parro V3.2 背词首页：
+ *   - 右上角日期胶囊 [12月9日 ⌄]：箭头朝下 -> 向下平滑展开可滚动日期选择弹窗
+ *   - 左下角 [List 1] + [»]：
+ *       · [List 1] 从左向右平滑滑出 (闪卡) (测验) (遮单词)
+ *       · [»] 从左向右平滑滑出，仅展示当天的单词列表（今日新学 + 今日待复习 + 今日加餐）
+ *   - 单词行左右滑交互：
+ *       · 向左滑过 1/3 标「熟」直接滑出列表并重新排列
+ *       · 向右轻滑露出原有「标记-1 | 编辑 | 生词」，右滑超过 1/3 自动标「不熟 +1」
  */
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -37,9 +37,10 @@ import { addDaysToDateKey, todayDateKey } from '@core/scheduler/EbbinghausSchedu
 import { useAppStore, useAppTheme } from '@core/state/appStore';
 import {
   resetUnfamiliarSessionCooldowns,
+  tryConsumeUnfamiliarIncrement,
   useUserContentStore,
 } from '@core/state/userContentStore';
-import { radius, spacing } from '@core/theme/theme';
+import { radius } from '@core/theme/theme';
 import {
   CapsuleExpand,
   EmptyState,
@@ -77,12 +78,6 @@ function formatDatePill(dateKey: string): string {
   const parts = dateKey.split('-');
   if (parts.length !== 3) return dateKey;
   return `${Number.parseInt(parts[1], 10)}月${Number.parseInt(parts[2], 10)}日`;
-}
-
-function formatDayShort(dateKey: string): string {
-  const parts = dateKey.split('-');
-  if (parts.length !== 3) return dateKey;
-  return `${Number.parseInt(parts[2], 10)}日`;
 }
 
 export default function MainWordListScreen() {
@@ -153,7 +148,6 @@ export default function MainWordListScreen() {
       const activeBook =
         books.find((b) => b.id === settings.activeBookId) ?? books[0] ?? null;
 
-      // 估算连续学习天数（按有打卡/复习记录的日期数）
       const activeDays = new Set<string>();
       for (const p of allProg) {
         if (p.lastStudiedAt > 0) {
@@ -170,12 +164,13 @@ export default function MainWordListScreen() {
       const nextUnits: DayUnit[] = [];
       const currentDayIdx = Math.max(0, dayOffset);
 
+      // 仅放入当天（selected day）的单词列表：当日新学 + 当日待复习 + 当日加餐
       if (currentDayIdx < allLists.length) {
         const list = allLists[currentDayIdx];
         const short = formatShortListLabel(list, currentDayIdx);
         nextUnits.push({
           id: `new_${list.id}`,
-          label: short,
+          label: `${short} (新学)`,
           shortLabel: short,
           tag: '新学',
           list,
@@ -191,7 +186,7 @@ export default function MainWordListScreen() {
           const short = formatShortListLabel(list, sourceIdx);
           nextUnits.push({
             id: `rev_${list.id}_s${stage}`,
-            label: `${offset}天后 ${short.replace(' ', '')}`,
+            label: `${short} (${offset}天后)`,
             shortLabel: short,
             tag: '复习',
             list,
@@ -255,10 +250,13 @@ export default function MainWordListScreen() {
       listProgressByWordIds(activeUnit.wordIds),
     ]);
     const byId = new Map(loadedWords.map((w) => [w.id, w]));
+    // 过滤已标记为「熟」的单词，保持待背列表清爽重排
     const ordered: Word[] = [];
     for (const id of activeUnit.wordIds) {
       const w = byId.get(id);
-      if (w) ordered.push(w);
+      if (w && progMap[id]?.colorTag !== 'mastered_green') {
+        ordered.push(w);
+      }
     }
     setWords(ordered);
     setProgressMap(progMap);
@@ -279,19 +277,18 @@ export default function MainWordListScreen() {
   const revealedCount = useMemo(() => {
     let n = 0;
     for (const w of words) {
-      if (revealedIds[w.id] || progressMap[w.id]?.colorTag === 'mastered_green') {
-        n += 1;
-      }
+      if (revealedIds[w.id]) n += 1;
     }
     return n;
-  }, [progressMap, revealedIds, words]);
+  }, [revealedIds, words]);
 
   const totalCount = words.length;
   const remainingCount = Math.max(0, totalCount - revealedCount);
-  const progressPct = totalCount > 0 ? Math.min(100, Math.round((revealedCount / totalCount) * 100)) : 0;
+  const progressPct =
+    totalCount > 0 ? Math.min(100, Math.round((revealedCount / totalCount) * 100)) : 100;
   const isCurrentChecked = activeUnit ? Boolean(checkedUnitIds[activeUnit.id]) : false;
 
-  // ---------- 单词行唯一交互（§5.2） ----------
+  // ---------- 单词行交互 ----------
 
   const handleRevealOnly = useCallback(
     (wordId: string) => {
@@ -306,10 +303,17 @@ export default function MainWordListScreen() {
   );
 
   const handleWordTap = useCallback(
-    (word: Word) => {
+    async (word: Word) => {
       closeActiveSwipe();
       setRevealedIds((prev) => ({ ...prev, [word.id]: true }));
       void audioService.speakWord(word.spelling, settings.accent, 1.0);
+
+      // 点击单词增加不熟度（带 3 秒 / 单次会话上限保护，防误连点）
+      const gate = tryConsumeUnfamiliarIncrement(word.id);
+      if (gate.allowed) {
+        const updated = await adjustWordUnfamiliarCount(word.id, 1);
+        setProgressMap((prev) => ({ ...prev, [word.id]: updated }));
+      }
     },
     [closeActiveSwipe, settings.accent]
   );
@@ -332,31 +336,55 @@ export default function MainWordListScreen() {
     [showToast]
   );
 
-  const handleToggleMastered = useCallback(
+  const handleDecrementUnfamiliar = useCallback(
     async (word: Word) => {
-      const curr = await getOrCreateWordProgress(word.id);
-      const nextIsMastered = curr.colorTag !== 'mastered_green';
-      const updated = await upsertWordProgress({
-        ...curr,
-        colorTag: nextIsMastered ? 'mastered_green' : 'known_blue',
-        nextReviewDate: nextIsMastered ? null : addDaysToDateKey(todayDateKey(), 1),
-      });
+      const updated = await adjustWordUnfamiliarCount(word.id, -1);
       setProgressMap((prev) => ({ ...prev, [word.id]: updated }));
-      if (nextIsMastered) {
-        setRevealedIds((prev) => ({ ...prev, [word.id]: true }));
-      }
-      showToast(nextIsMastered ? `已掌握 ${word.spelling}` : `已恢复 ${word.spelling}`);
+      showToast(`${word.spelling} 不熟 -1`);
     },
     [showToast]
   );
 
-  // ---------- 打卡主按钮（§5.1） ----------
+  const handleEditMeaning = useCallback(
+    (word: Word) => {
+      openWordSheet({ word: word.spelling, wordObj: word, source: 'manual' });
+    },
+    [openWordSheet]
+  );
+
+  const handleToggleNotebook = useCallback(
+    async (word: Word) => {
+      const curr = await getOrCreateWordProgress(word.id);
+      const updated = await upsertWordProgress({
+        ...curr,
+        inVocabNotebook: !curr.inVocabNotebook,
+      });
+      setProgressMap((prev) => ({ ...prev, [word.id]: updated }));
+      showToast(updated.inVocabNotebook ? `已加入生词本：${word.spelling}` : `已移出生词本：${word.spelling}`);
+    },
+    [showToast]
+  );
+
+  /** 向左滑动标「熟」：落库为 mastered_green 并直接从当前列表移出重排 */
+  const handleMasterAndDismiss = useCallback(
+    async (word: Word) => {
+      setWords((prev) => prev.filter((w) => w.id !== word.id));
+      const curr = await getOrCreateWordProgress(word.id);
+      const updated = await upsertWordProgress({
+        ...curr,
+        colorTag: 'mastered_green',
+        nextReviewDate: null,
+      });
+      setProgressMap((prev) => ({ ...prev, [word.id]: updated }));
+      showToast(`已标熟并移出：${word.spelling}`);
+    },
+    [showToast]
+  );
 
   const handleCheckIn = useCallback(async () => {
     if (!activeUnit) return;
     if (remainingCount > 0 && !isCurrentChecked) {
-      // 轻触未揭完提示：快速揭开或告知剩余词数
-      showToast(`还有 ${remainingCount} 个词未揭开，点右侧遮罩即可揭开`);
+      showToast(`还有 ${remainingCount} 个词未揭开`);
       return;
     }
 
@@ -373,47 +401,59 @@ export default function MainWordListScreen() {
     });
     void refreshToday();
 
-    // 自动切入下一个未打卡单元
     const nextUnchecked = units.find(
       (u) => u.id !== activeUnit.id && !checkedUnitIds[u.id]
     );
     if (nextUnchecked) {
-      showToast(`${activeUnit.shortLabel} 打卡完成，已切入 ${nextUnchecked.label}`);
+      showToast(`${activeUnit.shortLabel} 打卡完成，切入 ${nextUnchecked.shortLabel}`);
       setActiveUnitId(nextUnchecked.id);
     } else {
-      showToast(`今日 ${activeUnit.shortLabel} 打卡完成`);
+      showToast(`${activeUnit.shortLabel} 打卡完成`);
     }
   }, [
     activeUnit,
     checkedUnitIds,
     isCurrentChecked,
-    progressMap,
     refreshToday,
     remainingCount,
     showToast,
     units,
-    words,
+    words.length,
   ]);
 
-  // ---------- 三个等高 CapsuleExpand 选项 ----------
-
-  // 1. 顶栏日期胶囊（向左浮层弹出近 7 天，高 32px）
+  // ---------- 1. 右上角日期下拉列表（向下展开，内部滑动选择日期） ----------
   const dateOptions = useMemo<CapsuleExpandOption[]>(() => {
-    const offsets = [-2, -1, 0, 1, 2, 3, 4];
-    return offsets.map((off) => {
+    const items: CapsuleExpandOption[] = [];
+    for (let off = 0; off < 18; off += 1) {
       const dk = addDaysToDateKey(todayDateKey(), off);
-      return {
+      items.push({
         id: `day_${off}`,
-        label: off === 0 ? '今天' : formatDayShort(dk),
+        label: formatDatePill(dk),
+        subLabel: off === 0 ? '今天' : `Day ${off + 1}`,
         active: off === dayOffset,
-        dot: off >= 0,
-        onPress: () => setDayOffset(Math.max(0, off)),
-      };
-    });
+        dot: off === 0,
+        onPress: () => setDayOffset(off),
+      });
+    }
+    return items;
   }, [dayOffset]);
 
-  // 2. 左下 [List 1] 胶囊（向右浮层弹出 3 颗独立 36px 胶囊：闪卡 / 测验 / 遮单词）
-  const listActionOptions = useMemo<CapsuleExpandOption[]>(
+  // ---------- 2. 底部右侧 [»] 弹出功能胶囊：(闪卡) (测验) (三态遮挡循环胶囊) ----------
+  // 规则：初始遮中文(mask_zh) 时显示「遮单词」；点1下切为遮单词(mask_en)且显示「全不遮」；
+  //       再点切为全不遮(show_all)且显示「遮中文」；再点回到遮中文(mask_zh)！
+  const nextMaskLabel =
+    displayMode === 'mask_zh' ? '遮单词' : displayMode === 'mask_en' ? '全不遮' : '遮中文';
+
+  const cycleDisplayMode = useCallback(() => {
+    setRevealedIds({});
+    setDisplayMode((prev) => {
+      if (prev === 'mask_zh') return 'mask_en';
+      if (prev === 'mask_en') return 'show_all';
+      return 'mask_zh';
+    });
+  }, []);
+
+  const toolActionOptions = useMemo<CapsuleExpandOption[]>(
     () => [
       {
         id: 'flashcard',
@@ -425,6 +465,7 @@ export default function MainWordListScreen() {
             params: {
               mode: 'zh_to_en_flashcard',
               listId: activeUnit?.list?.id ?? '',
+              unitLabel: activeUnit?.shortLabel ?? 'List 1',
             },
           }),
       },
@@ -441,24 +482,20 @@ export default function MainWordListScreen() {
           }),
       },
       {
-        id: 'mask_en',
-        label: '遮单词',
-        icon: displayMode === 'mask_en' ? 'eye-off' : 'eye',
-        active: displayMode === 'mask_en',
-        onPress: () => {
-          setRevealedIds({});
-          setDisplayMode((prev) => (prev === 'mask_en' ? 'mask_zh' : 'mask_en'));
-        },
+        id: 'mask_cycle',
+        label: nextMaskLabel,
+        icon: displayMode === 'show_all' ? 'eye' : 'eye-off',
+        active: displayMode !== 'mask_zh',
+        keepOpen: true,
+        onPress: cycleDisplayMode,
       },
     ],
-    [activeUnit?.list?.id, displayMode, router]
+    [activeUnit?.list?.id, activeUnit?.shortLabel, cycleDisplayMode, displayMode, nextMaskLabel, router]
   );
 
-  // 3. 左下 [»] 胶囊（向右浮层弹出今日其余单元独立 36px 胶囊）
-  const unitSwitchOptions = useMemo<CapsuleExpandOption[]>(() => {
-    const others = units.filter((u) => u.id !== activeUnit?.id);
-    const listToShow = others.length > 0 ? others : units;
-    return listToShow.map((u) => ({
+  // ---------- 3. 底部左侧 [List 1] 从左向右滑出：仅放当天的单词列表 ----------
+  const todayUnitOptions = useMemo<CapsuleExpandOption[]>(() => {
+    return units.map((u) => ({
       id: u.id,
       label: u.label,
       active: u.id === activeUnit?.id,
@@ -467,11 +504,11 @@ export default function MainWordListScreen() {
     }));
   }, [activeUnit?.id, units]);
 
-  const checkInReady = remainingCount === 0 && totalCount > 0;
+  const checkInReady = remainingCount === 0;
 
   return (
     <SafeAreaView style={[styles.safe, { backgroundColor: theme.bg }]} edges={['top']}>
-      {/* ================= 紧凑顶栏（锁死高 44px，零高度跳动） ================= */}
+      {/* ================= 紧凑顶栏（锁死高 44px）：右侧日期向下展开滑动选择 ================= */}
       <View style={styles.topBar}>
         <Text style={[styles.progressHeadline, { color: theme.textPrimary }]}>
           {dayOffset === 0 ? 'Today' : `Day ${dayOffset + 1}`} ·{' '}
@@ -481,8 +518,9 @@ export default function MainWordListScreen() {
         </Text>
 
         <CapsuleExpand
-          direction="left"
-          capsuleHeight={32}
+          direction="down"
+          dropdownWidth={172}
+          dropdownMaxHeight={264}
           options={dateOptions}
           renderTrigger={({ open, toggle }) => (
             <Pressable
@@ -514,7 +552,7 @@ export default function MainWordListScreen() {
         />
       </View>
 
-      {/* ================= 4px 细进度条 + peach 连续打卡标记（纯展示） ================= */}
+      {/* ================= 4px 细进度条 + peach 连续打卡标记 ================= */}
       <View style={styles.metaRow}>
         <View style={[styles.progressTrack, { backgroundColor: theme.sunken }]}>
           <View
@@ -542,7 +580,7 @@ export default function MainWordListScreen() {
         </View>
       </View>
 
-      {/* ================= 高密度单词列表（首屏 8~10 行） ================= */}
+      {/* ================= 高密度单词列表 ================= */}
       {loading ? (
         <View style={styles.skeletonWrap}>
           {[0, 1, 2, 3, 4, 5, 6, 7].map((i) => (
@@ -552,11 +590,11 @@ export default function MainWordListScreen() {
       ) : words.length === 0 ? (
         <View style={styles.emptyWrap}>
           <EmptyState
-            icon="book-open"
-            title="当前单元暂无待背单词"
-            description="可在「我的 → 词书计划」切换词书，或导入自定义词表。"
+            icon="check-circle"
+            title="本组单词已全部掌握"
+            description="可以切换当天其他单元继续学习，或去词书计划查看后续日程。"
             actionLabel="查看词书计划"
-            onAction={() => router.push('/(tabs)/books')}
+            onAction={() => router.push('/books')}
           />
         </View>
       ) : (
@@ -581,29 +619,32 @@ export default function MainWordListScreen() {
               theme={theme}
               fontScale={settings.fontScale}
               onRevealOnly={handleRevealOnly}
-              onWordTap={handleWordTap}
+              onWordTap={(w) => void handleWordTap(w)}
               onLongPress={handleLongPress}
               onIncrementUnfamiliar={(w) => void handleIncrementUnfamiliar(w)}
-              onToggleMastered={(w) => void handleToggleMastered(w)}
+              onDecrementUnfamiliar={(w) => void handleDecrementUnfamiliar(w)}
+              onEditMeaning={handleEditMeaning}
+              onToggleNotebook={(w) => void handleToggleNotebook(w)}
+              onMasterAndDismiss={(w) => void handleMasterAndDismiss(w)}
               onSwipeActive={handleSwipeActive}
             />
           )}
         />
       )}
 
-      {/* ================= 底部单元控制栏（严格锁死高 52px，零高度跳动！） ================= */}
+      {/* ================= 底部单元控制栏（已互换：[List 1]=当天单元列表 / [»]=闪卡·测验·三态遮挡） ================= */}
       <View style={[styles.unitControlBar, { backgroundColor: theme.bg }]}>
         <View style={styles.leftCapsules}>
-          {/* 胶囊 ①：[List 1] -> 向右同轴浮层弹出 (闪卡) (测验) (遮单词) */}
           <CapsuleExpand
             direction="right"
             capsuleHeight={36}
-            options={listActionOptions}
+            options={todayUnitOptions}
             onOpenChange={setBottomExpandOpen}
             renderTrigger={({ open, toggle }) => (
               <Pressable
                 hitSlop={4}
                 onPress={toggle}
+                accessibilityLabel="展开当天单词列表"
                 style={[
                   styles.listPill,
                   {
@@ -626,17 +667,16 @@ export default function MainWordListScreen() {
             )}
           />
 
-          {/* 胶囊 ②：[»] -> 向右同轴浮层弹出今日其余单元 */}
           <CapsuleExpand
             direction="right"
             capsuleHeight={36}
-            options={unitSwitchOptions}
+            options={toolActionOptions}
             onOpenChange={setBottomExpandOpen}
             renderTrigger={({ open, toggle }) => (
               <Pressable
                 hitSlop={4}
                 onPress={toggle}
-                accessibilityLabel="切换今日学习单元"
+                accessibilityLabel="展开闪卡测验与遮挡工具"
                 style={[
                   styles.chevronPill,
                   {
@@ -655,7 +695,6 @@ export default function MainWordListScreen() {
           />
         </View>
 
-        {/* 右侧打卡按钮：浮层展开时原地淡出避让（opacity: 0），收起后恢复，栏高 0 变化 */}
         <View
           pointerEvents={bottomExpandOpen ? 'none' : 'auto'}
           style={{ opacity: bottomExpandOpen ? 0 : 1 }}
@@ -775,7 +814,6 @@ const styles = StyleSheet.create({
     paddingTop: 2,
     paddingBottom: 12,
   },
-  /** 红线 ①：写死高度 52px，严禁 minHeight 或自适应撑高 */
   unitControlBar: {
     height: 52,
     paddingHorizontal: 20,

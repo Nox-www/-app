@@ -47,7 +47,9 @@ export default function RootLayout() {
                 <Stack.Screen name="(tabs)" options={{ animation: 'fade' }} />
                 <Stack.Screen name="study/session" options={{ animation: 'slide_from_bottom' }} />
                 <Stack.Screen name="study/quiz" options={{ animation: 'slide_from_right' }} />
+                <Stack.Screen name="books" options={{ animation: 'slide_from_right' }} />
                 <Stack.Screen name="settings" options={{ animation: 'slide_from_right' }} />
+                <Stack.Screen name="vocab-browser" options={{ animation: 'slide_from_right' }} />
                 <Stack.Screen name="my-content" options={{ animation: 'slide_from_right' }} />
                 <Stack.Screen name="skill-viewer" options={{ animation: 'slide_from_right' }} />
                 <Stack.Screen name="plugin/[route]" options={{ animation: 'slide_from_right' }} />

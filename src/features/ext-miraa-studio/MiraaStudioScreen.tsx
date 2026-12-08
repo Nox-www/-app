@@ -285,8 +285,8 @@ export function MiraaStudioScreen() {
       {/* 筛选行固定高 40px：[全部 ⌄] 向右浮层弹出 */}
       <View style={styles.filterBar}>
         <CapsuleExpand
-          direction="right"
-          capsuleHeight={34}
+          direction="down"
+          dropdownWidth={128}
           options={filterOptions}
           renderTrigger={({ open, toggle }) => (
             <Pressable

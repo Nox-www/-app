@@ -1,17 +1,17 @@
 /**
  * app/(tabs)/profile.tsx
  * --------------------------------------------------------
- * Parro V3.2 一级 Tab「我的」（strictly §4.2、§5.8）：
- *   - 严苛入口预算：砍掉右上 ⚙、主题切换魔法棒、独立收藏句格子、独立导出 PDF 格子
- *   - 顶部问候与统计卡（纯展示）
- *   - 2 个马卡龙入口格：[词书计划] / [生词本]（内含生词/熟词/收藏句/明日额外词及导出 PDF）
- *   - 单行「设置 ›」（全 App 唯一进入设置与自定义主题色的入口）
- *   - 底部轻量状态行：已同步 · N 分钟前 ⟳
+ * Parro v3.01 一级 Tab「我的」：
+ *   - 顶部进度卡：左侧明显且柔和的自适应色系进度圆环（随主题底色动态配色）+ 右侧「进度 XX%」
+ *   - 统计三格：累计已学 / 坚持天数 / 目标词汇（长按触发震动反馈，从画面中心由小到大弹出目标选择窗）
+ *   - 预设三档目标：英语4级 (4500 词汇量) / 英语6级 (6000 词汇量) / 考研英语 (5500 词汇量)
+ *   - 两格核心入口：[词书计划] / [生词本] + 单行「设置 ›」+ 底部同步状态行
  */
 
 import React, { useCallback, useEffect, useState } from 'react';
 import {
   ActivityIndicator,
+  Modal,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -19,13 +19,24 @@ import {
   View,
 } from 'react-native';
 import { useFocusEffect, useRouter } from 'expo-router';
+import Animated, {
+  Easing,
+  useAnimatedStyle,
+  useSharedValue,
+  withTiming,
+} from 'react-native-reanimated';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
 import { LineIcon } from '@core/components/LineIcon';
 import { listAllWordProgress } from '@core/database/repositories';
-import { useAppStore, useAppTheme } from '@core/state/appStore';
-import { radius, spacing } from '@core/theme/theme';
-import { Card, hapticSelection } from '@core/ui';
+import {
+  TARGET_VOCAB_PRESETS,
+  useAppStore,
+  useAppTheme,
+  type TargetVocabGoal,
+} from '@core/state/appStore';
+import { floatingShadow, hslToHex, radius, spacing } from '@core/theme/theme';
+import { Card, hapticImpactMedium, hapticSelection } from '@core/ui';
 import { useSyncSettingsStore } from '@features/ext-sync-settings/syncStore';
 
 function formatRelativeSync(ts: number): string {
@@ -39,11 +50,212 @@ function formatRelativeSync(ts: number): string {
   return `${Math.floor(diffHour / 24)} 天前`;
 }
 
+/**
+ * 纯 RN 双半圆精准进度圆环（零 SVG 依赖，全端 100% 清晰一致）：
+ *   - 底环：在当前主题色相上叠加柔和中性灰层，既一眼明显又完全融入背景
+ *   - 进度弧：取当前主题更深一度的强调色，清晰克制不跳脱
+ */
+function AdaptiveProgressRing({ pct }: { pct: number }) {
+  const theme = useAppTheme();
+  const size = 58;
+  const stroke = 6;
+  const half = size / 2;
+  const clamped = Math.max(0, Math.min(100, pct));
+
+  const trackColor = hslToHex(theme.hue, 18, theme.mode === 'dark' ? 28 : 83);
+  const arcColor = hslToHex(theme.hue, theme.mode === 'dark' ? 62 : 52, theme.mode === 'dark' ? 74 : 40);
+
+  const rightDeg = clamped <= 50 ? -180 + (clamped / 50) * 180 : 0;
+  const leftDeg = clamped <= 50 ? -180 : -180 + ((clamped - 50) / 50) * 180;
+
+  return (
+    <View style={{ width: size, height: size, alignItems: 'center', justifyContent: 'center' }}>
+      {/* 完整底环 */}
+      <View
+        style={{
+          position: 'absolute',
+          width: size,
+          height: size,
+          borderRadius: half,
+          borderWidth: stroke,
+          borderColor: trackColor,
+        }}
+      />
+
+      {/* 右半圆裁剪区（0% ~ 50%） */}
+      <View
+        style={{
+          position: 'absolute',
+          top: 0,
+          right: 0,
+          width: half,
+          height: size,
+          overflow: 'hidden',
+        }}
+      >
+        <View
+          style={{
+            position: 'absolute',
+            top: 0,
+            right: 0,
+            width: size,
+            height: size,
+            borderRadius: half,
+            borderWidth: stroke,
+            borderColor: 'transparent',
+            borderTopColor: clamped > 0 ? arcColor : 'transparent',
+            borderRightColor: clamped > 0 ? arcColor : 'transparent',
+            transform: [{ rotate: `${rightDeg - 45}deg` }],
+          }}
+        />
+      </View>
+
+      {/* 左半圆裁剪区（50% ~ 100%） */}
+      {clamped > 50 && (
+        <View
+          style={{
+            position: 'absolute',
+            top: 0,
+            left: 0,
+            width: half,
+            height: size,
+            overflow: 'hidden',
+          }}
+        >
+          <View
+            style={{
+              position: 'absolute',
+              top: 0,
+              left: 0,
+              width: size,
+              height: size,
+              borderRadius: half,
+              borderWidth: stroke,
+              borderColor: 'transparent',
+              borderBottomColor: arcColor,
+              borderLeftColor: arcColor,
+              transform: [{ rotate: `${leftDeg - 45}deg` }],
+            }}
+          />
+        </View>
+      )}
+
+      {/* 圆环中心迷你百分比 */}
+      <Text style={{ color: arcColor, fontSize: 12, fontWeight: '800' }}>{clamped}%</Text>
+    </View>
+  );
+}
+
+/** 中心由小到大平滑弹出的目标词汇选择弹窗 */
+function GoalCenterModal({
+  visible,
+  currentGoal,
+  onSelect,
+  onClose,
+}: {
+  visible: boolean;
+  currentGoal: TargetVocabGoal;
+  onSelect: (goal: TargetVocabGoal) => void;
+  onClose: () => void;
+}) {
+  const theme = useAppTheme();
+  const scale = useSharedValue(0.8);
+  const opacity = useSharedValue(0);
+
+  useEffect(() => {
+    if (visible) {
+      scale.value = 0.8;
+      opacity.value = 0;
+      scale.value = withTiming(1, { duration: 190, easing: Easing.out(Easing.cubic) });
+      opacity.value = withTiming(1, { duration: 170, easing: Easing.out(Easing.cubic) });
+    }
+  }, [opacity, scale, visible]);
+
+  const cardAnim = useAnimatedStyle(() => ({
+    opacity: opacity.value,
+    transform: [{ scale: scale.value }],
+  }));
+
+  return (
+    <Modal visible={visible} transparent animationType="none" onRequestClose={onClose}>
+      <Pressable style={styles.goalBackdrop} onPress={onClose}>
+        <Pressable onPress={() => undefined} style={{ width: '100%', maxWidth: 340 }}>
+          <Animated.View
+            style={[
+              styles.goalModalCard,
+              floatingShadow(theme),
+              cardAnim,
+              { backgroundColor: theme.card, borderColor: theme.cardBorder },
+            ]}
+          >
+            <View style={styles.goalModalHeader}>
+              <Text style={[styles.goalModalTitle, { color: theme.textPrimary }]}>
+                选择目标词汇量
+              </Text>
+              <Pressable hitSlop={8} onPress={onClose}>
+                <LineIcon name="x" size={18} color={theme.textSecondary} />
+              </Pressable>
+            </View>
+
+            <View style={{ gap: 10 }}>
+              {TARGET_VOCAB_PRESETS.map((preset) => {
+                const active =
+                  preset.label === currentGoal.label && preset.count === currentGoal.count;
+                return (
+                  <Pressable
+                    key={preset.label}
+                    onPress={() => {
+                      hapticSelection();
+                      onSelect(preset);
+                      onClose();
+                    }}
+                    style={({ pressed }) => [
+                      styles.goalOptionRow,
+                      {
+                        backgroundColor: active ? theme.mint : theme.sunken,
+                        borderColor: active ? theme.accent : 'transparent',
+                        opacity: pressed ? 0.85 : 1,
+                      },
+                    ]}
+                  >
+                    <Text
+                      style={{
+                        color: active ? theme.onMint : theme.textPrimary,
+                        fontSize: 15,
+                        fontWeight: '700',
+                      }}
+                    >
+                      {preset.label}
+                    </Text>
+                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                      <Text
+                        style={{
+                          color: active ? theme.onMint : theme.textSecondary,
+                          fontSize: 14,
+                          fontWeight: '600',
+                        }}
+                      >
+                        {preset.count} 词汇量
+                      </Text>
+                      {active ? <LineIcon name="check" size={15} color={theme.onMint} /> : null}
+                    </View>
+                  </Pressable>
+                );
+              })}
+            </View>
+          </Animated.View>
+        </Pressable>
+      </Pressable>
+    </Modal>
+  );
+}
+
 export default function ParroProfileScreen() {
   const theme = useAppTheme();
   const router = useRouter();
   const tomorrowExtraCount = useAppStore((s) => s.tomorrowExtraCount);
-  const totalWordCount = useAppStore((s) => s.totalWordCount);
+  const targetVocabGoal = useAppStore((s) => s.settings.targetVocabGoal);
+  const setTargetVocabGoal = useAppStore((s) => s.setTargetVocabGoal);
 
   const syncHydrate = useSyncSettingsStore((s) => s.hydrate);
   const syncNow = useSyncSettingsStore((s) => s.syncNow);
@@ -54,6 +266,7 @@ export default function ParroProfileScreen() {
   const [learnedCount, setLearnedCount] = useState(0);
   const [notebookCount, setNotebookCount] = useState(0);
   const [activeDaysCount, setActiveDaysCount] = useState(1);
+  const [goalModalOpen, setGoalModalOpen] = useState(false);
 
   useEffect(() => {
     void syncHydrate();
@@ -82,6 +295,11 @@ export default function ParroProfileScreen() {
     }, [])
   );
 
+  const progressPct =
+    targetVocabGoal.count > 0
+      ? Math.min(100, Math.round((learnedCount / targetVocabGoal.count) * 100))
+      : 0;
+
   const handleSyncPress = async () => {
     hapticSelection();
     if (!syncSaved.enabled || !syncSaved.baseUrl.trim()) {
@@ -98,16 +316,16 @@ export default function ParroProfileScreen() {
       </View>
 
       <ScrollView contentContainerStyle={styles.body} showsVerticalScrollIndicator={false}>
-        {/* 顶部问候与统计卡（纯展示） */}
+        {/* 顶部进度卡：自适应进度圆环 + 进度 XX% */}
         <Card style={styles.heroCard}>
           <View style={styles.heroTop}>
-            <View style={[styles.avatar, { backgroundColor: theme.mint }]}>
-              <LineIcon name="feather" size={22} color={theme.onMint} />
-            </View>
+            <AdaptiveProgressRing pct={progressPct} />
             <View style={{ flex: 1 }}>
-              <Text style={[styles.brandName, { color: theme.textPrimary }]}>Parro</Text>
-              <Text style={{ color: theme.textSecondary, fontSize: 13, marginTop: 2 }}>
-                像云朵一样轻的学习台 · V3
+              <Text style={[styles.brandName, { color: theme.textPrimary }]}>
+                进度 {progressPct}%
+              </Text>
+              <Text style={{ color: theme.textSecondary, fontSize: 13, marginTop: 3 }}>
+                {targetVocabGoal.label} · 已学 {learnedCount} / {targetVocabGoal.count} 词
               </Text>
             </View>
           </View>
@@ -123,14 +341,32 @@ export default function ParroProfileScreen() {
               </Text>
               <Text style={[styles.statLabel, { color: theme.semantic.peach.fg }]}>坚持天数</Text>
             </View>
-            <View style={[styles.statBox, { backgroundColor: theme.sunken }]}>
-              <Text style={[styles.statVal, { color: theme.textPrimary }]}>{totalWordCount}</Text>
-              <Text style={[styles.statLabel, { color: theme.textSecondary }]}>词库总词</Text>
-            </View>
+            {/* 目标词汇：长按从画面中心由小到大弹出目标选择窗 + 震动反馈 */}
+            <Pressable
+              style={({ pressed }) => [
+                styles.statBox,
+                {
+                  backgroundColor: theme.accentSoft,
+                  transform: [{ scale: pressed ? 0.96 : 1 }],
+                },
+              ]}
+              onLongPress={() => {
+                hapticImpactMedium();
+                setGoalModalOpen(true);
+              }}
+              delayLongPress={240}
+            >
+              <Text style={[styles.statVal, { color: theme.textPrimary }]}>
+                {targetVocabGoal.count}
+              </Text>
+              <Text style={[styles.statLabel, { color: theme.accent }]}>
+                目标·{targetVocabGoal.label}
+              </Text>
+            </Pressable>
           </View>
         </Card>
 
-        {/* 2 个马卡龙入口格：[词书计划] / [生词本]（§5.8） */}
+        {/* 2 个马卡龙入口格：[词书计划] / [生词本] */}
         <View style={styles.twoGrid}>
           <Pressable
             style={({ pressed }) => [
@@ -143,7 +379,7 @@ export default function ParroProfileScreen() {
             ]}
             onPress={() => {
               hapticSelection();
-              router.push('/(tabs)/books');
+              router.push('/books');
             }}
           >
             <View style={[styles.entryIcon, { backgroundColor: theme.mint }]}>
@@ -179,7 +415,7 @@ export default function ParroProfileScreen() {
           </Pressable>
         </View>
 
-        {/* 单行「设置 ›」（全 App 唯一入口：外观与主题色 / 学习 / AI 与 Skill / 同步） */}
+        {/* 单行「设置 ›」 */}
         <Pressable
           style={({ pressed }) => [
             styles.settingsRow,
@@ -201,7 +437,7 @@ export default function ParroProfileScreen() {
             <View>
               <Text style={[styles.settingsTitle, { color: theme.textPrimary }]}>设置</Text>
               <Text style={{ color: theme.textSecondary, fontSize: 12, marginTop: 2 }}>
-                外观主题色 · 发音 · AI 与 Skill · 云同步
+                外观主题色 · 发音 · AI 与 Skill · 全量词库
               </Text>
             </View>
           </View>
@@ -226,6 +462,13 @@ export default function ParroProfileScreen() {
           )}
         </Pressable>
       </ScrollView>
+
+      <GoalCenterModal
+        visible={goalModalOpen}
+        currentGoal={targetVocabGoal}
+        onSelect={setTargetVocabGoal}
+        onClose={() => setGoalModalOpen(false)}
+      />
     </SafeAreaView>
   );
 }
@@ -254,17 +497,10 @@ const styles = StyleSheet.create({
   heroTop: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 14,
-  },
-  avatar: {
-    width: 52,
-    height: 52,
-    borderRadius: 26,
-    alignItems: 'center',
-    justifyContent: 'center',
+    gap: 16,
   },
   brandName: {
-    fontSize: 20,
+    fontSize: 22,
     fontWeight: '800',
   },
   statsRow: {
@@ -275,6 +511,7 @@ const styles = StyleSheet.create({
     flex: 1,
     borderRadius: radius.md,
     paddingVertical: 12,
+    paddingHorizontal: 6,
     alignItems: 'center',
   },
   statVal: {
@@ -282,7 +519,8 @@ const styles = StyleSheet.create({
     fontWeight: '800',
   },
   statLabel: {
-    fontSize: 12,
+    fontSize: 11,
+    fontWeight: '600',
     marginTop: 3,
   },
   twoGrid: {
@@ -342,5 +580,36 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     gap: 6,
     paddingVertical: 14,
+  },
+  goalBackdrop: {
+    flex: 1,
+    backgroundColor: 'rgba(19, 26, 32, 0.34)',
+    alignItems: 'center',
+    justifyContent: 'center',
+    padding: 24,
+  },
+  goalModalCard: {
+    borderRadius: radius.lg,
+    borderWidth: 1,
+    padding: 20,
+  },
+  goalModalHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: 16,
+  },
+  goalModalTitle: {
+    fontSize: 17,
+    fontWeight: '800',
+  },
+  goalOptionRow: {
+    height: 48,
+    borderRadius: radius.md,
+    borderWidth: 1,
+    paddingHorizontal: 16,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
   },
 });

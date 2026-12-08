@@ -296,8 +296,8 @@ export default function ParroAiCoachScreen() {
         <Text style={[styles.pageTitle, { color: theme.textPrimary }]}>AI 教练</Text>
 
         <CapsuleExpand
-          direction="left"
-          capsuleHeight={34}
+          direction="down"
+          dropdownWidth={124}
           options={sceneOptions}
           renderTrigger={({ open, toggle }) => (
             <Pressable

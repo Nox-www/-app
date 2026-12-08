@@ -141,11 +141,13 @@ export default function ParroSettingsScreen() {
   const portal = usePortal();
 
   const settings = useAppStore((s) => s.settings);
+  const totalWordCount = useAppStore((s) => s.totalWordCount);
   const setThemeMode = useAppStore((s) => s.setThemeMode);
   const setThemeSeed = useAppStore((s) => s.setThemeSeed);
   const setFontScale = useAppStore((s) => s.setFontScale);
   const setAccent = useAppStore((s) => s.setAccent);
   const setReminder = useAppStore((s) => s.setReminder);
+  const setReminderTimes = useAppStore((s) => s.setReminderTimes);
   const resetAllCustomMeanings = useUserContentStore((s) => s.resetAllCustomMeanings);
   const customCount = Object.keys(useUserContentStore((s) => s.customMeanings)).length;
 
@@ -153,6 +155,9 @@ export default function ParroSettingsScreen() {
   const [hexDraft, setHexDraft] = useState(settings.themeSeed.hex);
   const [aiExpanded, setAiExpanded] = useState(false);
   const [syncExpanded, setSyncExpanded] = useState(false);
+  const [editingTimeIdx, setEditingTimeIdx] = useState<number | null>(null);
+  const [editHour, setEditHour] = useState(21);
+  const [editMinute, setEditMinute] = useState(0);
 
   const swatchRowRef = useRef<any>(null);
   const [anchorY, setAnchorY] = useState(140);
@@ -481,19 +486,193 @@ export default function ParroSettingsScreen() {
             </Text>
           </Pressable>
 
-          <View style={[styles.row, { borderBottomColor: theme.divider }]}>
-            <View>
-              <Text style={[styles.rowTitle, { color: theme.textPrimary }]}>每日学习提醒</Text>
-              <Text style={{ color: theme.textTertiary, fontSize: 12, marginTop: 2 }}>
-                每日 {settings.reminderTime}
-              </Text>
+          <View style={[styles.row, { borderBottomColor: theme.divider, flexDirection: 'column', alignItems: 'stretch', gap: 10 }]}>
+            <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
+              <View>
+                <Text style={[styles.rowTitle, { color: theme.textPrimary }]}>每日学习提醒</Text>
+                <Text style={{ color: theme.textTertiary, fontSize: 12, marginTop: 2 }}>
+                  共 {settings.reminderTimes.length} 个提醒时间 · 点击时间可修改
+                </Text>
+              </View>
+              <Switch
+                value={settings.reminderEnabled}
+                onValueChange={(v) => setReminder(v)}
+                trackColor={{ false: theme.sunken, true: theme.mint }}
+                thumbColor={settings.reminderEnabled ? theme.accent : '#FFFFFF'}
+              />
             </View>
-            <Switch
-              value={settings.reminderEnabled}
-              onValueChange={(v) => setReminder(v)}
-              trackColor={{ false: theme.sunken, true: theme.mint }}
-              thumbColor={settings.reminderEnabled ? theme.accent : '#FFFFFF'}
-            />
+
+            {/* 多个提醒时间胶囊列表 + 「+ 添加时间」按钮 */}
+            <View style={styles.reminderChipWrap}>
+              {settings.reminderTimes.map((timeStr, idx) => {
+                const isEditing = editingTimeIdx === idx;
+                return (
+                  <Pressable
+                    key={`${timeStr}_${idx}`}
+                    hitSlop={4}
+                    style={[
+                      styles.reminderPill,
+                      {
+                        backgroundColor: isEditing ? theme.mint : theme.sunken,
+                        borderColor: isEditing ? theme.accent : theme.cardBorder,
+                      },
+                    ]}
+                    onPress={() => {
+                      hapticSelection();
+                      if (isEditing) {
+                        setEditingTimeIdx(null);
+                      } else {
+                        const [hh, mm] = timeStr.split(':').map((n) => Number.parseInt(n, 10));
+                        setEditHour(Number.isFinite(hh) ? hh : 21);
+                        setEditMinute(Number.isFinite(mm) ? mm : 0);
+                        setEditingTimeIdx(idx);
+                      }
+                    }}
+                  >
+                    <LineIcon
+                      name="clock"
+                      size={13}
+                      color={isEditing ? theme.onMint : theme.accent}
+                    />
+                    <Text
+                      style={{
+                        color: isEditing ? theme.onMint : theme.textPrimary,
+                        fontSize: 13,
+                        fontWeight: '700',
+                      }}
+                    >
+                      {timeStr}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+
+              <Pressable
+                hitSlop={4}
+                style={[
+                  styles.reminderPill,
+                  { backgroundColor: theme.accentSoft, borderColor: theme.accent },
+                ]}
+                onPress={() => {
+                  hapticSelection();
+                  const candidates = ['08:00', '12:30', '18:30', '21:00', '22:00', '07:30', '15:00'];
+                  const nextPreset =
+                    candidates.find((c) => !settings.reminderTimes.includes(c)) ?? '20:00';
+                  const nextList = [...settings.reminderTimes, nextPreset].sort();
+                  setReminderTimes(nextList);
+                  const newIdx = nextList.indexOf(nextPreset);
+                  const [hh, mm] = nextPreset.split(':').map((n) => Number.parseInt(n, 10));
+                  setEditHour(hh);
+                  setEditMinute(mm);
+                  setEditingTimeIdx(newIdx >= 0 ? newIdx : nextList.length - 1);
+                }}
+              >
+                <LineIcon name="plus" size={13} color={theme.accent} />
+                <Text style={{ color: theme.accent, fontSize: 12, fontWeight: '700' }}>
+                  添加时间
+                </Text>
+              </Pressable>
+            </View>
+
+            {/* 选中某个提醒时间后的原地时间调节条（小时 / 分钟 步进 + 保存 / 删除） */}
+            {editingTimeIdx !== null && editingTimeIdx < settings.reminderTimes.length && (
+              <View
+                style={[
+                  styles.timeEditorBox,
+                  { backgroundColor: theme.sunken, borderColor: theme.cardBorder },
+                ]}
+              >
+                <View style={styles.timeStepperRow}>
+                  <View style={styles.stepperGroup}>
+                    <Pressable
+                      hitSlop={6}
+                      style={[styles.stepBtn, { backgroundColor: theme.card }]}
+                      onPress={() => {
+                        hapticSelection();
+                        setEditHour((h) => (h + 23) % 24);
+                      }}
+                    >
+                      <LineIcon name="minus" size={14} color={theme.textPrimary} />
+                    </Pressable>
+                    <Text style={[styles.stepNum, { color: theme.textPrimary }]}>
+                      {String(editHour).padStart(2, '0')}
+                    </Text>
+                    <Pressable
+                      hitSlop={6}
+                      style={[styles.stepBtn, { backgroundColor: theme.card }]}
+                      onPress={() => {
+                        hapticSelection();
+                        setEditHour((h) => (h + 1) % 24);
+                      }}
+                    >
+                      <LineIcon name="plus" size={14} color={theme.textPrimary} />
+                    </Pressable>
+                  </View>
+
+                  <Text style={{ color: theme.textSecondary, fontSize: 16, fontWeight: '800' }}>:</Text>
+
+                  <View style={styles.stepperGroup}>
+                    <Pressable
+                      hitSlop={6}
+                      style={[styles.stepBtn, { backgroundColor: theme.card }]}
+                      onPress={() => {
+                        hapticSelection();
+                        setEditMinute((m) => (m + 55) % 60);
+                      }}
+                    >
+                      <LineIcon name="minus" size={14} color={theme.textPrimary} />
+                    </Pressable>
+                    <Text style={[styles.stepNum, { color: theme.textPrimary }]}>
+                      {String(editMinute).padStart(2, '0')}
+                    </Text>
+                    <Pressable
+                      hitSlop={6}
+                      style={[styles.stepBtn, { backgroundColor: theme.card }]}
+                      onPress={() => {
+                        hapticSelection();
+                        setEditMinute((m) => (m + 5) % 60);
+                      }}
+                    >
+                      <LineIcon name="plus" size={14} color={theme.textPrimary} />
+                    </Pressable>
+                  </View>
+                </View>
+
+                <View style={styles.timeEditorActions}>
+                  {settings.reminderTimes.length > 1 && (
+                    <Pressable
+                      hitSlop={6}
+                      style={[styles.timeActionBtn, { backgroundColor: theme.semantic.pink.bg }]}
+                      onPress={() => {
+                        hapticSelection();
+                        const nextList = settings.reminderTimes.filter((_, i) => i !== editingTimeIdx);
+                        setReminderTimes(nextList);
+                        setEditingTimeIdx(null);
+                      }}
+                    >
+                      <Text style={{ color: theme.semantic.pink.fg, fontSize: 12, fontWeight: '700' }}>
+                        删除
+                      </Text>
+                    </Pressable>
+                  )}
+                  <Pressable
+                    hitSlop={6}
+                    style={[styles.timeActionBtn, { backgroundColor: theme.mint }]}
+                    onPress={() => {
+                      hapticSelection();
+                      const formatted = `${String(editHour).padStart(2, '0')}:${String(editMinute).padStart(2, '0')}`;
+                      const nextList = settings.reminderTimes.map((t, i) =>
+                        i === editingTimeIdx ? formatted : t
+                      );
+                      setReminderTimes(nextList);
+                      setEditingTimeIdx(null);
+                    }}
+                  >
+                    <Text style={{ color: theme.onMint, fontSize: 12, fontWeight: '700' }}>保存时间</Text>
+                  </Pressable>
+                </View>
+              </View>
+            )}
           </View>
 
           <Pressable style={[styles.row, { borderBottomWidth: 0 }]} onPress={handleResetMeanings}>
@@ -566,8 +745,33 @@ export default function ParroSettingsScreen() {
           )}
         </View>
 
+        {/* ================= 词库总词数量（置于设置最下方，点击 A-Z 浏览全词库） ================= */}
+        <Text style={[styles.sectionLabel, { color: theme.textTertiary }]}>词库数据</Text>
+        <View style={[styles.groupCard, { backgroundColor: theme.card, borderColor: theme.cardBorder }]}>
+          <Pressable
+            style={[styles.row, { borderBottomWidth: 0 }]}
+            onPress={() => {
+              hapticSelection();
+              router.push('/vocab-browser');
+            }}
+          >
+            <View>
+              <Text style={[styles.rowTitle, { color: theme.textPrimary }]}>词库总词数量</Text>
+              <Text style={{ color: theme.textTertiary, fontSize: 12, marginTop: 2 }}>
+                点击按字母表 A–Z 查看当前词库全部单词
+              </Text>
+            </View>
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
+              <Text style={{ color: theme.accent, fontSize: 14, fontWeight: '700' }}>
+                {totalWordCount} 词
+              </Text>
+              <LineIcon name="chevron-right" size={16} color={theme.textTertiary} />
+            </View>
+          </Pressable>
+        </View>
+
         <Text style={[styles.versionFoot, { color: theme.textTertiary }]}>
-          Parro · 版本 V3 (3.0.0)
+          Parro · 版本 v3.01 (3.0.1)
         </Text>
       </ScrollView>
     </SafeAreaView>
@@ -733,6 +937,62 @@ const styles = StyleSheet.create({
   },
   expandedWrap: {
     padding: 12,
+  },
+  reminderChipWrap: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 8,
+  },
+  reminderPill: {
+    height: 32,
+    paddingHorizontal: 11,
+    borderRadius: radius.pill,
+    borderWidth: StyleSheet.hairlineWidth,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+  },
+  timeEditorBox: {
+    borderRadius: radius.md,
+    borderWidth: StyleSheet.hairlineWidth,
+    padding: 12,
+    gap: 10,
+  },
+  timeStepperRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 12,
+  },
+  stepperGroup: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  stepBtn: {
+    width: 30,
+    height: 30,
+    borderRadius: 15,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  stepNum: {
+    fontSize: 18,
+    fontWeight: '800',
+    minWidth: 28,
+    textAlign: 'center',
+  },
+  timeEditorActions: {
+    flexDirection: 'row',
+    justifyContent: 'flex-end',
+    gap: 8,
+  },
+  timeActionBtn: {
+    height: 30,
+    paddingHorizontal: 14,
+    borderRadius: radius.pill,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   versionFoot: {
     textAlign: 'center',

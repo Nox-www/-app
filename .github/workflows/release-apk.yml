@@ -38,7 +38,7 @@ jobs:
           fi
           echo "tag=${TAG_NAME}" >> "$GITHUB_OUTPUT"
           echo "version=${VERSION_NUM}" >> "$GITHUB_OUTPUT"
-          echo "apk_name=Parro-V${VERSION_NUM}.apk" >> "$GITHUB_OUTPUT"
+          echo "apk_name=Parro-${TAG_NAME}.apk" >> "$GITHUB_OUTPUT"
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
