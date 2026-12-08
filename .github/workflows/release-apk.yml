@@ -4,12 +4,13 @@ on:
   push:
     tags:
       - 'v*'
+      - 'V*'
   workflow_dispatch:
     inputs:
       version:
-        description: 'Release version tag (e.g. 2.0)'
+        description: 'Release version tag (e.g. V3)'
         required: true
-        default: '2.0'
+        default: 'V3'
 
 permissions:
   contents: write
@@ -29,15 +30,15 @@ jobs:
         run: |
           if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
             TAG_NAME="${GITHUB_REF_NAME}"
-            VERSION_NUM="${TAG_NAME#v}"
+            VERSION_NUM="${TAG_NAME#[vV]}"
           else
             VERSION_NUM="${{ github.event.inputs.version }}"
-            VERSION_NUM="${VERSION_NUM#v}"
-            TAG_NAME="v${VERSION_NUM}"
+            VERSION_NUM="${VERSION_NUM#[vV]}"
+            TAG_NAME="V${VERSION_NUM}"
           fi
           echo "tag=${TAG_NAME}" >> "$GITHUB_OUTPUT"
           echo "version=${VERSION_NUM}" >> "$GITHUB_OUTPUT"
-          echo "apk_name=tantan-miraa-vocab-v${VERSION_NUM}.apk" >> "$GITHUB_OUTPUT"
+          echo "apk_name=Parro-V${VERSION_NUM}.apk" >> "$GITHUB_OUTPUT"
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -97,15 +98,17 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
-          name: "炭语精听背词 ${{ steps.meta.outputs.tag }}"
+          name: "Parro ${{ steps.meta.outputs.tag }}"
           body: |
-            ## 炭语精听背词 ${{ steps.meta.outputs.tag }} (Android APK)
+            ## Parro ${{ steps.meta.outputs.tag }} (Android APK)
 
-            ### 本版核心更新
-            - **全软件视觉统一**：日系文具感米白纸感底色 + 薄荷绿主色 + 深绿点缀 + 大圆角无重阴影 + 全线条极简图标
-            - **背单词交互优化**：单行互斥左右滑、R角连续无缺口；汉→英闪卡正反面等大，点击放大查看扩展详情
-            - **Miraa 精听升级**：双语字幕开关真正可用（支持无译文自动 AI 批量翻译）、淡黄/淡绿重点词高亮、日文假名注音、底部胶囊播放控制栏
-            - **全量词库与统一 AI 接口**：内置 3046 核心精简词库、统一 AI 接口中心、查词联想/AI 妙记/对讲机语音纠音
+            > 像云朵一样轻的学习台 — 全面按 v3.2「冰川奶蓝马卡龙」设计规范重塑
+
+            ### V3 核心更新
+            - **全新品牌与冰川奶蓝马卡龙动态主题**：更名为 **Parro**；内置 6 款马卡龙预设 + 浮层三胶囊自定义主题色（色相滑杆 / 粉质柔和度 / `#HEX` 直填）与 WCAG AA 对比度自动守卫
+            - **等高胶囊外展 `CapsuleExpand`**：彻底取消 48px 大托盘与栏高跳动，所有弹出胶囊脱离文档流浮层渲染、与触发器严格等高同轴
+            - **四 Tab 悬浮胶囊导航 & 严苛入口预算**：一级入口重构为「背词 / 精听 / AI 教练 / 我的」，全 App 统一单一查词卡 Sheet（支持原地无弹窗改释义）
+            - **高密度背词首页与精听播放器**：60px 高密度词行（首屏 8~10 词）+ 单行互斥侧滑；精听 5 键播放坞向上外展胶囊、支持英 / 英+中 / 盲听模式与日文假名注音
           files: ${{ steps.meta.outputs.apk_name }}
           make_latest: true
         env:

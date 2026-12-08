@@ -200,20 +200,9 @@ export default function StudyPlanScreen() {
             <LineIcon name="chevron-left" size={22} color={theme.textPrimary} />
           </Pressable>
 
-          <Text style={[styles.headerTitle, { color: theme.textPrimary }]}>学习计划</Text>
+          <Text style={[styles.headerTitle, { color: theme.textPrimary }]}>词书计划</Text>
 
-          <Pressable
-            style={styles.pdfBtn}
-            hitSlop={8}
-            onPress={() =>
-              router.push({
-                pathname: '/plugin/[route]',
-                params: { route: 'pdf-export' },
-              })
-            }
-          >
-            <Text style={[styles.pdfText, { color: theme.accent }]}>PDF</Text>
-          </Pressable>
+          <View style={styles.iconBtn} />
         </View>
 
         {/* 在学书籍卡片（严格还原原版比例与间距） */}

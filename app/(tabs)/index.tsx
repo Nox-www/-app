@@ -1,31 +1,19 @@
 /**
  * app/(tabs)/index.tsx
  * --------------------------------------------------------
- * 图1 + 图2 + 图9 + 图10 首界面（启动直达列表背词主屏）：
- *   - 顶栏：☰ (图3) | < (上一天) | Day X ▼ (图2半屏面板) | > (下一天) | 🔍 (图8查词)
- *   - 列表：20+级跨词书红色不熟悉度竖条 + 3秒/+3会话冷却 + 左右滑操作 + 底部 [List 打卡]
- *   - 底部悬浮栏：左下 [List1] 单元切换 | 右下三圆钮（汉→英闪卡 / Miraa / 学习计划）
+ * Parro V3.2 背词首页（严格遵循 design_system.md §3.2、§4.2、§5.1）：
+ *   - 紧凑顶栏（固定高 44px）：左侧轻量进度 `Today · 38/60`，右侧 `[12月9日 ⌄]` 向左浮层弹出近 7 天等高胶囊
+ *   - 细进度条（4px）+ peach 连续打卡标记（纯展示）
+ *   - 高密度单词列表（60px/行，首屏 8~10 行；单行互斥侧滑：左滑不熟+1 / 右滑掌握；长按开全 App 唯一统一查词卡）
+ *   - 底部单元控制栏（严格锁死高 52px，零高度跳动）：
+ *       · [List 1] 向右浮层弹出 3 颗独立 36px 胶囊：(闪卡) (测验) (遮单词)
+ *       · [»] 向右浮层弹出今日其余单元独立 36px 胶囊：(1天后 L6) (2天后 L5) (加餐)
+ *       · 右侧 `完成打卡` 按钮（浮层展开时平滑淡出避让，收起后淡入）
  */
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import {
-  ActivityIndicator,
-  Alert,
-  FlatList,
-  Modal,
-  Pressable,
-  ScrollView,
-  StyleSheet,
-  Text,
-  TextInput,
-  View,
-} from 'react-native';
+import { FlatList, Pressable, StyleSheet, Text, View } from 'react-native';
 import { useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
-import Animated, {
-  FadeIn,
-  FadeOut,
-  LinearTransition,
-} from 'react-native-reanimated';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
 import { audioService } from '@core/audio/AudioService';
@@ -36,6 +24,7 @@ import {
   getOrCreateWordProgress,
   getWordsByIds,
   listAllStudyLists,
+  listAllWordProgress,
   listExtraWordsWithWordByDate,
   listProgressByWordIds,
   listStudyListsByBook,
@@ -44,48 +33,67 @@ import {
   upsertWordProgress,
 } from '@core/database/repositories';
 import { eventBus } from '@core/event-bus/EventBus';
-import {
-  addDaysToDateKey,
-  todayDateKey,
-} from '@core/scheduler/EbbinghausScheduler';
-
-const EBBINGHAUS_INTERVALS_DAYS = [1, 2, 3, 4] as const;
-
-function formatShortListLabel(list: StudyList, idx: number): string {
-  const m = list.title.match(/\d+/);
-  return m ? `List${Number.parseInt(m[0], 10)}` : `List${idx + 1}`;
-}
+import { addDaysToDateKey, todayDateKey } from '@core/scheduler/EbbinghausScheduler';
 import { useAppStore, useAppTheme } from '@core/state/appStore';
 import {
   resetUnfamiliarSessionCooldowns,
-  tryConsumeUnfamiliarIncrement,
   useUserContentStore,
 } from '@core/state/userContentStore';
-import { fontSize, radius, scaleFont, spacing } from '@core/theme/theme';
+import { radius, spacing } from '@core/theme/theme';
+import {
+  CapsuleExpand,
+  EmptyState,
+  Skeleton,
+  ToastBanner,
+  hapticSelection,
+  hapticSuccess,
+  usePortal,
+  useWordSheetStore,
+  type CapsuleExpandOption,
+} from '@core/ui';
 import {
   TantanWordRow,
   type RowDisplayMode,
 } from '@features/core-study/components/TantanWordRow';
 
-type SortMode = 'original' | 'alpha' | 'random' | 'marked';
+const EBBINGHAUS_INTERVALS_DAYS = [1, 2, 3, 4] as const;
 
 interface DayUnit {
   id: string;
   label: string;
+  shortLabel: string;
   tag: '新学' | '复习' | '加餐';
   list?: StudyList;
   wordIds: string[];
   reviewStageIndex?: number;
 }
 
+function formatShortListLabel(list: StudyList, idx: number): string {
+  const m = list.title.match(/\d+/);
+  return m ? `List ${Number.parseInt(m[0], 10)}` : `List ${idx + 1}`;
+}
+
+function formatDatePill(dateKey: string): string {
+  const parts = dateKey.split('-');
+  if (parts.length !== 3) return dateKey;
+  return `${Number.parseInt(parts[1], 10)}月${Number.parseInt(parts[2], 10)}日`;
+}
+
+function formatDayShort(dateKey: string): string {
+  const parts = dateKey.split('-');
+  if (parts.length !== 3) return dateKey;
+  return `${Number.parseInt(parts[2], 10)}日`;
+}
+
 export default function MainWordListScreen() {
   const theme = useAppTheme();
   const router = useRouter();
+  const portal = usePortal();
   const routeParams = useLocalSearchParams<{ dayOffset?: string }>();
   const settings = useAppStore((s) => s.settings);
   const refreshToday = useAppStore((s) => s.refreshToday);
   const customMeanings = useUserContentStore((s) => s.customMeanings);
-  const setCustomMeaning = useUserContentStore((s) => s.setCustomMeaning);
+  const openWordSheet = useWordSheetStore((s) => s.openWordSheet);
 
   const [dayOffset, setDayOffset] = useState(0);
   const [units, setUnits] = useState<DayUnit[]>([]);
@@ -93,20 +101,14 @@ export default function MainWordListScreen() {
   const [words, setWords] = useState<Word[]>([]);
   const [progressMap, setProgressMap] = useState<Record<string, WordStudyProgress>>({});
   const [loading, setLoading] = useState(true);
+  const [streakDays, setStreakDays] = useState(1);
 
   const [displayMode, setDisplayMode] = useState<RowDisplayMode>('mask_zh');
-  const [sortMode, setSortMode] = useState<SortMode>('original');
-  const [randomSeed, setRandomSeed] = useState(1);
   const [revealedIds, setRevealedIds] = useState<Record<string, boolean>>({});
+  const [checkedUnitIds, setCheckedUnitIds] = useState<Record<string, boolean>>({});
+  const [bottomExpandOpen, setBottomExpandOpen] = useState(false);
+  const [toastText, setToastText] = useState<string | null>(null);
 
-  // 图2 半屏控制面板状态
-  const [controlSheetOpen, setControlSheetOpen] = useState(false);
-  const [showQuizSubMenu, setShowQuizSubMenu] = useState(false);
-
-  // 左下 [List1] + [»] 双独立胶囊展开状态
-  const [unitCapsuleExpanded, setUnitCapsuleExpanded] = useState(false);
-
-  // 单行互斥侧滑控制器：同一时刻全列表最多仅允许一个单词行处于左滑或右滑状态
   const activeSwipeRef = useRef<{ wordId: string; close: () => void } | null>(null);
 
   const closeActiveSwipe = useCallback(() => {
@@ -123,6 +125,13 @@ export default function MainWordListScreen() {
     activeSwipeRef.current = { wordId, close: closeSelf };
   }, []);
 
+  const showToast = useCallback((msg: string) => {
+    setToastText(msg);
+    setTimeout(() => {
+      setToastText((curr) => (curr === msg ? null : curr));
+    }, 1800);
+  }, []);
+
   useEffect(() => {
     if (typeof routeParams.dayOffset === 'string') {
       const parsed = Number.parseInt(routeParams.dayOffset, 10);
@@ -132,35 +141,27 @@ export default function MainWordListScreen() {
     }
   }, [routeParams.dayOffset]);
 
-  // 图9 [编辑] 自定义释义弹窗
-  const [editingWord, setEditingWord] = useState<Word | null>(null);
-  const [editDraft, setEditDraft] = useState('');
-
-  // 顶部轻提示（如打卡成功 / 冷却提示）
-  const [toastText, setToastText] = useState<string | null>(null);
-
-  const showToast = useCallback((msg: string) => {
-    setToastText(msg);
-    setTimeout(() => {
-      setToastText((curr) => (curr === msg ? null : curr));
-    }, 1800);
-  }, []);
-
   const targetDateKey = useMemo(
     () => addDaysToDateKey(todayDateKey(), dayOffset),
     [dayOffset]
   );
 
-  // 计算当前是第几天（Day 1 起）
-  const dayNumber = Math.max(1, dayOffset + 1);
-
-  /** 加载当前 Day 对应的单元列表 */
   const loadDayUnits = useCallback(async () => {
     setLoading(true);
     try {
-      const books = await listWordBooks();
+      const [books, allProg] = await Promise.all([listWordBooks(), listAllWordProgress()]);
       const activeBook =
         books.find((b) => b.id === settings.activeBookId) ?? books[0] ?? null;
+
+      // 估算连续学习天数（按有打卡/复习记录的日期数）
+      const activeDays = new Set<string>();
+      for (const p of allProg) {
+        if (p.lastStudiedAt > 0) {
+          const d = new Date(p.lastStudiedAt);
+          activeDays.add(`${d.getFullYear()}-${d.getMonth() + 1}-${d.getDate()}`);
+        }
+      }
+      setStreakDays(Math.max(1, activeDays.size));
 
       const allLists = activeBook
         ? await listStudyListsByBook(activeBook.id)
@@ -169,27 +170,29 @@ export default function MainWordListScreen() {
       const nextUnits: DayUnit[] = [];
       const currentDayIdx = Math.max(0, dayOffset);
 
-      // 1. 与学习计划表完全同步：每天新学 1 个 List（Day1 -> List1, Day2 -> List2...）
       if (currentDayIdx < allLists.length) {
         const list = allLists[currentDayIdx];
+        const short = formatShortListLabel(list, currentDayIdx);
         nextUnits.push({
           id: `new_${list.id}`,
-          label: formatShortListLabel(list, currentDayIdx),
+          label: short,
+          shortLabel: short,
           tag: '新学',
           list,
           wordIds: list.wordIds,
         });
       }
 
-      // 2. 与学习计划表完全同步：1天后 / 2天后 / 3天后 / 4天后 复习单元
       for (let stage = 0; stage < EBBINGHAUS_INTERVALS_DAYS.length; stage += 1) {
         const offset = EBBINGHAUS_INTERVALS_DAYS[stage];
         const sourceIdx = currentDayIdx - offset;
         if (sourceIdx >= 0 && sourceIdx < allLists.length) {
           const list = allLists[sourceIdx];
+          const short = formatShortListLabel(list, sourceIdx);
           nextUnits.push({
             id: `rev_${list.id}_s${stage}`,
-            label: `${formatShortListLabel(list, sourceIdx)}`,
+            label: `${offset}天后 ${short.replace(' ', '')}`,
+            shortLabel: short,
             tag: '复习',
             list,
             wordIds: list.wordIds,
@@ -198,7 +201,6 @@ export default function MainWordListScreen() {
         }
       }
 
-      // 3. 额外加餐词
       const extras = await listExtraWordsWithWordByDate(targetDateKey);
       const extraIds = extras
         .map((e) => e.word?.id)
@@ -207,17 +209,19 @@ export default function MainWordListScreen() {
         nextUnits.push({
           id: `extra_${targetDateKey}`,
           label: `加餐 (${extraIds.length})`,
+          shortLabel: '加餐',
           tag: '加餐',
           wordIds: extraIds,
         });
       }
 
-      // 兜底：若当前 Day 溢出词书范围，展示最后一组 List
       if (nextUnits.length === 0 && allLists.length > 0) {
         const fallback = allLists[allLists.length - 1];
+        const short = formatShortListLabel(fallback, allLists.length - 1);
         nextUnits.push({
           id: `fallback_${fallback.id}`,
-          label: fallback.title.replace(/\s+/g, ''),
+          label: short,
+          shortLabel: short,
           tag: '新学',
           list: fallback,
           wordIds: fallback.wordIds,
@@ -226,23 +230,20 @@ export default function MainWordListScreen() {
 
       setUnits(nextUnits);
       setActiveUnitId((prev) =>
-        prev && nextUnits.some((u) => u.id === prev)
-          ? prev
-          : nextUnits[0]?.id ?? null
+        prev && nextUnits.some((u) => u.id === prev) ? prev : nextUnits[0]?.id ?? null
       );
     } catch (error: unknown) {
-      console.warn('[MainWordListScreen] 加载学习单元失败:', error);
+      console.warn('[ParroHome] 加载单元失败:', error);
     } finally {
       setLoading(false);
     }
-  }, [dayOffset, settings.activeBookId, settings.dailyNewListQuota, targetDateKey]);
+  }, [dayOffset, settings.activeBookId, targetDateKey]);
 
   const activeUnit = useMemo(
     () => units.find((u) => u.id === activeUnitId) ?? units[0] ?? null,
     [units, activeUnitId]
   );
 
-  /** 加载当前单元的所有单词 + 跨词书全局进度（unfamiliarCount） */
   const loadUnitWords = useCallback(async () => {
     if (!activeUnit || activeUnit.wordIds.length === 0) {
       setWords([]);
@@ -253,7 +254,6 @@ export default function MainWordListScreen() {
       getWordsByIds(activeUnit.wordIds),
       listProgressByWordIds(activeUnit.wordIds),
     ]);
-    // 按 wordIds 原始顺序排列
     const byId = new Map(loadedWords.map((w) => [w.id, w]));
     const ordered: Word[] = [];
     for (const id of activeUnit.wordIds) {
@@ -276,256 +276,299 @@ export default function MainWordListScreen() {
     void loadUnitWords();
   }, [loadUnitWords]);
 
-  /** 按图2排序规则输出展示列表 */
-  const sortedWords = useMemo(() => {
-    const list = [...words];
-    if (sortMode === 'alpha') {
-      return list.sort((a, b) => a.spelling.localeCompare(b.spelling));
-    }
-    if (sortMode === 'marked') {
-      return list.sort((a, b) => {
-        const ca = progressMap[a.id]?.unfamiliarCount ?? 0;
-        const cb = progressMap[b.id]?.unfamiliarCount ?? 0;
-        return cb - ca;
-      });
-    }
-    if (sortMode === 'random') {
-      // 确定性伪随机洗牌（随点击随机乱序刷新 randomSeed）
-      let seed = randomSeed;
-      for (let i = list.length - 1; i > 0; i -= 1) {
-        seed = (seed * 9301 + 49297) % 233280;
-        const j = Math.floor((seed / 233280) * (i + 1));
-        const tmp = list[i];
-        list[i] = list[j];
-        list[j] = tmp;
+  const revealedCount = useMemo(() => {
+    let n = 0;
+    for (const w of words) {
+      if (revealedIds[w.id] || progressMap[w.id]?.colorTag === 'mastered_green') {
+        n += 1;
       }
-      return list;
     }
-    return list;
-  }, [words, sortMode, progressMap, randomSeed]);
+    return n;
+  }, [progressMap, revealedIds, words]);
 
-  /** 点击右侧「点击显示」遮罩：只揭开释义，不加红 */
-  const handleRevealOnly = useCallback((wordId: string) => {
-    setRevealedIds((prev) => ({ ...prev, [wordId]: true }));
-  }, []);
+  const totalCount = words.length;
+  const remainingCount = Math.max(0, totalCount - revealedCount);
+  const progressPct = totalCount > 0 ? Math.min(100, Math.round((revealedCount / totalCount) * 100)) : 0;
+  const isCurrentChecked = activeUnit ? Boolean(checkedUnitIds[activeUnit.id]) : false;
 
-  /** 点击左侧单词（或揭开后再点整行）：发音 + 受冷却保护的红度+1 */
+  // ---------- 单词行唯一交互（§5.2） ----------
+
+  const handleRevealOnly = useCallback(
+    (wordId: string) => {
+      closeActiveSwipe();
+      setRevealedIds((prev) => ({ ...prev, [wordId]: true }));
+      const target = words.find((w) => w.id === wordId);
+      if (target) {
+        void audioService.speakWord(target.spelling, settings.accent, 1.0);
+      }
+    },
+    [closeActiveSwipe, settings.accent, words]
+  );
+
   const handleWordTap = useCallback(
     (word: Word) => {
-      void audioService.speakWord(word.spelling, settings.accent);
-      const check = tryConsumeUnfamiliarIncrement(word.id);
-      if (!check.allowed) {
-        if (check.reason === 'session_cap') {
-          showToast('本轮会话该词已达 +3 上限（仍可反复听音）');
-        }
-        return;
-      }
-      void adjustWordUnfamiliarCount(word.id, 1).then((updated) => {
-        setProgressMap((prev) => ({ ...prev, [word.id]: updated }));
-      });
+      closeActiveSwipe();
+      setRevealedIds((prev) => ({ ...prev, [word.id]: true }));
+      void audioService.speakWord(word.spelling, settings.accent, 1.0);
     },
-    [settings.accent, showToast]
+    [closeActiveSwipe, settings.accent]
   );
 
-  /** 图9：右滑「标记-1」 */
-  const handleDecrementUnfamiliar = useCallback((word: Word) => {
-    void adjustWordUnfamiliarCount(word.id, -1).then((updated) => {
-      setProgressMap((prev) => ({ ...prev, [word.id]: updated }));
-    });
-  }, []);
-
-  /** 图9：右滑「编辑」自定义释义 */
-  const handleEditMeaning = useCallback(
-    (word: Word) => {
-      const existing =
-        customMeanings[word.id] ??
-        word.meanings.map((m) => (m.pos ? `${m.pos}${m.zh}` : m.zh)).join('；');
-      setEditingWord(word);
-      setEditDraft(existing);
-    },
-    [customMeanings]
-  );
-
-  /** 图9：右滑「生词」 */
-  const handleToggleNotebook = useCallback(
-    (word: Word) => {
-      void getOrCreateWordProgress(word.id).then(async (curr) => {
-        const next = await upsertWordProgress({
-          ...curr,
-          inVocabNotebook: !curr.inVocabNotebook,
-        });
-        setProgressMap((prev) => ({ ...prev, [word.id]: next }));
-        showToast(next.inVocabNotebook ? `已加入生词本：${word.spelling}` : `已移出生词本`);
-      });
-    },
-    [showToast]
-  );
-
-  /** 图10：左滑「熟知」 */
-  const handleToggleMastered = useCallback(
-    (word: Word) => {
-      void getOrCreateWordProgress(word.id).then(async (curr) => {
-        const becomingMastered = curr.colorTag !== 'mastered_green';
-        const next = await upsertWordProgress({
-          ...curr,
-          colorTag: becomingMastered ? 'mastered_green' : 'known_blue',
-          nextReviewDate: becomingMastered ? null : addDaysToDateKey(todayDateKey(), 1),
-        });
-        setProgressMap((prev) => ({ ...prev, [word.id]: next }));
-        showToast(becomingMastered ? `已标为熟知词：${word.spelling}` : `已取消熟知标记`);
-      });
-    },
-    [showToast]
-  );
-
-  /** 长按单词行 -> 直达图8查词页 */
   const handleLongPress = useCallback(
     (word: Word) => {
-      router.push({
-        pathname: '/plugin/[route]',
-        params: { route: 'dictionary', word: word.spelling },
-      });
+      closeActiveSwipe();
+      hapticSelection();
+      openWordSheet({ word: word.spelling, wordObj: word, source: 'manual' });
     },
-    [router]
+    [closeActiveSwipe, openWordSheet]
   );
 
-  /** 图9 列表底部 [List 打卡] */
-  const handleCheckInList = useCallback(async () => {
-    if (!activeUnit) return;
-    try {
-      if (activeUnit.list) {
-        const stage = activeUnit.reviewStageIndex ?? 0;
-        await markReviewStageCompleted(activeUnit.list.id, stage, targetDateKey);
+  const handleIncrementUnfamiliar = useCallback(
+    async (word: Word) => {
+      const updated = await adjustWordUnfamiliarCount(word.id, 1);
+      setProgressMap((prev) => ({ ...prev, [word.id]: updated }));
+      showToast(`${word.spelling} 不熟 +1`);
+    },
+    [showToast]
+  );
+
+  const handleToggleMastered = useCallback(
+    async (word: Word) => {
+      const curr = await getOrCreateWordProgress(word.id);
+      const nextIsMastered = curr.colorTag !== 'mastered_green';
+      const updated = await upsertWordProgress({
+        ...curr,
+        colorTag: nextIsMastered ? 'mastered_green' : 'known_blue',
+        nextReviewDate: nextIsMastered ? null : addDaysToDateKey(todayDateKey(), 1),
+      });
+      setProgressMap((prev) => ({ ...prev, [word.id]: updated }));
+      if (nextIsMastered) {
+        setRevealedIds((prev) => ({ ...prev, [word.id]: true }));
       }
-      void audioService.playCorrect();
-      void eventBus.emit('session:finished', {
-        studiedCount: words.length,
-        date: targetDateKey,
-      });
-      await refreshToday();
-      showToast(`${activeUnit.label} 打卡完成，复习计划已更新`);
-    } catch (error: unknown) {
-      Alert.alert('打卡失败', String(error));
-    }
-  }, [activeUnit, refreshToday, showToast, targetDateKey, words.length]);
-
-  const openTrainingRoute = useCallback(
-    (route: string, extraParams?: Record<string, string>) => {
-      setControlSheetOpen(false);
-      setShowQuizSubMenu(false);
-      router.push({
-        pathname: '/plugin/[route]',
-        params: {
-          route,
-          listId: activeUnit?.list?.id ?? '',
-          ...extraParams,
-        },
-      });
+      showToast(nextIsMastered ? `已掌握 ${word.spelling}` : `已恢复 ${word.spelling}`);
     },
-    [activeUnit?.list?.id, router]
+    [showToast]
   );
+
+  // ---------- 打卡主按钮（§5.1） ----------
+
+  const handleCheckIn = useCallback(async () => {
+    if (!activeUnit) return;
+    if (remainingCount > 0 && !isCurrentChecked) {
+      // 轻触未揭完提示：快速揭开或告知剩余词数
+      showToast(`还有 ${remainingCount} 个词未揭开，点右侧遮罩即可揭开`);
+      return;
+    }
+
+    hapticSuccess();
+    setCheckedUnitIds((prev) => ({ ...prev, [activeUnit.id]: true }));
+
+    if (activeUnit.list && typeof activeUnit.reviewStageIndex === 'number') {
+      await markReviewStageCompleted(activeUnit.list.id, activeUnit.reviewStageIndex);
+    }
+
+    await eventBus.emit('session:finished', {
+      studiedCount: words.length,
+      date: todayDateKey(),
+    });
+    void refreshToday();
+
+    // 自动切入下一个未打卡单元
+    const nextUnchecked = units.find(
+      (u) => u.id !== activeUnit.id && !checkedUnitIds[u.id]
+    );
+    if (nextUnchecked) {
+      showToast(`${activeUnit.shortLabel} 打卡完成，已切入 ${nextUnchecked.label}`);
+      setActiveUnitId(nextUnchecked.id);
+    } else {
+      showToast(`今日 ${activeUnit.shortLabel} 打卡完成`);
+    }
+  }, [
+    activeUnit,
+    checkedUnitIds,
+    isCurrentChecked,
+    progressMap,
+    refreshToday,
+    remainingCount,
+    showToast,
+    units,
+    words,
+  ]);
+
+  // ---------- 三个等高 CapsuleExpand 选项 ----------
+
+  // 1. 顶栏日期胶囊（向左浮层弹出近 7 天，高 32px）
+  const dateOptions = useMemo<CapsuleExpandOption[]>(() => {
+    const offsets = [-2, -1, 0, 1, 2, 3, 4];
+    return offsets.map((off) => {
+      const dk = addDaysToDateKey(todayDateKey(), off);
+      return {
+        id: `day_${off}`,
+        label: off === 0 ? '今天' : formatDayShort(dk),
+        active: off === dayOffset,
+        dot: off >= 0,
+        onPress: () => setDayOffset(Math.max(0, off)),
+      };
+    });
+  }, [dayOffset]);
+
+  // 2. 左下 [List 1] 胶囊（向右浮层弹出 3 颗独立 36px 胶囊：闪卡 / 测验 / 遮单词）
+  const listActionOptions = useMemo<CapsuleExpandOption[]>(
+    () => [
+      {
+        id: 'flashcard',
+        label: '闪卡',
+        icon: 'layers',
+        onPress: () =>
+          router.push({
+            pathname: '/study/session',
+            params: {
+              mode: 'zh_to_en_flashcard',
+              listId: activeUnit?.list?.id ?? '',
+            },
+          }),
+      },
+      {
+        id: 'quiz',
+        label: '测验',
+        icon: 'edit-3',
+        onPress: () =>
+          router.push({
+            pathname: '/study/quiz',
+            params: {
+              listId: activeUnit?.list?.id ?? '',
+            },
+          }),
+      },
+      {
+        id: 'mask_en',
+        label: '遮单词',
+        icon: displayMode === 'mask_en' ? 'eye-off' : 'eye',
+        active: displayMode === 'mask_en',
+        onPress: () => {
+          setRevealedIds({});
+          setDisplayMode((prev) => (prev === 'mask_en' ? 'mask_zh' : 'mask_en'));
+        },
+      },
+    ],
+    [activeUnit?.list?.id, displayMode, router]
+  );
+
+  // 3. 左下 [»] 胶囊（向右浮层弹出今日其余单元独立 36px 胶囊）
+  const unitSwitchOptions = useMemo<CapsuleExpandOption[]>(() => {
+    const others = units.filter((u) => u.id !== activeUnit?.id);
+    const listToShow = others.length > 0 ? others : units;
+    return listToShow.map((u) => ({
+      id: u.id,
+      label: u.label,
+      active: u.id === activeUnit?.id,
+      tone: u.tag === '加餐' ? 'peach' : 'default',
+      onPress: () => setActiveUnitId(u.id),
+    }));
+  }, [activeUnit?.id, units]);
+
+  const checkInReady = remainingCount === 0 && totalCount > 0;
 
   return (
-    <SafeAreaView style={[styles.safe, { backgroundColor: theme.bg }]} edges={['top', 'bottom']}>
-      {/* ================= 顶栏（极简线条图标） ================= */}
+    <SafeAreaView style={[styles.safe, { backgroundColor: theme.bg }]} edges={['top']}>
+      {/* ================= 紧凑顶栏（锁死高 44px，零高度跳动） ================= */}
       <View style={styles.topBar}>
-        <Pressable
-          style={styles.topIconBtn}
-          hitSlop={8}
-          onPress={() => {
-            closeActiveSwipe();
-            router.push('/(tabs)/profile');
-          }}
-        >
-          <LineIcon name="menu" size={21} color={theme.textPrimary} />
-        </Pressable>
+        <Text style={[styles.progressHeadline, { color: theme.textPrimary }]}>
+          {dayOffset === 0 ? 'Today' : `Day ${dayOffset + 1}`} ·{' '}
+          <Text style={{ color: theme.accent }}>
+            {revealedCount}/{totalCount}
+          </Text>
+        </Text>
 
-        <View style={styles.dayNavGroup}>
-          <Pressable
-            style={styles.dayArrowBtn}
-            hitSlop={8}
-            onPress={() => {
-              closeActiveSwipe();
-              setDayOffset((d) => Math.max(0, d - 1));
-            }}
-          >
-            <LineIcon
-              name="chevron-left"
-              size={20}
-              color={dayOffset === 0 ? theme.textTertiary : theme.textPrimary}
-            />
-          </Pressable>
-
-          <Pressable
-            style={styles.dayTitleBtn}
-            onPress={() => {
-              closeActiveSwipe();
-              setShowQuizSubMenu(false);
-              setControlSheetOpen(true);
-            }}
-          >
-            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
+        <CapsuleExpand
+          direction="left"
+          capsuleHeight={32}
+          options={dateOptions}
+          renderTrigger={({ open, toggle }) => (
+            <Pressable
+              hitSlop={4}
+              onPress={toggle}
+              style={[
+                styles.dateTrigger,
+                {
+                  backgroundColor: open ? theme.mint : theme.sunken,
+                  borderColor: open ? theme.accent : 'transparent',
+                },
+              ]}
+            >
               <Text
                 style={[
-                  styles.dayTitleText,
-                  { color: theme.textPrimary, fontSize: scaleFont(17, settings.fontScale) },
+                  styles.dateTriggerText,
+                  { color: open ? theme.onMint : theme.textSecondary },
                 ]}
               >
-                Day {dayNumber}
+                {formatDatePill(targetDateKey)}
               </Text>
               <LineIcon
-                name={controlSheetOpen ? 'chevron-up' : 'chevron-down'}
-                size={15}
-                color={theme.textSecondary}
+                name={open ? 'chevron-up' : 'chevron-down'}
+                size={14}
+                color={open ? theme.onMint : theme.textSecondary}
               />
-            </View>
-          </Pressable>
-
-          <Pressable
-            style={styles.dayArrowBtn}
-            hitSlop={8}
-            onPress={() => {
-              closeActiveSwipe();
-              setDayOffset((d) => d + 1);
-            }}
-          >
-            <LineIcon name="chevron-right" size={20} color={theme.textPrimary} />
-          </Pressable>
-        </View>
-
-        <Pressable
-          style={styles.topIconBtn}
-          hitSlop={8}
-          onPress={() => {
-            closeActiveSwipe();
-            router.push({
-              pathname: '/plugin/[route]',
-              params: { route: 'dictionary' },
-            });
-          }}
-        >
-          <LineIcon name="search" size={20} color={theme.textPrimary} />
-        </Pressable>
+            </Pressable>
+          )}
+        />
       </View>
 
-      {/* 轻提示条 */}
-      {toastText && (
-        <View style={[styles.toastBar, { backgroundColor: theme.accentSoft, borderColor: theme.accent }]}>
-          <Text style={[styles.toastText, { color: theme.accent }]}>{toastText}</Text>
+      {/* ================= 4px 细进度条 + peach 连续打卡标记（纯展示） ================= */}
+      <View style={styles.metaRow}>
+        <View style={[styles.progressTrack, { backgroundColor: theme.sunken }]}>
+          <View
+            style={[
+              styles.progressFill,
+              {
+                backgroundColor: theme.accent,
+                width: `${progressPct}%`,
+              },
+            ]}
+          />
         </View>
-      )}
+        <View
+          style={[
+            styles.streakBadge,
+            {
+              backgroundColor: theme.semantic.peach.bg,
+              borderColor: theme.semantic.peach.border,
+            },
+          ]}
+        >
+          <Text style={[styles.streakText, { color: theme.semantic.peach.fg }]}>
+            连续 {streakDays} 天
+          </Text>
+        </View>
+      </View>
 
-      {/* ================= 单词主列表（单行互斥侧滑 + 连续无缺口 R 角） ================= */}
+      {/* ================= 高密度单词列表（首屏 8~10 行） ================= */}
       {loading ? (
-        <View style={styles.centerBox}>
-          <ActivityIndicator color={theme.accent} />
+        <View style={styles.skeletonWrap}>
+          {[0, 1, 2, 3, 4, 5, 6, 7].map((i) => (
+            <Skeleton key={i} height={60} borderRadius={radius.md} />
+          ))}
+        </View>
+      ) : words.length === 0 ? (
+        <View style={styles.emptyWrap}>
+          <EmptyState
+            icon="book-open"
+            title="当前单元暂无待背单词"
+            description="可在「我的 → 词书计划」切换词书，或导入自定义词表。"
+            actionLabel="查看词书计划"
+            onAction={() => router.push('/(tabs)/books')}
+          />
         </View>
       ) : (
-        <FlatList
-          data={sortedWords}
+        <FlatList<Word>
+          data={words}
           keyExtractor={(item) => item.id}
           contentContainerStyle={styles.listContent}
-          onScrollBeginDrag={closeActiveSwipe}
+          showsVerticalScrollIndicator={false}
+          onScrollBeginDrag={() => {
+            closeActiveSwipe();
+            portal.closeAllExpands();
+          }}
           renderItem={({ item, index }) => (
             <TantanWordRow
               index={index}
@@ -540,446 +583,124 @@ export default function MainWordListScreen() {
               onRevealOnly={handleRevealOnly}
               onWordTap={handleWordTap}
               onLongPress={handleLongPress}
-              onDecrementUnfamiliar={handleDecrementUnfamiliar}
-              onEditMeaning={handleEditMeaning}
-              onToggleNotebook={handleToggleNotebook}
-              onToggleMastered={handleToggleMastered}
+              onIncrementUnfamiliar={(w) => void handleIncrementUnfamiliar(w)}
+              onToggleMastered={(w) => void handleToggleMastered(w)}
               onSwipeActive={handleSwipeActive}
             />
           )}
-          ListEmptyComponent={
-            <View style={styles.centerBox}>
-              <Text style={{ color: theme.textSecondary, fontSize: fontSize.body }}>
-                当前单元暂无单词，点击右下角日历切换词书计划
-              </Text>
-            </View>
-          }
-          ListFooterComponent={
-            sortedWords.length > 0 ? (
-              <Pressable
-                style={[styles.checkInBtn, { backgroundColor: theme.accent }]}
-                onPress={() => void handleCheckInList()}
-              >
-                <Text style={[styles.checkInText, { color: theme.onAccent }]}>
-                  List 打卡
-                </Text>
-              </Pressable>
-            ) : undefined
-          }
         />
       )}
 
-      {/* ================= 底部悬浮栏（图1 · 双独立胶囊 + Liquid Glass 大一圈异材质展开弹窗） ================= */}
-      <View style={[styles.bottomBar, { backgroundColor: theme.bg, borderTopColor: theme.divider }]}>
-        <View style={styles.unitCapsuleHost}>
-          {/* 胶囊 ①：独立的当前 List 胶囊（尺寸恒定 36px 高） */}
-          <Pressable
-            style={({ pressed }) => [
-              styles.standaloneListCapsule,
-              {
-                backgroundColor: theme.card,
-                borderColor: theme.cardBorder,
-                opacity: pressed ? 0.8 : 1,
-              },
-            ]}
-            onPress={() => setUnitCapsuleExpanded((v) => !v)}
-          >
-            <Text style={[styles.unitPillText, { color: theme.textPrimary }]} numberOfLines={1}>
-              {activeUnit?.label ?? 'List1'}
-            </Text>
-          </Pressable>
-
-          {/* 胶囊 ②：独立的展开符号胶囊（本身 36x36 与符号大小始终不变；点击向右展开为大一圈 48px 异材质弹窗托盘） */}
-          {!unitCapsuleExpanded ? (
-            <Pressable
-              accessibilityLabel="展开单元列表"
-              style={({ pressed }) => [
-                styles.expandSymbolCapsule,
-                {
-                  backgroundColor: theme.card,
-                  borderColor: theme.cardBorder,
-                  transform: [{ scale: pressed ? 0.94 : 1 }],
-                },
-              ]}
-              hitSlop={6}
-              onPress={() => setUnitCapsuleExpanded(true)}
-            >
-              <LineIcon name="chevrons-right" size={16} color={theme.accent} />
-            </Pressable>
-          ) : (
-            <Animated.View
-              entering={FadeIn.duration(170)}
-              exiting={FadeOut.duration(130)}
-              layout={LinearTransition.springify().damping(19).stiffness(220)}
-              style={[
-                styles.expandedGlassPopup,
-                {
-                  backgroundColor: theme.glassBg,
-                  borderColor: theme.glassBorder,
-                },
-              ]}
-            >
-              {/* 展开符号本身及其 36x36 胶囊尺寸保持完全不变 */}
+      {/* ================= 底部单元控制栏（严格锁死高 52px，零高度跳动！） ================= */}
+      <View style={[styles.unitControlBar, { backgroundColor: theme.bg }]}>
+        <View style={styles.leftCapsules}>
+          {/* 胶囊 ①：[List 1] -> 向右同轴浮层弹出 (闪卡) (测验) (遮单词) */}
+          <CapsuleExpand
+            direction="right"
+            capsuleHeight={36}
+            options={listActionOptions}
+            onOpenChange={setBottomExpandOpen}
+            renderTrigger={({ open, toggle }) => (
               <Pressable
-                accessibilityLabel="收起单元列表"
-                style={({ pressed }) => [
-                  styles.expandSymbolCapsule,
+                hitSlop={4}
+                onPress={toggle}
+                style={[
+                  styles.listPill,
                   {
-                    backgroundColor: theme.glassInnerPill,
-                    borderColor: theme.cardBorder,
-                    transform: [{ scale: pressed ? 0.94 : 1 }],
+                    backgroundColor: open ? theme.mint : theme.card,
+                    borderColor: open ? theme.accent : theme.cardBorder,
                   },
                 ]}
-                hitSlop={6}
-                onPress={() => setUnitCapsuleExpanded(false)}
               >
-                <LineIcon name="chevrons-left" size={16} color={theme.accent} />
+                <Text
+                  style={[
+                    styles.listPillText,
+                    { color: open ? theme.onMint : theme.textPrimary },
+                  ]}
+                  numberOfLines={1}
+                >
+                  {activeUnit?.shortLabel ?? 'List 1'}
+                </Text>
+                {open ? <LineIcon name="x" size={14} color={theme.onMint} /> : null}
               </Pressable>
+            )}
+          />
 
-              {/* 内部每一个 List 都独立作为一个完整外壳胶囊 */}
-              <ScrollView
-                horizontal
-                showsHorizontalScrollIndicator={false}
-                contentContainerStyle={styles.unitScrollContent}
+          {/* 胶囊 ②：[»] -> 向右同轴浮层弹出今日其余单元 */}
+          <CapsuleExpand
+            direction="right"
+            capsuleHeight={36}
+            options={unitSwitchOptions}
+            onOpenChange={setBottomExpandOpen}
+            renderTrigger={({ open, toggle }) => (
+              <Pressable
+                hitSlop={4}
+                onPress={toggle}
+                accessibilityLabel="切换今日学习单元"
+                style={[
+                  styles.chevronPill,
+                  {
+                    backgroundColor: open ? theme.mint : theme.card,
+                    borderColor: open ? theme.accent : theme.cardBorder,
+                  },
+                ]}
               >
-                {units.map((u) => {
-                  const selected = u.id === activeUnit?.id;
-                  return (
-                    <Pressable
-                      key={u.id}
-                      style={({ pressed }) => [
-                        styles.innerIndependentListCapsule,
-                        {
-                          backgroundColor: selected ? theme.accent : theme.glassInnerPill,
-                          borderColor: selected ? theme.accent : theme.cardBorder,
-                          transform: [{ scale: pressed ? 0.95 : 1 }],
-                        },
-                      ]}
-                      onPress={() => {
-                        setActiveUnitId(u.id);
-                        setUnitCapsuleExpanded(false);
-                      }}
-                    >
-                      <Text
-                        style={[
-                          styles.unitChipText,
-                          { color: selected ? theme.onAccent : theme.textPrimary },
-                        ]}
-                        numberOfLines={1}
-                      >
-                        {u.label}
-                      </Text>
-                      {u.tag !== '新学' && (
-                        <Text
-                          style={{
-                            fontSize: 10,
-                            fontWeight: '700',
-                            marginLeft: 4,
-                            color: selected ? theme.onAccent : theme.accent,
-                            opacity: 0.9,
-                          }}
-                        >
-                          {u.tag}
-                        </Text>
-                      )}
-                    </Pressable>
-                  );
-                })}
-              </ScrollView>
-            </Animated.View>
-          )}
+                <LineIcon
+                  name={open ? 'chevrons-left' : 'chevrons-right'}
+                  size={16}
+                  color={open ? theme.onMint : theme.textSecondary}
+                />
+              </Pressable>
+            )}
+          />
         </View>
 
-        {/* 右下：3 个线条图标圆形按钮（闪卡 / Miraa / 学习计划） */}
-        {!unitCapsuleExpanded && (
-          <Animated.View
-            entering={FadeIn.duration(150)}
-            style={styles.bottomActions}
+        {/* 右侧打卡按钮：浮层展开时原地淡出避让（opacity: 0），收起后恢复，栏高 0 变化 */}
+        <View
+          pointerEvents={bottomExpandOpen ? 'none' : 'auto'}
+          style={{ opacity: bottomExpandOpen ? 0 : 1 }}
+        >
+          <Pressable
+            hitSlop={4}
+            onPress={() => void handleCheckIn()}
+            style={({ pressed }) => [
+              styles.checkInBtn,
+              {
+                backgroundColor: isCurrentChecked
+                  ? theme.semantic.mintGreen.bg
+                  : checkInReady
+                    ? theme.mint
+                    : theme.sunken,
+                transform: [{ scale: pressed ? 0.97 : 1 }],
+              },
+            ]}
           >
-            <Pressable
-              accessibilityLabel="闪卡背词"
-              style={({ pressed }) => [
-                styles.circleActionBtn,
+            {isCurrentChecked ? (
+              <LineIcon name="check" size={15} color={theme.semantic.mintGreen.fg} />
+            ) : null}
+            <Text
+              style={[
+                styles.checkInText,
                 {
-                  backgroundColor: theme.card,
-                  borderColor: theme.cardBorder,
-                  transform: [{ scale: pressed ? 0.93 : 1 }],
+                  color: isCurrentChecked
+                    ? theme.semantic.mintGreen.fg
+                    : checkInReady
+                      ? theme.onMint
+                      : theme.textSecondary,
                 },
               ]}
-              onPress={() => {
-                closeActiveSwipe();
-                router.push({
-                  pathname: '/study/session',
-                  params: {
-                    mode: 'zh_to_en_flashcard',
-                    listId: activeUnit?.list?.id ?? '',
-                  },
-                });
-              }}
             >
-              <LineIcon name="layers" size={18} color={theme.accent} />
-            </Pressable>
-
-            <Pressable
-              accessibilityLabel="Miraa 精听"
-              style={({ pressed }) => [
-                styles.circleActionBtn,
-                {
-                  backgroundColor: theme.card,
-                  borderColor: theme.cardBorder,
-                  transform: [{ scale: pressed ? 0.93 : 1 }],
-                },
-              ]}
-              onPress={() => {
-                closeActiveSwipe();
-                router.push({
-                  pathname: '/plugin/[route]',
-                  params: { route: 'miraa' },
-                });
-              }}
-            >
-              <LineIcon name="headphones" size={18} color={theme.accent} />
-            </Pressable>
-
-            <Pressable
-              accessibilityLabel="学习计划"
-              style={({ pressed }) => [
-                styles.circleActionBtn,
-                {
-                  backgroundColor: theme.card,
-                  borderColor: theme.cardBorder,
-                  transform: [{ scale: pressed ? 0.93 : 1 }],
-                },
-              ]}
-              onPress={() => {
-                closeActiveSwipe();
-                router.push('/(tabs)/books');
-              }}
-            >
-              <LineIcon name="calendar" size={18} color={theme.textPrimary} />
-            </Pressable>
-          </Animated.View>
-        )}
+              {isCurrentChecked
+                ? '已打卡'
+                : checkInReady
+                  ? '完成打卡'
+                  : `还剩 ${remainingCount} 词`}
+            </Text>
+          </Pressable>
+        </View>
       </View>
 
-      {/* ================= 图2：点击 Day X ▼ 弹出半屏控制面板 ================= */}
-      <Modal
-        visible={controlSheetOpen}
-        transparent
-        animationType="slide"
-        onRequestClose={() => setControlSheetOpen(false)}
-      >
-        <Pressable style={styles.modalOverlay} onPress={() => setControlSheetOpen(false)}>
-          <Pressable
-            style={[styles.sheetCard, { backgroundColor: theme.card, borderColor: theme.cardBorder }]}
-            onPress={() => undefined}
-          >
-            <Text style={[styles.sheetSectionTitle, { color: theme.textSecondary }]}>单词显示</Text>
-            <View style={[styles.segmentRow, { backgroundColor: theme.sunken }]}>
-              {(
-                [
-                  { key: 'show_all', label: '中英显示' },
-                  { key: 'mask_zh', label: '遮罩中文' },
-                  { key: 'mask_en', label: '遮罩英文' },
-                ] as const
-              ).map((opt) => {
-                const active = displayMode === opt.key;
-                return (
-                  <Pressable
-                    key={opt.key}
-                    style={[
-                      styles.segmentItem,
-                      active && { backgroundColor: theme.maskBlock },
-                    ]}
-                    onPress={() => {
-                      setDisplayMode(opt.key);
-                      setRevealedIds({});
-                    }}
-                  >
-                    <Text
-                      style={[
-                        styles.segmentText,
-                        { color: active ? theme.textPrimary : theme.textSecondary },
-                      ]}
-                    >
-                      {opt.label}
-                    </Text>
-                  </Pressable>
-                );
-              })}
-            </View>
-
-            <Text style={[styles.sheetSectionTitle, { color: theme.textSecondary, marginTop: 16 }]}>
-              单词排序
-            </Text>
-            <View style={[styles.segmentRow, { backgroundColor: theme.sunken }]}>
-              {(
-                [
-                  { key: 'original', label: '原始排序' },
-                  { key: 'alpha', label: '字母正序' },
-                  { key: 'random', label: '随机乱序' },
-                  { key: 'marked', label: '标记排序' },
-                ] as const
-              ).map((opt) => {
-                const active = sortMode === opt.key;
-                return (
-                  <Pressable
-                    key={opt.key}
-                    style={[
-                      styles.segmentItem,
-                      active && { backgroundColor: theme.maskBlock },
-                    ]}
-                    onPress={() => {
-                      setSortMode(opt.key);
-                      if (opt.key === 'random') {
-                        setRandomSeed((s) => s + 1);
-                      }
-                    }}
-                  >
-                    <Text
-                      style={[
-                        styles.segmentText,
-                        { color: active ? theme.textPrimary : theme.textSecondary },
-                      ]}
-                    >
-                      {opt.label}
-                    </Text>
-                  </Pressable>
-                );
-              })}
-            </View>
-
-            <View style={styles.trainingHeaderRow}>
-              <Text style={[styles.sheetSectionTitle, { color: theme.textSecondary, marginTop: 18 }]}>
-                {showQuizSubMenu ? '选择题测试 · 选择模式' : '单词训练'}
-              </Text>
-              {showQuizSubMenu && (
-                <Pressable onPress={() => setShowQuizSubMenu(false)}>
-                  <Text style={{ color: theme.accent, fontSize: 13, marginTop: 18 }}>‹ 返回训练</Text>
-                </Pressable>
-              )}
-            </View>
-
-            <View style={[styles.trainingBox, { backgroundColor: theme.sunken }]}>
-              {!showQuizSubMenu ? (
-                <>
-                  <Pressable
-                    style={[styles.trainingRow, { borderBottomColor: theme.divider }]}
-                    onPress={() => openTrainingRoute('walkman')}
-                  >
-                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
-                      <LineIcon name="headphones" size={17} color={theme.accent} />
-                      <Text style={[styles.trainingRowLabel, { color: theme.textPrimary }]}>
-                        随身听
-                      </Text>
-                    </View>
-                    <LineIcon name="chevron-right" size={16} color={theme.textTertiary} />
-                  </Pressable>
-                  <Pressable
-                    style={[styles.trainingRow, { borderBottomColor: theme.divider }]}
-                    onPress={() => openTrainingRoute('spelling-dictation')}
-                  >
-                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
-                      <LineIcon name="edit-2" size={17} color={theme.accent} />
-                      <Text style={[styles.trainingRowLabel, { color: theme.textPrimary }]}>
-                        单词拼写
-                      </Text>
-                    </View>
-                    <LineIcon name="chevron-right" size={16} color={theme.textTertiary} />
-                  </Pressable>
-                  <Pressable
-                    style={[styles.trainingRow, { borderBottomWidth: 0 }]}
-                    onPress={() => setShowQuizSubMenu(true)}
-                  >
-                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
-                      <LineIcon name="check-square" size={17} color={theme.accent} />
-                      <Text style={[styles.trainingRowLabel, { color: theme.textPrimary }]}>
-                        选择题测试
-                      </Text>
-                    </View>
-                    <LineIcon name="chevron-right" size={16} color={theme.textTertiary} />
-                  </Pressable>
-                </>
-              ) : (
-                <>
-                  <Pressable
-                    style={[styles.trainingRow, { borderBottomColor: theme.divider }]}
-                    onPress={() => openTrainingRoute('choice-quiz', { direction: 'en_to_zh' })}
-                  >
-                    <Text style={[styles.trainingRowLabel, { color: theme.textPrimary }]}>
-                      英选汉（4个选项）
-                    </Text>
-                    <Text style={{ color: theme.accent, fontWeight: '600' }}>开始</Text>
-                  </Pressable>
-                  <Pressable
-                    style={[styles.trainingRow, { borderBottomWidth: 0 }]}
-                    onPress={() => openTrainingRoute('choice-quiz', { direction: 'zh_to_en' })}
-                  >
-                    <Text style={[styles.trainingRowLabel, { color: theme.textPrimary }]}>
-                      汉选英（4个选项）
-                    </Text>
-                    <Text style={{ color: theme.accent, fontWeight: '600' }}>开始</Text>
-                  </Pressable>
-                </>
-              )}
-            </View>
-          </Pressable>
-        </Pressable>
-      </Modal>
-
-      {/* ================= 图9 右滑「编辑」自定义释义弹窗 ================= */}
-      <Modal
-        visible={editingWord !== null}
-        transparent
-        animationType="fade"
-        onRequestClose={() => setEditingWord(null)}
-      >
-        <Pressable style={styles.centerOverlay} onPress={() => setEditingWord(null)}>
-          <Pressable
-            style={[styles.dialogCard, { backgroundColor: theme.card, borderColor: theme.cardBorder }]}
-            onPress={() => undefined}
-          >
-            <Text style={[styles.sheetTitle, { color: theme.textPrimary }]}>
-              编辑释义 · {editingWord?.spelling}
-            </Text>
-            <TextInput
-              value={editDraft}
-              onChangeText={setEditDraft}
-              multiline
-              placeholder="输入你的专属释义，留空则恢复词书原释义"
-              placeholderTextColor={theme.textTertiary}
-              style={[
-                styles.editInput,
-                {
-                  backgroundColor: theme.sunken,
-                  color: theme.textPrimary,
-                  borderColor: theme.cardBorder,
-                },
-              ]}
-            />
-            <View style={styles.dialogActions}>
-              <Pressable
-                style={[styles.dialogBtn, { backgroundColor: theme.sunken }]}
-                onPress={() => setEditingWord(null)}
-              >
-                <Text style={{ color: theme.textSecondary }}>取消</Text>
-              </Pressable>
-              <Pressable
-                style={[styles.dialogBtn, { backgroundColor: theme.accent }]}
-                onPress={() => {
-                  if (editingWord) {
-                    void setCustomMeaning(editingWord.id, editDraft);
-                  }
-                  setEditingWord(null);
-                  showToast('自定义释义已保存');
-                }}
-              >
-                <Text style={{ color: theme.onAccent, fontWeight: '600' }}>保存</Text>
-              </Pressable>
-            </View>
-          </Pressable>
-        </Pressable>
-      </Modal>
+      <ToastBanner message={toastText} />
     </SafeAreaView>
   );
 }
@@ -987,269 +708,118 @@ export default function MainWordListScreen() {
 const styles = StyleSheet.create({
   safe: { flex: 1 },
   topBar: {
+    height: 44,
+    paddingHorizontal: 20,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    paddingHorizontal: spacing.lg,
-    paddingVertical: 10,
   },
-  topIconBtn: {
-    width: 36,
-    height: 36,
-    alignItems: 'center',
-    justifyContent: 'center',
+  progressHeadline: {
+    fontSize: 18,
+    fontWeight: '800',
+    letterSpacing: -0.2,
   },
-  topIconText: {
-    fontSize: 20,
-    fontWeight: '500',
-  },
-  dayNavGroup: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 18,
-  },
-  dayArrowBtn: {
-    paddingHorizontal: 6,
-    paddingVertical: 2,
-  },
-  dayArrowText: {
-    fontSize: 24,
-    lineHeight: 26,
-    fontWeight: '400',
-  },
-  dayTitleBtn: {
-    paddingHorizontal: 8,
-    paddingVertical: 4,
-  },
-  dayTitleText: {
-    fontWeight: '600',
-  },
-  toastBar: {
-    marginHorizontal: spacing.md,
-    marginBottom: 6,
-    paddingVertical: 6,
+  dateTrigger: {
+    height: 32,
     paddingHorizontal: 12,
-    borderRadius: radius.sm,
+    borderRadius: radius.pill,
     borderWidth: StyleSheet.hairlineWidth,
-    alignItems: 'center',
-  },
-  toastText: {
-    fontSize: 12,
-    fontWeight: '600',
-  },
-  centerBox: {
-    flex: 1,
-    alignItems: 'center',
-    justifyContent: 'center',
-    padding: spacing.xl,
-  },
-  listContent: {
-    paddingTop: 4,
-    paddingBottom: 24,
-  },
-  checkInBtn: {
-    marginHorizontal: spacing.md,
-    marginTop: 14,
-    marginBottom: 10,
-    height: 48,
-    borderRadius: radius.pill,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  checkInText: {
-    fontSize: 16,
-    fontWeight: '700',
-  },
-  bottomBar: {
     flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'space-between',
-    paddingHorizontal: spacing.lg,
-    paddingVertical: 10,
-    borderTopWidth: StyleSheet.hairlineWidth,
-    gap: 12,
-  },
-  unitCapsuleHost: {
-    flex: 1,
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-    minWidth: 0,
-  },
-  standaloneListCapsule: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    paddingHorizontal: 16,
-    height: 36,
-    borderRadius: radius.pill,
-    borderWidth: 1,
-    flexShrink: 0,
-  },
-  expandSymbolCapsule: {
-    width: 36,
-    height: 36,
-    borderRadius: 18,
-    borderWidth: 1,
-    alignItems: 'center',
-    justifyContent: 'center',
-    flexShrink: 0,
-  },
-  expandedGlassPopup: {
-    flex: 1,
-    flexDirection: 'row',
-    alignItems: 'center',
-    height: 48,
-    paddingHorizontal: 6,
-    borderRadius: 24,
-    borderWidth: 1,
-    gap: 6,
-  },
-  unitScrollContent: {
-    alignItems: 'center',
-    paddingRight: 4,
-    gap: 6,
-  },
-  innerIndependentListCapsule: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    height: 36,
-    paddingHorizontal: 14,
-    borderRadius: radius.pill,
-    borderWidth: 1,
-  },
-  unitChipText: {
-    fontSize: 13,
-    fontWeight: '600',
-  },
-  unitChevron: {
-    fontSize: 15,
-    fontWeight: '700',
-    includeFontPadding: false,
-  },
-  unitPillText: {
-    fontSize: 14,
-    fontWeight: '600',
-  },
-  bottomActions: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 12,
-    flexShrink: 0,
-  },
-  circleActionBtn: {
-    width: 38,
-    height: 38,
-    borderRadius: 19,
-    borderWidth: StyleSheet.hairlineWidth,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  circleIcon: {
-    fontSize: 17,
-    fontWeight: '600',
-  },
-  modalOverlay: {
-    flex: 1,
-    backgroundColor: 'rgba(0,0,0,0.48)',
-    justifyContent: 'flex-end',
-  },
-  sheetCard: {
-    borderTopLeftRadius: 22,
-    borderTopRightRadius: 22,
-    padding: 20,
-    paddingBottom: 30,
-    borderTopWidth: StyleSheet.hairlineWidth,
-  },
-  sheetTitle: {
-    fontSize: 16,
-    fontWeight: '700',
-    marginBottom: 14,
-  },
-  sheetSectionTitle: {
-    fontSize: 12,
-    fontWeight: '600',
-    marginBottom: 8,
-  },
-  segmentRow: {
-    flexDirection: 'row',
-    borderRadius: radius.md,
-    padding: 3,
     gap: 4,
   },
-  segmentItem: {
-    flex: 1,
-    paddingVertical: 10,
-    borderRadius: radius.sm,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  segmentText: {
+  dateTriggerText: {
     fontSize: 13,
     fontWeight: '600',
   },
-  trainingHeaderRow: {
+  metaRow: {
+    paddingHorizontal: 20,
+    paddingBottom: 10,
     flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'space-between',
+    gap: 10,
   },
-  trainingBox: {
-    borderRadius: radius.md,
+  progressTrack: {
+    flex: 1,
+    height: 4,
+    borderRadius: 2,
     overflow: 'hidden',
   },
-  trainingRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    paddingHorizontal: 14,
-    paddingVertical: 14,
-    borderBottomWidth: StyleSheet.hairlineWidth,
+  progressFill: {
+    height: '100%',
+    borderRadius: 2,
   },
-  trainingRowLabel: {
-    fontSize: 15,
-    fontWeight: '500',
-  },
-  unitOptionRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    paddingHorizontal: 14,
-    paddingVertical: 13,
-    borderRadius: radius.md,
-    borderWidth: 1,
-    marginBottom: 8,
-  },
-  centerOverlay: {
-    flex: 1,
-    backgroundColor: 'rgba(0,0,0,0.52)',
+  streakBadge: {
+    height: 22,
+    paddingHorizontal: 9,
+    borderRadius: radius.pill,
+    borderWidth: StyleSheet.hairlineWidth,
     alignItems: 'center',
     justifyContent: 'center',
+  },
+  streakText: {
+    fontSize: 11,
+    fontWeight: '700',
+  },
+  skeletonWrap: {
+    flex: 1,
+    paddingHorizontal: 20,
+    gap: 8,
+  },
+  emptyWrap: {
+    flex: 1,
     padding: 20,
+    justifyContent: 'center',
   },
-  dialogCard: {
-    width: '100%',
-    maxWidth: 400,
-    borderRadius: radius.lg,
-    padding: 18,
-    borderWidth: StyleSheet.hairlineWidth,
+  listContent: {
+    paddingTop: 2,
+    paddingBottom: 12,
   },
-  editInput: {
-    minHeight: 88,
-    borderRadius: radius.md,
-    borderWidth: StyleSheet.hairlineWidth,
-    padding: 12,
-    fontSize: 14,
-    textAlignVertical: 'top',
-  },
-  dialogActions: {
+  /** 红线 ①：写死高度 52px，严禁 minHeight 或自适应撑高 */
+  unitControlBar: {
+    height: 52,
+    paddingHorizontal: 20,
     flexDirection: 'row',
-    justifyContent: 'flex-end',
-    gap: 10,
-    marginTop: 14,
+    alignItems: 'center',
+    justifyContent: 'space-between',
   },
-  dialogBtn: {
-    paddingHorizontal: 18,
-    paddingVertical: 10,
-    borderRadius: radius.md,
+  leftCapsules: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  listPill: {
+    height: 36,
+    paddingHorizontal: 14,
+    borderRadius: radius.pill,
+    borderWidth: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+  },
+  listPillText: {
+    fontSize: 13,
+    fontWeight: '700',
+  },
+  chevronPill: {
+    width: 36,
+    height: 36,
+    borderRadius: radius.pill,
+    borderWidth: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  checkInBtn: {
+    height: 36,
+    paddingHorizontal: 16,
+    borderRadius: radius.pill,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 5,
+  },
+  checkInText: {
+    fontSize: 13,
+    fontWeight: '700',
   },
 });

@@ -182,8 +182,25 @@ export default function MyContentScreen() {
         >
           <LineIcon name="chevron-left" size={22} color={theme.textPrimary} />
         </Pressable>
-        <Text style={[styles.headerTitle, { color: theme.textPrimary }]}>我的内容</Text>
-        <View style={styles.backBtn} />
+        <Text style={[styles.headerTitle, { color: theme.textPrimary }]}>生词本</Text>
+        <Pressable
+          hitSlop={8}
+          style={{
+            height: 32,
+            paddingHorizontal: 10,
+            borderRadius: radius.pill,
+            backgroundColor: theme.sunken,
+            flexDirection: 'row',
+            alignItems: 'center',
+            gap: 4,
+          }}
+          onPress={() =>
+            router.push({ pathname: '/plugin/[route]', params: { route: 'pdf-export' } })
+          }
+        >
+          <LineIcon name="printer" size={14} color={theme.accent} />
+          <Text style={{ color: theme.accent, fontSize: 12, fontWeight: '700' }}>PDF</Text>
+        </Pressable>
       </View>
 
       <ScrollView contentContainerStyle={styles.body}>

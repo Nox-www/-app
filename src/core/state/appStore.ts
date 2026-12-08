@@ -35,10 +35,14 @@ import { bootstrapAllPlugins } from '../../features/registerAllPlugins';
 import { audioService } from '../audio/AudioService';
 import { useUserContentStore } from './userContentStore';
 import {
+  DEFAULT_THEME_SEED,
   getTheme,
+  normalizeHex,
   type AppTheme,
   type FontScaleMode,
   type ThemeMode,
+  type ThemeSeed,
+  type ThemeSoftness,
 } from '../theme/theme';
 
 import cet4CoreBook from '../../../assets/wordbooks/cet4_core.json';
@@ -57,6 +61,7 @@ export type PreferredStudyMode = Extract<PracticeMode, 'list_mask' | 'zh_to_en_f
 
 export interface AppSettings {
   themeMode: ThemeMode;
+  themeSeed: ThemeSeed;
   fontScale: FontScaleMode;
   accent: 'us' | 'uk';
   dailyNewListQuota: number;
@@ -64,12 +69,14 @@ export interface AppSettings {
   preferredStudyMode: PreferredStudyMode;
   reminderEnabled: boolean;
   reminderTime: string;
+  hasCompletedOnboarding: boolean;
 }
 
 const SETTINGS_KV_KEY = 'app_settings';
 
 const DEFAULT_SETTINGS: AppSettings = {
   themeMode: 'light',
+  themeSeed: { ...DEFAULT_THEME_SEED },
   fontScale: 'normal',
   accent: 'us',
   dailyNewListQuota: DEFAULT_DAILY_NEW_LIST_QUOTA,
@@ -77,14 +84,26 @@ const DEFAULT_SETTINGS: AppSettings = {
   preferredStudyMode: 'list_mask',
   reminderEnabled: false,
   reminderTime: '21:00',
+  hasCompletedOnboarding: true,
 };
 
+function sanitizeThemeSeed(raw: Partial<ThemeSeed> | undefined): ThemeSeed {
+  if (!raw || typeof raw !== 'object') return { ...DEFAULT_THEME_SEED };
+  const hex = typeof raw.hex === 'string' ? normalizeHex(raw.hex) ?? DEFAULT_THEME_SEED.hex : DEFAULT_THEME_SEED.hex;
+  const softness: ThemeSoftness =
+    raw.softness === 'soft' || raw.softness === 'vivid' || raw.softness === 'mid'
+      ? raw.softness
+      : DEFAULT_THEME_SEED.softness;
+  return { hex, softness };
+}
+
 function sanitizeSettings(raw: Partial<AppSettings> | null): AppSettings {
-  if (raw === null || typeof raw !== 'object') return { ...DEFAULT_SETTINGS };
+  if (raw === null || typeof raw !== 'object') return { ...DEFAULT_SETTINGS, themeSeed: { ...DEFAULT_THEME_SEED } };
   const themeMode: ThemeMode =
     raw.themeMode === 'light' || raw.themeMode === 'dark' || raw.themeMode === 'system'
       ? raw.themeMode
       : DEFAULT_SETTINGS.themeMode;
+  const themeSeed = sanitizeThemeSeed(raw.themeSeed);
   const fontScale: FontScaleMode =
     raw.fontScale === 'small' || raw.fontScale === 'large' || raw.fontScale === 'normal'
       ? raw.fontScale
@@ -104,8 +123,10 @@ function sanitizeSettings(raw: Partial<AppSettings> | null): AppSettings {
     typeof raw.reminderTime === 'string' && /^\d{2}:\d{2}$/.test(raw.reminderTime)
       ? raw.reminderTime
       : DEFAULT_SETTINGS.reminderTime;
+  const hasCompletedOnboarding = raw.hasCompletedOnboarding !== false;
   return {
     themeMode,
+    themeSeed,
     fontScale,
     accent,
     dailyNewListQuota,
@@ -113,6 +134,7 @@ function sanitizeSettings(raw: Partial<AppSettings> | null): AppSettings {
     preferredStudyMode,
     reminderEnabled,
     reminderTime,
+    hasCompletedOnboarding,
   };
 }
 
@@ -143,6 +165,7 @@ interface AppStoreState {
   refreshTomorrowExtraCount: () => Promise<void>;
   addExtraWordsForTomorrow: (rawText: string) => Promise<number>;
   setThemeMode: (mode: ThemeMode) => void;
+  setThemeSeed: (seed: ThemeSeed) => void;
   toggleLightDarkTheme: () => void;
   setFontScale: (scale: FontScaleMode) => void;
   setAccent: (accent: 'us' | 'uk') => void;
@@ -150,6 +173,7 @@ interface AppStoreState {
   setActiveBookId: (bookId: string | null) => void;
   setPreferredStudyMode: (mode: PreferredStudyMode) => void;
   setReminder: (enabled: boolean, time?: string) => void;
+  completeOnboarding: () => void;
 }
 
 let initializePromise: Promise<void> | null = null;
@@ -279,6 +303,13 @@ export const useAppStore = create<AppStoreState>()((set, get) => ({
     persistSettings(settings);
   },
 
+  setThemeSeed: (seed) => {
+    const nextSeed = sanitizeThemeSeed(seed);
+    const settings = { ...get().settings, themeSeed: nextSeed };
+    set({ settings });
+    persistSettings(settings);
+  },
+
   toggleLightDarkTheme: () => {
     const current = get().settings.themeMode;
     const next: ThemeMode = current === 'light' ? 'dark' : 'light';
@@ -329,6 +360,12 @@ export const useAppStore = create<AppStoreState>()((set, get) => ({
     set({ settings });
     persistSettings(settings);
   },
+
+  completeOnboarding: () => {
+    const settings = { ...get().settings, hasCompletedOnboarding: true };
+    set({ settings });
+    persistSettings(settings);
+  },
 }));
 
 // ==========================================================
@@ -337,6 +374,7 @@ export const useAppStore = create<AppStoreState>()((set, get) => ({
 
 export function useAppTheme(): AppTheme {
   const themeMode = useAppStore((state) => state.settings.themeMode);
+  const themeSeed = useAppStore((state) => state.settings.themeSeed);
   const systemScheme = useColorScheme();
-  return getTheme(themeMode, systemScheme);
+  return getTheme(themeMode, systemScheme, themeSeed);
 }

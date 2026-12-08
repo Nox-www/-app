@@ -1,35 +1,31 @@
 /**
  * app/(tabs)/profile.tsx
  * --------------------------------------------------------
- * 图3 个人中心页（严格按用户确认项 A2）：
- *   - 顶栏：< 返回首界面 | 右上 ✨ 一键切换深/浅主题 + ⚙️ 进入图11设置页
- *   - 居中极简头像与昵称 `~`
- *   - 清爽四宫格（彻底移除炭币、装备解锁、客服）：
- *       1. 我的内容（进图12）
- *       2. 明日额外加词（快捷弹窗批量加词）
- *       3. AI 口语陪练（进 AI 外教）
- *       4. 百宝箱（收纳词书管理、PDF 导出、Miraa 阅读器、Skill 入口）
- *   - 底部：同步数据：上次时间 🔄（点击一键同步）
+ * Parro V3.2 一级 Tab「我的」（strictly §4.2、§5.8）：
+ *   - 严苛入口预算：砍掉右上 ⚙、主题切换魔法棒、独立收藏句格子、独立导出 PDF 格子
+ *   - 顶部问候与统计卡（纯展示）
+ *   - 2 个马卡龙入口格：[词书计划] / [生词本]（内含生词/熟词/收藏句/明日额外词及导出 PDF）
+ *   - 单行「设置 ›」（全 App 唯一进入设置与自定义主题色的入口）
+ *   - 底部轻量状态行：已同步 · N 分钟前 ⟳
  */
 
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import {
   ActivityIndicator,
-  Alert,
-  Modal,
   Pressable,
   ScrollView,
   StyleSheet,
   Text,
-  TextInput,
   View,
 } from 'react-native';
-import { useRouter } from 'expo-router';
+import { useFocusEffect, useRouter } from 'expo-router';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
 import { LineIcon } from '@core/components/LineIcon';
+import { listAllWordProgress } from '@core/database/repositories';
 import { useAppStore, useAppTheme } from '@core/state/appStore';
-import { fontSize, radius, spacing } from '@core/theme/theme';
+import { radius, spacing } from '@core/theme/theme';
+import { Card, hapticSelection } from '@core/ui';
 import { useSyncSettingsStore } from '@features/ext-sync-settings/syncStore';
 
 function formatRelativeSync(ts: number): string {
@@ -37,19 +33,17 @@ function formatRelativeSync(ts: number): string {
   const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
   if (diffSec < 60) return '刚刚';
   const diffMin = Math.floor(diffSec / 60);
-  if (diffMin < 60) return `${diffMin}分钟前`;
+  if (diffMin < 60) return `${diffMin} 分钟前`;
   const diffHour = Math.floor(diffMin / 60);
-  if (diffHour < 24) return `${diffHour}小时前`;
-  const diffDay = Math.floor(diffHour / 24);
-  return `${diffDay}天前`;
+  if (diffHour < 24) return `${diffHour} 小时前`;
+  return `${Math.floor(diffHour / 24)} 天前`;
 }
 
-export default function PersonalCenterScreen() {
+export default function ParroProfileScreen() {
   const theme = useAppTheme();
   const router = useRouter();
-  const toggleLightDarkTheme = useAppStore((s) => s.toggleLightDarkTheme);
   const tomorrowExtraCount = useAppStore((s) => s.tomorrowExtraCount);
-  const addExtraWordsForTomorrow = useAppStore((s) => s.addExtraWordsForTomorrow);
+  const totalWordCount = useAppStore((s) => s.totalWordCount);
 
   const syncHydrate = useSyncSettingsStore((s) => s.hydrate);
   const syncNow = useSyncSettingsStore((s) => s.syncNow);
@@ -57,26 +51,39 @@ export default function PersonalCenterScreen() {
   const syncBusy = useSyncSettingsStore((s) => s.busy);
   const syncSaved = useSyncSettingsStore((s) => s.saved);
 
-  const [extraModalOpen, setExtraModalOpen] = useState(false);
-  const [extraDraft, setExtraDraft] = useState('');
-  const [toolboxOpen, setToolboxOpen] = useState(false);
+  const [learnedCount, setLearnedCount] = useState(0);
+  const [notebookCount, setNotebookCount] = useState(0);
+  const [activeDaysCount, setActiveDaysCount] = useState(1);
 
   useEffect(() => {
     void syncHydrate();
   }, [syncHydrate]);
 
-  const handleAddExtra = async () => {
-    const added = await addExtraWordsForTomorrow(extraDraft);
-    if (added <= 0) {
-      Alert.alert('未识别到有效英文单词', '支持单个输入或换行/逗号批量粘贴英文单词。');
-      return;
-    }
-    setExtraDraft('');
-    setExtraModalOpen(false);
-    Alert.alert('已加入明日额外待背池', `成功添加 ${added} 个单词，不受每日固定配额限制。`);
-  };
+  useFocusEffect(
+    useCallback(() => {
+      void listAllWordProgress()
+        .then((all) => {
+          let learned = 0;
+          let nb = 0;
+          const days = new Set<string>();
+          for (const p of all) {
+            if (p.colorTag !== 'unlearned' || p.totalReviewCount > 0) learned += 1;
+            if (p.inVocabNotebook) nb += 1;
+            if (p.lastStudiedAt > 0) {
+              const d = new Date(p.lastStudiedAt);
+              days.add(`${d.getFullYear()}-${d.getMonth() + 1}-${d.getDate()}`);
+            }
+          }
+          setLearnedCount(learned);
+          setNotebookCount(nb);
+          setActiveDaysCount(Math.max(1, days.size));
+        })
+        .catch(() => undefined);
+    }, [])
+  );
 
   const handleSyncPress = async () => {
+    hapticSelection();
     if (!syncSaved.enabled || !syncSaved.baseUrl.trim()) {
       router.push('/settings');
       return;
@@ -85,269 +92,140 @@ export default function PersonalCenterScreen() {
   };
 
   return (
-    <SafeAreaView style={[styles.safe, { backgroundColor: theme.bg }]} edges={['top', 'bottom']}>
-      {/* 顶栏：< 返回 | 右上 切换主题 + 进入设置（纯线条图标） */}
+    <SafeAreaView style={[styles.safe, { backgroundColor: theme.bg }]} edges={['top']}>
       <View style={styles.topBar}>
-        <Pressable
-          style={styles.iconBtn}
-          hitSlop={8}
-          onPress={() => {
-            if (router.canGoBack()) {
-              router.back();
-            } else {
-              router.replace('/');
-            }
-          }}
-        >
-          <LineIcon name="chevron-left" size={22} color={theme.textPrimary} />
-        </Pressable>
-
-        <View style={styles.topRightIcons}>
-          <Pressable style={styles.iconBtn} hitSlop={8} onPress={toggleLightDarkTheme}>
-            <LineIcon
-              name={theme.mode === 'dark' ? 'sun' : 'moon'}
-              size={20}
-              color={theme.accent}
-            />
-          </Pressable>
-          <Pressable
-            style={styles.iconBtn}
-            hitSlop={8}
-            onPress={() => router.push('/settings')}
-          >
-            <LineIcon name="settings" size={20} color={theme.textPrimary} />
-          </Pressable>
-        </View>
+        <Text style={[styles.pageTitle, { color: theme.textPrimary }]}>我的</Text>
       </View>
 
-      <ScrollView contentContainerStyle={styles.scrollBody}>
-        {/* 居中极简头像与昵称 */}
-        <View style={styles.avatarSection}>
-          <View
-            style={[
-              styles.avatarCircle,
-              { backgroundColor: theme.card, borderColor: theme.cardBorder },
-            ]}
-          >
-            <LineIcon name="book-open" size={30} color={theme.accent} />
-          </View>
-          <Text style={[styles.nickname, { color: theme.textPrimary }]}>炭语精听</Text>
-        </View>
-
-        {/* 清爽四宫格（纯线条图标 + 柔和薄荷绿/淡黄圆角色块） */}
-        <View style={styles.grid}>
-          <Pressable
-            style={({ pressed }) => [
-              styles.gridCard,
-              {
-                backgroundColor: theme.card,
-                borderColor: theme.cardBorder,
-                transform: [{ scale: pressed ? 0.97 : 1 }],
-              },
-            ]}
-            onPress={() => router.push('/my-content')}
-          >
-            <View style={[styles.gridIconBox, { backgroundColor: theme.accentSoft }]}>
-              <LineIcon name="file-text" size={22} color={theme.accent} />
+      <ScrollView contentContainerStyle={styles.body} showsVerticalScrollIndicator={false}>
+        {/* 顶部问候与统计卡（纯展示） */}
+        <Card style={styles.heroCard}>
+          <View style={styles.heroTop}>
+            <View style={[styles.avatar, { backgroundColor: theme.mint }]}>
+              <LineIcon name="feather" size={22} color={theme.onMint} />
             </View>
-            <Text style={[styles.gridTitle, { color: theme.textPrimary }]}>我的内容</Text>
-            <Text style={[styles.gridSub, { color: theme.textSecondary }]}>
-              {tomorrowExtraCount > 0
-                ? `含明日额外 ${tomorrowExtraCount} 词`
-                : '已学 · 待学 · 明日额外词'}
-            </Text>
-          </Pressable>
-
-          <Pressable
-            style={({ pressed }) => [
-              styles.gridCard,
-              {
-                backgroundColor: theme.card,
-                borderColor: theme.cardBorder,
-                transform: [{ scale: pressed ? 0.97 : 1 }],
-              },
-            ]}
-            onPress={() =>
-              router.push({
-                pathname: '/plugin/[route]',
-                params: { route: 'ai-tutor' },
-              })
-            }
-          >
-            <View style={[styles.gridIconBox, { backgroundColor: theme.highlightYellow }]}>
-              <LineIcon name="mic" size={22} color={theme.highlightYellowText} />
-            </View>
-            <Text style={[styles.gridTitle, { color: theme.textPrimary }]}>对讲口语陪练</Text>
-            <Text style={[styles.gridSub, { color: theme.textSecondary }]}>
-              开口跟读 · 真声纠音对话
-            </Text>
-          </Pressable>
-
-          <Pressable
-            style={({ pressed }) => [
-              styles.gridCard,
-              {
-                backgroundColor: theme.card,
-                borderColor: theme.cardBorder,
-                transform: [{ scale: pressed ? 0.97 : 1 }],
-              },
-            ]}
-            onPress={() => router.push('/skill-viewer')}
-          >
-            <View style={[styles.gridIconBox, { backgroundColor: theme.sunken }]}>
-              <LineIcon name="code" size={22} color={theme.accent} />
-            </View>
-            <Text style={[styles.gridTitle, { color: theme.textPrimary }]}>AI Skill 原文</Text>
-            <Text style={[styles.gridSub, { color: theme.textSecondary }]}>导出给外部语音 AI</Text>
-          </Pressable>
-
-          <Pressable
-            style={({ pressed }) => [
-              styles.gridCard,
-              {
-                backgroundColor: theme.card,
-                borderColor: theme.cardBorder,
-                transform: [{ scale: pressed ? 0.97 : 1 }],
-              },
-            ]}
-            onPress={() => setToolboxOpen(true)}
-          >
-            <View style={[styles.gridIconBox, { backgroundColor: theme.accentSoft }]}>
-              <LineIcon name="grid" size={22} color={theme.accent} />
-            </View>
-            <Text style={[styles.gridTitle, { color: theme.textPrimary }]}>百宝箱</Text>
-            <Text style={[styles.gridSub, { color: theme.textSecondary }]}>词书导入 · 插件工具</Text>
-          </Pressable>
-        </View>
-      </ScrollView>
-
-      {/* 底部：同步数据状态栏 */}
-      <Pressable
-        style={styles.syncFooter}
-        onPress={() => void handleSyncPress()}
-        disabled={syncBusy === 'sync'}
-      >
-        {syncBusy === 'sync' ? (
-          <ActivityIndicator size="small" color={theme.accent} />
-        ) : (
-          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-            <LineIcon name="refresh-cw" size={13} color={theme.textSecondary} />
-            <Text style={[styles.syncText, { color: theme.textSecondary }]}>
-              同步数据：{formatRelativeSync(lastSyncAt)}
-            </Text>
-          </View>
-        )}
-      </Pressable>
-
-      {/* 明日额外加词弹窗 */}
-      <Modal
-        visible={extraModalOpen}
-        transparent
-        animationType="fade"
-        onRequestClose={() => setExtraModalOpen(false)}
-      >
-        <Pressable style={styles.overlay} onPress={() => setExtraModalOpen(false)}>
-          <Pressable
-            style={[styles.dialog, { backgroundColor: theme.card, borderColor: theme.cardBorder }]}
-            onPress={() => undefined}
-          >
-            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, marginBottom: 6 }}>
-              <LineIcon name="plus-circle" size={17} color={theme.accent} />
-              <Text style={[styles.dialogTitle, { color: theme.textPrimary, marginBottom: 0 }]}>
-                加入明日额外待背词池
+            <View style={{ flex: 1 }}>
+              <Text style={[styles.brandName, { color: theme.textPrimary }]}>Parro</Text>
+              <Text style={{ color: theme.textSecondary, fontSize: 13, marginTop: 2 }}>
+                像云朵一样轻的学习台 · V3
               </Text>
             </View>
-            <Text style={[styles.dialogHint, { color: theme.textSecondary }]}>
-              直接输入或粘贴多个英文单词（空格、换行或逗号隔开），自动去重并排入明日计划。
-            </Text>
-            <TextInput
-              value={extraDraft}
-              onChangeText={setExtraDraft}
-              multiline
-              placeholder="例如：ephemeral, ubiquitous, pragmatic"
-              placeholderTextColor={theme.textTertiary}
-              style={[
-                styles.input,
-                {
-                  backgroundColor: theme.sunken,
-                  color: theme.textPrimary,
-                  borderColor: theme.cardBorder,
-                },
-              ]}
-            />
-            <View style={styles.dialogRow}>
-              <Pressable
-                style={[styles.dialogBtn, { backgroundColor: theme.sunken }]}
-                onPress={() => setExtraModalOpen(false)}
-              >
-                <Text style={{ color: theme.textSecondary }}>取消</Text>
-              </Pressable>
-              <Pressable
-                style={[styles.dialogBtn, { backgroundColor: theme.accent }]}
-                onPress={() => void handleAddExtra()}
-              >
-                <Text style={{ color: theme.onAccent, fontWeight: '600' }}>加入明日计划</Text>
-              </Pressable>
-            </View>
-          </Pressable>
-        </Pressable>
-      </Modal>
+          </View>
 
-      {/* 百宝箱弹窗 */}
-      <Modal
-        visible={toolboxOpen}
-        transparent
-        animationType="slide"
-        onRequestClose={() => setToolboxOpen(false)}
-      >
-        <Pressable style={styles.sheetOverlay} onPress={() => setToolboxOpen(false)}>
+          <View style={styles.statsRow}>
+            <View style={[styles.statBox, { backgroundColor: theme.sunken }]}>
+              <Text style={[styles.statVal, { color: theme.accent }]}>{learnedCount}</Text>
+              <Text style={[styles.statLabel, { color: theme.textSecondary }]}>累计已学</Text>
+            </View>
+            <View style={[styles.statBox, { backgroundColor: theme.semantic.peach.bg }]}>
+              <Text style={[styles.statVal, { color: theme.semantic.peach.fg }]}>
+                {activeDaysCount}天
+              </Text>
+              <Text style={[styles.statLabel, { color: theme.semantic.peach.fg }]}>坚持天数</Text>
+            </View>
+            <View style={[styles.statBox, { backgroundColor: theme.sunken }]}>
+              <Text style={[styles.statVal, { color: theme.textPrimary }]}>{totalWordCount}</Text>
+              <Text style={[styles.statLabel, { color: theme.textSecondary }]}>词库总词</Text>
+            </View>
+          </View>
+        </Card>
+
+        {/* 2 个马卡龙入口格：[词书计划] / [生词本]（§5.8） */}
+        <View style={styles.twoGrid}>
           <Pressable
-            style={[styles.sheetCard, { backgroundColor: theme.card, borderColor: theme.cardBorder }]}
-            onPress={() => undefined}
+            style={({ pressed }) => [
+              styles.entryCard,
+              {
+                backgroundColor: theme.card,
+                borderColor: theme.cardBorder,
+                transform: [{ scale: pressed ? 0.97 : 1 }],
+              },
+            ]}
+            onPress={() => {
+              hapticSelection();
+              router.push('/(tabs)/books');
+            }}
           >
-            <Text style={[styles.dialogTitle, { color: theme.textPrimary }]}>百宝箱</Text>
-            {(
-              [
-                { icon: 'book', label: '词书导入与学习计划', action: () => router.push('/(tabs)/books') },
-                {
-                  icon: 'printer',
-                  label: '导出双栏词表 PDF',
-                  action: () =>
-                    router.push({ pathname: '/plugin/[route]', params: { route: 'pdf-export' } }),
-                },
-                {
-                  icon: 'headphones',
-                  label: 'Miraa 全媒介精听阅读',
-                  action: () =>
-                    router.push({ pathname: '/plugin/[route]', params: { route: 'miraa' } }),
-                },
-                {
-                  icon: 'code',
-                  label: '查看 / 导出外部 AI Skill 原文',
-                  action: () => router.push('/skill-viewer'),
-                },
-              ] as const
-            ).map((item) => (
-              <Pressable
-                key={item.label}
-                style={[styles.toolRow, { backgroundColor: theme.sunken }]}
-                onPress={() => {
-                  setToolboxOpen(false);
-                  item.action();
-                }}
-              >
-                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
-                  <LineIcon name={item.icon} size={17} color={theme.accent} />
-                  <Text style={{ color: theme.textPrimary, fontSize: 15, fontWeight: '500' }}>
-                    {item.label}
-                  </Text>
-                </View>
-                <LineIcon name="chevron-right" size={16} color={theme.textTertiary} />
-              </Pressable>
-            ))}
+            <View style={[styles.entryIcon, { backgroundColor: theme.mint }]}>
+              <LineIcon name="book-open" size={20} color={theme.onMint} />
+            </View>
+            <Text style={[styles.entryTitle, { color: theme.textPrimary }]}>词书计划</Text>
+            <Text style={[styles.entrySub, { color: theme.textSecondary }]}>
+              切换词书 · 复习日程
+            </Text>
           </Pressable>
+
+          <Pressable
+            style={({ pressed }) => [
+              styles.entryCard,
+              {
+                backgroundColor: theme.card,
+                borderColor: theme.cardBorder,
+                transform: [{ scale: pressed ? 0.97 : 1 }],
+              },
+            ]}
+            onPress={() => {
+              hapticSelection();
+              router.push('/my-content');
+            }}
+          >
+            <View style={[styles.entryIcon, { backgroundColor: theme.semantic.lemon.bg }]}>
+              <LineIcon name="bookmark" size={20} color={theme.semantic.lemon.fg} />
+            </View>
+            <Text style={[styles.entryTitle, { color: theme.textPrimary }]}>生词本</Text>
+            <Text style={[styles.entrySub, { color: theme.textSecondary }]}>
+              {notebookCount} 生词 · {tomorrowExtraCount} 加餐
+            </Text>
+          </Pressable>
+        </View>
+
+        {/* 单行「设置 ›」（全 App 唯一入口：外观与主题色 / 学习 / AI 与 Skill / 同步） */}
+        <Pressable
+          style={({ pressed }) => [
+            styles.settingsRow,
+            {
+              backgroundColor: theme.card,
+              borderColor: theme.cardBorder,
+              transform: [{ scale: pressed ? 0.985 : 1 }],
+            },
+          ]}
+          onPress={() => {
+            hapticSelection();
+            router.push('/settings');
+          }}
+        >
+          <View style={styles.settingsLeft}>
+            <View style={[styles.settingsIconBox, { backgroundColor: theme.sunken }]}>
+              <LineIcon name="sliders" size={18} color={theme.accent} />
+            </View>
+            <View>
+              <Text style={[styles.settingsTitle, { color: theme.textPrimary }]}>设置</Text>
+              <Text style={{ color: theme.textSecondary, fontSize: 12, marginTop: 2 }}>
+                外观主题色 · 发音 · AI 与 Skill · 云同步
+              </Text>
+            </View>
+          </View>
+          <LineIcon name="chevron-right" size={18} color={theme.textTertiary} />
         </Pressable>
-      </Modal>
+
+        {/* 底部轻量同步状态行 */}
+        <Pressable
+          style={styles.syncRow}
+          disabled={syncBusy === 'sync'}
+          onPress={() => void handleSyncPress()}
+        >
+          {syncBusy === 'sync' ? (
+            <ActivityIndicator size="small" color={theme.accent} />
+          ) : (
+            <>
+              <Text style={{ color: theme.textSecondary, fontSize: 13 }}>
+                已同步 · {formatRelativeSync(lastSyncAt)}
+              </Text>
+              <LineIcon name="refresh-cw" size={14} color={theme.accent} />
+            </>
+          )}
+        </Pressable>
+      </ScrollView>
     </SafeAreaView>
   );
 }
@@ -355,159 +233,114 @@ export default function PersonalCenterScreen() {
 const styles = StyleSheet.create({
   safe: { flex: 1 },
   topBar: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    paddingHorizontal: spacing.lg,
-    paddingVertical: 10,
-  },
-  iconBtn: {
-    width: 38,
-    height: 38,
-    alignItems: 'center',
+    height: 48,
+    paddingHorizontal: 20,
     justifyContent: 'center',
   },
-  backGlyph: {
-    fontSize: 30,
-    lineHeight: 32,
+  pageTitle: {
+    fontSize: 24,
+    fontWeight: '800',
+    letterSpacing: -0.4,
   },
-  topRightIcons: {
+  body: {
+    paddingHorizontal: 20,
+    paddingTop: 8,
+    paddingBottom: 28,
+    gap: 14,
+  },
+  heroCard: {
+    gap: 16,
+  },
+  heroTop: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 8,
+    gap: 14,
   },
-  topRightGlyph: {
-    fontSize: 21,
-  },
-  scrollBody: {
-    flexGrow: 1,
-    paddingHorizontal: spacing.lg,
-    paddingTop: 18,
-  },
-  avatarSection: {
-    alignItems: 'center',
-    marginBottom: 36,
-  },
-  avatarCircle: {
-    width: 82,
-    height: 82,
-    borderRadius: 41,
-    borderWidth: 2,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  avatarEmoji: {
-    fontSize: 34,
-  },
-  nickname: {
-    marginTop: 12,
-    fontSize: 18,
-    fontWeight: '600',
-  },
-  grid: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    justifyContent: 'space-between',
-    gap: 12,
-  },
-  gridCard: {
-    width: '48%',
-    minHeight: 144,
-    borderRadius: radius.lg,
-    borderWidth: StyleSheet.hairlineWidth,
-    alignItems: 'center',
-    justifyContent: 'center',
-    padding: spacing.md,
-  },
-  gridIconBox: {
+  avatar: {
     width: 52,
     height: 52,
+    borderRadius: 26,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  brandName: {
+    fontSize: 20,
+    fontWeight: '800',
+  },
+  statsRow: {
+    flexDirection: 'row',
+    gap: 10,
+  },
+  statBox: {
+    flex: 1,
     borderRadius: radius.md,
+    paddingVertical: 12,
+    alignItems: 'center',
+  },
+  statVal: {
+    fontSize: 18,
+    fontWeight: '800',
+  },
+  statLabel: {
+    fontSize: 12,
+    marginTop: 3,
+  },
+  twoGrid: {
+    flexDirection: 'row',
+    gap: 12,
+  },
+  entryCard: {
+    flex: 1,
+    borderRadius: radius.lg,
+    borderWidth: StyleSheet.hairlineWidth,
+    padding: 16,
+  },
+  entryIcon: {
+    width: 44,
+    height: 44,
+    borderRadius: 22,
     alignItems: 'center',
     justifyContent: 'center',
     marginBottom: 12,
   },
-  gridIcon: {
-    fontSize: 24,
-  },
-  gridTitle: {
-    fontSize: 15,
-    fontWeight: '600',
-  },
-  gridSub: {
-    marginTop: 4,
-    fontSize: 11,
-  },
-  syncFooter: {
-    alignItems: 'center',
-    justifyContent: 'center',
-    paddingVertical: 18,
-  },
-  syncText: {
-    fontSize: fontSize.small,
-  },
-  overlay: {
-    flex: 1,
-    backgroundColor: 'rgba(0,0,0,0.52)',
-    alignItems: 'center',
-    justifyContent: 'center',
-    padding: 20,
-  },
-  sheetOverlay: {
-    flex: 1,
-    backgroundColor: 'rgba(0,0,0,0.52)',
-    justifyContent: 'flex-end',
-  },
-  sheetCard: {
-    borderTopLeftRadius: 22,
-    borderTopRightRadius: 22,
-    padding: 20,
-    paddingBottom: 32,
-    borderTopWidth: StyleSheet.hairlineWidth,
-  },
-  dialog: {
-    width: '100%',
-    maxWidth: 400,
-    borderRadius: radius.lg,
-    padding: 18,
-    borderWidth: StyleSheet.hairlineWidth,
-  },
-  dialogTitle: {
+  entryTitle: {
     fontSize: 16,
     fontWeight: '700',
-    marginBottom: 10,
   },
-  dialogHint: {
+  entrySub: {
     fontSize: 12,
-    lineHeight: 18,
-    marginBottom: 12,
+    marginTop: 4,
   },
-  input: {
-    minHeight: 86,
-    borderRadius: radius.md,
+  settingsRow: {
+    borderRadius: radius.lg,
     borderWidth: StyleSheet.hairlineWidth,
-    padding: 12,
-    fontSize: 14,
-    textAlignVertical: 'top',
-  },
-  dialogRow: {
-    flexDirection: 'row',
-    justifyContent: 'flex-end',
-    gap: 10,
-    marginTop: 14,
-  },
-  dialogBtn: {
-    paddingHorizontal: 16,
-    paddingVertical: 10,
-    borderRadius: radius.md,
-  },
-  toolRow: {
+    padding: 16,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    paddingHorizontal: 16,
+  },
+  settingsLeft: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    flex: 1,
+  },
+  settingsIconBox: {
+    width: 40,
+    height: 40,
+    borderRadius: 20,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  settingsTitle: {
+    fontSize: 16,
+    fontWeight: '700',
+  },
+  syncRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
     paddingVertical: 14,
-    borderRadius: radius.md,
-    marginBottom: 10,
   },
 });

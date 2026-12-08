@@ -1,9 +1,10 @@
 /**
- * 工单 #04 · 文件 ④  ——  app/_layout.tsx
+ * app/_layout.tsx
  * --------------------------------------------------------
- * 根布局：启动时初始化 SQLite（含空库自动导入演示词书）+ bootstrapAllPlugins()，
- * 全部就绪前展示极简启动屏；失败可一键重试。
- * 主题 / 状态栏随全局设置实时切换。
+ * Parro V3 根布局：
+ *   - 挂载 PortalProvider（供全 App CapsuleExpand 等高浮层胶囊脱离文档流渲染）
+ *   - 挂载 UnifiedWordSheetHost（全 App 唯一统一查词卡 Sheet）
+ *   - 启动初始化 SQLite + 插件引导，状态栏与背景随动态马卡龙主题实时切换
  */
 
 import React, { useEffect } from 'react';
@@ -15,6 +16,7 @@ import { SafeAreaProvider } from 'react-native-safe-area-context';
 
 import { useAppStore, useAppTheme } from '@core/state/appStore';
 import { fontSize, radius, spacing } from '@core/theme/theme';
+import { PortalProvider, UnifiedWordSheetHost } from '@core/ui';
 
 export default function RootLayout() {
   const theme = useAppTheme();
@@ -29,52 +31,58 @@ export default function RootLayout() {
   return (
     <GestureHandlerRootView style={styles.root}>
       <SafeAreaProvider>
-        <StatusBar style={theme.mode === 'dark' ? 'light' : 'dark'} />
-        {bootstrapStatus === 'ready' ? (
-          <Stack
-            screenOptions={{
-              headerShown: false,
-              animation: 'slide_from_right',
-              animationDuration: 230,
-              gestureEnabled: true,
-              contentStyle: { backgroundColor: theme.bg },
-            }}
-          >
-            <Stack.Screen name="(tabs)" options={{ animation: 'fade' }} />
-            <Stack.Screen name="study/session" options={{ animation: 'slide_from_bottom' }} />
-            <Stack.Screen name="settings" options={{ animation: 'slide_from_right' }} />
-            <Stack.Screen name="my-content" options={{ animation: 'slide_from_right' }} />
-            <Stack.Screen name="skill-viewer" options={{ animation: 'slide_from_right' }} />
-            <Stack.Screen name="plugin/[route]" options={{ animation: 'slide_from_right' }} />
-            <Stack.Screen name="+not-found" />
-          </Stack>
-        ) : (
-          <View style={[styles.splash, { backgroundColor: theme.bg }]}>
-            <Text style={[styles.splashTitle, { color: theme.textPrimary }]}>炭语精听背词</Text>
-            {bootstrapStatus === 'error' ? (
-              <>
-                <Text style={[styles.splashError, { color: theme.danger }]}>
-                  启动失败：{bootstrapError ?? '未知错误'}
-                </Text>
-                <Pressable
-                  style={[styles.retryButton, { backgroundColor: theme.accent }]}
-                  onPress={() => {
-                    void initialize();
-                  }}
-                >
-                  <Text style={[styles.retryText, { color: theme.onAccent }]}>重试</Text>
-                </Pressable>
-              </>
-            ) : (
-              <>
-                <ActivityIndicator color={theme.accent} style={styles.splashSpinner} />
-                <Text style={[styles.splashHint, { color: theme.textSecondary }]}>
-                  正在初始化词库与插件…
-                </Text>
-              </>
-            )}
-          </View>
-        )}
+        <PortalProvider>
+          <StatusBar style={theme.mode === 'dark' ? 'light' : 'dark'} />
+          {bootstrapStatus === 'ready' ? (
+            <>
+              <Stack
+                screenOptions={{
+                  headerShown: false,
+                  animation: 'slide_from_right',
+                  animationDuration: 220,
+                  gestureEnabled: true,
+                  contentStyle: { backgroundColor: theme.bg },
+                }}
+              >
+                <Stack.Screen name="(tabs)" options={{ animation: 'fade' }} />
+                <Stack.Screen name="study/session" options={{ animation: 'slide_from_bottom' }} />
+                <Stack.Screen name="study/quiz" options={{ animation: 'slide_from_right' }} />
+                <Stack.Screen name="settings" options={{ animation: 'slide_from_right' }} />
+                <Stack.Screen name="my-content" options={{ animation: 'slide_from_right' }} />
+                <Stack.Screen name="skill-viewer" options={{ animation: 'slide_from_right' }} />
+                <Stack.Screen name="plugin/[route]" options={{ animation: 'slide_from_right' }} />
+                <Stack.Screen name="+not-found" />
+              </Stack>
+              <UnifiedWordSheetHost />
+            </>
+          ) : (
+            <View style={[styles.splash, { backgroundColor: theme.bg }]}>
+              <Text style={[styles.splashTitle, { color: theme.textPrimary }]}>Parro</Text>
+              {bootstrapStatus === 'error' ? (
+                <>
+                  <Text style={[styles.splashError, { color: theme.danger }]}>
+                    启动失败：{bootstrapError ?? '未知错误'}
+                  </Text>
+                  <Pressable
+                    style={[styles.retryButton, { backgroundColor: theme.mint }]}
+                    onPress={() => {
+                      void initialize();
+                    }}
+                  >
+                    <Text style={[styles.retryText, { color: theme.onMint }]}>重试</Text>
+                  </Pressable>
+                </>
+              ) : (
+                <>
+                  <ActivityIndicator color={theme.accent} style={styles.splashSpinner} />
+                  <Text style={[styles.splashHint, { color: theme.textSecondary }]}>
+                    像云朵一样轻的学习台…
+                  </Text>
+                </>
+              )}
+            </View>
+          )}
+        </PortalProvider>
       </SafeAreaProvider>
     </GestureHandlerRootView>
   );
@@ -83,7 +91,7 @@ export default function RootLayout() {
 const styles = StyleSheet.create({
   root: { flex: 1 },
   splash: { flex: 1, alignItems: 'center', justifyContent: 'center', padding: spacing.xl },
-  splashTitle: { fontSize: fontSize.headline, fontWeight: '700' },
+  splashTitle: { fontSize: 36, fontWeight: '800', letterSpacing: -0.8 },
   splashSpinner: { marginTop: spacing.xl },
   splashHint: { marginTop: spacing.md, fontSize: fontSize.body },
   splashError: {
@@ -98,5 +106,5 @@ const styles = StyleSheet.create({
     paddingVertical: spacing.md,
     borderRadius: radius.pill,
   },
-  retryText: { fontSize: fontSize.body, fontWeight: '600' },
+  retryText: { fontSize: fontSize.body, fontWeight: '700' },
 });

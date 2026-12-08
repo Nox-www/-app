@@ -1,16 +1,21 @@
 /**
  * src/features/core-study/components/TantanWordRow.tsx
  * --------------------------------------------------------
- * 日系文具米白薄荷绿单词行卡片（单行互斥侧滑 + 连续无缺口 R 角 + 纯线条图标）：
- *   - 全局单行互斥：滑动任意一行时，自动平滑收起其它已展开的单词行
- *   - 连续无缝圆角：外层统一大圆角裁剪（borderRadius: 20, overflow: 'hidden'），
- *     内层卡片与侧滑操作区采用 0px 内拼接圆角，彻底消除滑动时上下 R 角缺口！
- *   - 左侧 20+ 级柔和珊瑚红不熟悉度竖条 + 纯线条图标（零表情包）
+ * Parro V3.2 高密度「WordRow」单词行（§1.3、§3.1、§5.2）：
+ *   - 固定高 60px，首屏轻松展示 8~10 行
+ *   - 左侧 4px 不熟悉度竖条（浅樱粉 #FDE8EE → 玫瑰莓果 #C95B78）+ 轻巧角标数字，绝不给整行染色
+ *   - 点右侧遮罩块：180ms 淡入揭开释义并朗读发音
+ *   - 左滑过阈值：不熟 +1（露出 pink 樱粉底 + 轻震动，松手立即生效并回弹）
+ *   - 右滑过阈值：标记已掌握（露出 mintGreen 薄荷绿底 + 成功震动，松手生效）
+ *   - 长按整行：打开全 App 唯一「统一查词卡 Sheet」
+ *   - 单行互斥侧滑 + 外层统一圆角裁剪（零上下 R 角缺口）
  */
 
 import React, { useCallback, useRef } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
-import Swipeable, { type SwipeableMethods } from 'react-native-gesture-handler/ReanimatedSwipeable';
+import Swipeable, {
+  type SwipeableMethods,
+} from 'react-native-gesture-handler/ReanimatedSwipeable';
 import Animated, { FadeIn } from 'react-native-reanimated';
 
 import { LineIcon } from '@core/components/LineIcon';
@@ -23,6 +28,7 @@ import {
   type AppTheme,
   type FontScaleMode,
 } from '@core/theme/theme';
+import { hapticSuccess, hapticWarning } from '@core/ui';
 import { formatConciseMeaningLine } from '@core/utils/conciseMeaning';
 
 export type RowDisplayMode = 'show_all' | 'mask_zh' | 'mask_en';
@@ -40,30 +46,32 @@ export interface TantanWordRowProps {
   onRevealOnly: (wordId: string) => void;
   onWordTap: (word: Word) => void;
   onLongPress: (word: Word) => void;
-  onDecrementUnfamiliar: (word: Word) => void;
-  onEditMeaning: (word: Word) => void;
-  onToggleNotebook: (word: Word) => void;
+  onIncrementUnfamiliar: (word: Word) => void;
   onToggleMastered: (word: Word) => void;
-  /** 单行互斥侧滑协调回调：本行开始滑动时通知父级关闭上一行 */
+  /** 单行互斥侧滑协调回调 */
   onSwipeActive?: (wordId: string, closeSelf: () => void) => void;
 }
 
+const CIRCLED_NUMS = ['', '①', '②', '③', '④', '⑤', '⑥', '⑦', '⑧', '⑨', '⑩'] as const;
+
+function formatUnfamiliarBadge(count: number): string {
+  if (count <= 0) return '';
+  if (count < CIRCLED_NUMS.length) return CIRCLED_NUMS[count];
+  return `${count}`;
+}
+
 export const TantanWordRow = React.memo(function TantanWordRow({
-  index,
   word,
   progress,
   displayMode,
   isRevealed,
-  accent,
   customMeaning,
   theme,
   fontScale,
   onRevealOnly,
   onWordTap,
   onLongPress,
-  onDecrementUnfamiliar,
-  onEditMeaning,
-  onToggleNotebook,
+  onIncrementUnfamiliar,
   onToggleMastered,
   onSwipeActive,
 }: TantanWordRowProps) {
@@ -71,17 +79,10 @@ export const TantanWordRow = React.memo(function TantanWordRow({
 
   const unfamiliarCount =
     typeof progress?.unfamiliarCount === 'number' ? progress.unfamiliarCount : 0;
-  const inNotebook = progress?.inVocabNotebook === true;
   const isMastered = progress?.colorTag === 'mastered_green';
   const stripColors = getUnfamiliarStripColors(unfamiliarCount, theme.mode);
 
-  const phonetic =
-    accent === 'uk'
-      ? word.phoneticUk ?? word.phoneticUs ?? ''
-      : word.phoneticUs ?? word.phoneticUk ?? '';
-  const accentLabel = accent === 'uk' ? '英' : '美';
   const meaningText = formatConciseMeaningLine(word.meanings, customMeaning);
-
   const zhMasked = displayMode === 'mask_zh' && !isRevealed;
   const enMasked = displayMode === 'mask_en' && !isRevealed;
 
@@ -93,57 +94,46 @@ export const TantanWordRow = React.memo(function TantanWordRow({
     onSwipeActive?.(word.id, closeSwipe);
   }, [closeSwipe, onSwipeActive, word.id]);
 
-  /** 向右滑出左侧连续三色操作区（标记-1 / 编辑 / 生词） */
+  /** 右滑露出左侧：标记已掌握（mintGreen） */
   const renderLeftActions = () => (
-    <View style={styles.leftActionsWrap}>
-      <Pressable
-        style={[styles.swipeBtn, { backgroundColor: theme.swipeMinus }]}
-        onPress={() => {
-          closeSwipe();
-          onDecrementUnfamiliar(word);
-        }}
-      >
-        <LineIcon name="minus-circle" size={17} color="#FFFFFF" />
-        <Text style={styles.swipeLabel}>标记-1</Text>
-      </Pressable>
-      <Pressable
-        style={[styles.swipeBtn, { backgroundColor: theme.swipeEdit }]}
-        onPress={() => {
-          closeSwipe();
-          onEditMeaning(word);
-        }}
-      >
-        <LineIcon name="edit-3" size={17} color="#FFFFFF" />
-        <Text style={styles.swipeLabel}>编辑</Text>
-      </Pressable>
-      <Pressable
-        style={[styles.swipeBtn, { backgroundColor: theme.swipeStar }]}
-        onPress={() => {
-          closeSwipe();
-          onToggleNotebook(word);
-        }}
-      >
-        <LineIcon name="star" size={17} color="#FFFFFF" />
-        <Text style={styles.swipeLabel}>{inNotebook ? '已生词' : '生词'}</Text>
-      </Pressable>
+    <View style={[styles.swipeAction, { backgroundColor: theme.semantic.mintGreen.bg }]}>
+      <LineIcon
+        name={isMastered ? 'rotate-ccw' : 'check'}
+        size={18}
+        color={theme.semantic.mintGreen.fg}
+      />
+      <Text style={[styles.swipeLabel, { color: theme.semantic.mintGreen.fg }]}>
+        {isMastered ? '取消熟' : '已掌握'}
+      </Text>
     </View>
   );
 
-  /** 向左滑出右侧连续「熟知」区 */
+  /** 左滑露出右侧：不熟 +1（pink 浅樱粉） */
   const renderRightActions = () => (
-    <View style={styles.rightActionsWrap}>
-      <Pressable
-        style={[styles.swipeMasterBtn, { backgroundColor: theme.swipeMaster }]}
-        onPress={() => {
-          closeSwipe();
-          onToggleMastered(word);
-        }}
-      >
-        <LineIcon name={isMastered ? 'rotate-ccw' : 'check-circle'} size={17} color="#FFFFFF" />
-        <Text style={styles.swipeLabel}>{isMastered ? '取消熟' : '熟知'}</Text>
-      </Pressable>
+    <View style={[styles.swipeAction, { backgroundColor: theme.semantic.pink.bg }]}>
+      <LineIcon name="plus" size={18} color={theme.semantic.pink.fg} />
+      <Text style={[styles.swipeLabel, { color: theme.semantic.pink.fg }]}>不熟 +1</Text>
     </View>
   );
+
+  const handleSwipeOpen = useCallback(
+    (direction: 'left' | 'right') => {
+      // RNGH ReanimatedSwipeable：
+      // direction === 'right' 表示用户向右滑打开了左侧 renderLeftActions -> 标记已掌握
+      // direction === 'left' 表示用户向左滑打开了右侧 renderRightActions -> 不熟 +1
+      if (direction === 'right') {
+        hapticSuccess();
+        onToggleMastered(word);
+      } else {
+        hapticWarning();
+        onIncrementUnfamiliar(word);
+      }
+      swipeRef.current?.close();
+    },
+    [onIncrementUnfamiliar, onToggleMastered, word]
+  );
+
+  const badgeText = formatUnfamiliarBadge(unfamiliarCount);
 
   return (
     <View
@@ -163,31 +153,38 @@ export const TantanWordRow = React.memo(function TantanWordRow({
         renderRightActions={renderRightActions}
         onSwipeableOpenStartDrag={notifySwipeActive}
         onSwipeableWillOpen={notifySwipeActive}
+        onSwipeableOpen={handleSwipeOpen}
+        leftThreshold={52}
+        rightThreshold={52}
         overshootLeft={false}
         overshootRight={false}
-        friction={1.8}
+        friction={1.7}
       >
         <View
           style={[
             styles.card,
             {
               backgroundColor: theme.card,
-              opacity: isMastered ? 0.56 : 1,
+              opacity: isMastered ? 0.52 : 1,
             },
           ]}
         >
-          {/* 左侧 20+ 级柔和红度序号竖条（与外层 R 角完全贴合） */}
-          <Pressable
-            style={[styles.indexStrip, { backgroundColor: stripColors.bg }]}
-            onPress={() => onWordTap(word)}
-            onLongPress={() => onLongPress(word)}
-          >
-            <Text style={[styles.indexText, { color: stripColors.text }]}>
-              {index + 1}
-            </Text>
-          </Pressable>
+          {/* 左侧 4px 不熟悉度竖条（浅樱粉 -> 玫瑰莓果，绝不染整行） */}
+          <View
+            style={[
+              styles.unfamiliarBar,
+              {
+                backgroundColor:
+                  unfamiliarCount > 0
+                    ? stripColors.bg
+                    : isMastered
+                      ? theme.semantic.mintGreen.bg
+                      : 'transparent',
+              },
+            ]}
+          />
 
-          {/* 左侧单词与音标区 */}
+          {/* 左侧单词区 */}
           <Pressable
             style={styles.wordCol}
             onPress={() => {
@@ -198,6 +195,7 @@ export const TantanWordRow = React.memo(function TantanWordRow({
               }
             }}
             onLongPress={() => onLongPress(word)}
+            delayLongPress={280}
           >
             {enMasked ? (
               <View style={[styles.maskPill, { backgroundColor: theme.maskBlock }]}>
@@ -207,47 +205,26 @@ export const TantanWordRow = React.memo(function TantanWordRow({
                     { color: theme.textSecondary, fontSize: scaleFont(13, fontScale) },
                   ]}
                 >
-                  点击显示
+                  点此显示单词
                 </Text>
               </View>
             ) : (
-              <>
-                <View style={styles.wordTitleRow}>
-                  <Text
-                    style={[
-                      styles.spelling,
-                      {
-                        color: theme.textPrimary,
-                        fontSize: scaleFont(18, fontScale),
-                      },
-                    ]}
-                    numberOfLines={1}
-                  >
-                    {word.spelling}
-                  </Text>
-                  {inNotebook && (
-                    <LineIcon name="star" size={13} color={theme.swipeStar} />
-                  )}
-                </View>
-                {phonetic.length > 0 && (
-                  <Text
-                    style={[
-                      styles.phonetic,
-                      {
-                        color: theme.textTertiary,
-                        fontSize: scaleFont(12, fontScale),
-                      },
-                    ]}
-                    numberOfLines={1}
-                  >
-                    {accentLabel} /{phonetic}/
-                  </Text>
-                )}
-              </>
+              <Text
+                style={[
+                  styles.spelling,
+                  {
+                    color: theme.textPrimary,
+                    fontSize: scaleFont(19, fontScale),
+                  },
+                ]}
+                numberOfLines={1}
+              >
+                {word.spelling}
+              </Text>
             )}
           </Pressable>
 
-          {/* 右侧中文释义 / 点击显示遮罩区 */}
+          {/* 右侧释义 / 遮罩区 */}
           <Pressable
             style={({ pressed }) => [styles.meaningCol, pressed && { opacity: 0.78 }]}
             onPress={() => {
@@ -258,25 +235,17 @@ export const TantanWordRow = React.memo(function TantanWordRow({
               }
             }}
             onLongPress={() => onLongPress(word)}
+            delayLongPress={280}
           >
             {zhMasked ? (
-              <View style={[styles.maskPill, { backgroundColor: theme.maskBlock }]}>
-                <Text
-                  style={[
-                    styles.maskText,
-                    { color: theme.textSecondary, fontSize: scaleFont(13, fontScale) },
-                  ]}
-                >
-                  点击显示
-                </Text>
-              </View>
+              <View style={[styles.maskPill, { backgroundColor: theme.maskBlock }]} />
             ) : (
-              <Animated.View entering={FadeIn.duration(170)}>
+              <Animated.View entering={FadeIn.duration(180)}>
                 <Text
                   style={[
                     styles.meaningText,
                     {
-                      color: theme.textPrimary,
+                      color: theme.textSecondary,
                       fontSize: scaleFont(14, fontScale),
                     },
                   ]}
@@ -287,6 +256,17 @@ export const TantanWordRow = React.memo(function TantanWordRow({
               </Animated.View>
             )}
           </Pressable>
+
+          {/* 最右侧不熟悉度轻巧角标数字 */}
+          <View style={styles.badgeCol}>
+            {unfamiliarCount > 0 ? (
+              <View style={[styles.badgePill, { backgroundColor: stripColors.bg }]}>
+                <Text style={[styles.badgeText, { color: stripColors.text }]}>{badgeText}</Text>
+              </View>
+            ) : isMastered ? (
+              <LineIcon name="check" size={14} color={theme.semantic.mintGreen.fg} />
+            ) : null}
+          </View>
         </View>
       </Swipeable>
     </View>
@@ -295,96 +275,87 @@ export const TantanWordRow = React.memo(function TantanWordRow({
 
 const styles = StyleSheet.create({
   rowOuter: {
-    marginHorizontal: spacing.md,
-    marginBottom: 10,
-    borderRadius: radius.lg,
-    borderWidth: 1,
+    marginHorizontal: 20,
+    marginBottom: 8,
+    height: 60,
+    borderRadius: radius.md,
+    borderWidth: StyleSheet.hairlineWidth,
     overflow: 'hidden',
   },
   swipeContainer: {
     width: '100%',
+    height: 60,
     overflow: 'hidden',
   },
   card: {
     flexDirection: 'row',
-    alignItems: 'stretch',
-    minHeight: 74,
+    alignItems: 'center',
+    height: 60,
     borderRadius: 0,
     borderWidth: 0,
   },
-  indexStrip: {
-    width: 30,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  indexText: {
-    fontSize: 11,
-    fontWeight: '600',
+  unfamiliarBar: {
+    width: 4,
+    height: '100%',
   },
   wordCol: {
     flex: 1.05,
+    height: '100%',
     justifyContent: 'center',
-    paddingVertical: 12,
-    paddingLeft: 14,
+    paddingLeft: 12,
     paddingRight: 8,
   },
-  wordTitleRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 5,
-  },
   spelling: {
-    fontWeight: '600',
-    letterSpacing: 0.15,
-  },
-  phonetic: {
-    marginTop: 4,
+    fontWeight: '700',
+    letterSpacing: 0.1,
   },
   meaningCol: {
     flex: 1.15,
+    height: '100%',
     justifyContent: 'center',
-    paddingVertical: 10,
-    paddingRight: 12,
-    paddingLeft: 4,
+    paddingHorizontal: 4,
   },
   maskPill: {
-    flex: 1,
-    minHeight: 46,
-    borderRadius: radius.md,
+    height: 32,
+    borderRadius: radius.sm,
     alignItems: 'center',
     justifyContent: 'center',
+    paddingHorizontal: 8,
   },
   maskText: {
     fontWeight: '500',
   },
   meaningText: {
-    lineHeight: 20,
+    lineHeight: 19,
   },
-  leftActionsWrap: {
-    flexDirection: 'row',
-    alignItems: 'stretch',
-    height: '100%',
-  },
-  rightActionsWrap: {
-    flexDirection: 'row',
-    alignItems: 'stretch',
-    height: '100%',
-  },
-  swipeBtn: {
-    width: 66,
+  badgeCol: {
+    width: 34,
     alignItems: 'center',
     justifyContent: 'center',
-    gap: 5,
+    paddingRight: 8,
   },
-  swipeMasterBtn: {
-    width: 78,
+  badgePill: {
+    minWidth: 22,
+    height: 22,
+    borderRadius: 11,
+    paddingHorizontal: 4,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  badgeText: {
+    fontSize: 11,
+    fontWeight: '700',
+  },
+  swipeAction: {
+    width: 96,
+    height: '100%',
+    flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
     gap: 5,
   },
   swipeLabel: {
-    color: '#FFFFFF',
-    fontSize: 11,
-    fontWeight: '600',
+    fontSize: 13,
+    fontWeight: '700',
   },
 });

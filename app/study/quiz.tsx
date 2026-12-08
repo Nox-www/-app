@@ -1,0 +1,74 @@
+/**
+ * app/study/quiz.tsx
+ * --------------------------------------------------------
+ * Parro V3.2 合并后的「测验页」（§5.3）：
+ *   - 由首页 [List 1] 外展胶囊 `(测验)` 进入
+ *   - 顶栏居中放置 1 个紧凑 `(拼写 | 选择)` 分段胶囊切换题型
+ */
+
+import React, { useState } from 'react';
+import { Pressable, StyleSheet, View } from 'react-native';
+import { useRouter } from 'expo-router';
+import { SafeAreaView } from 'react-native-safe-area-context';
+
+import { LineIcon } from '@core/components/LineIcon';
+import { useAppTheme } from '@core/state/appStore';
+import { Segmented } from '@core/ui';
+import { ChoiceQuizScreen, SpellingDictationScreen } from '@features/ext-quiz-spelling';
+
+export default function MergedQuizScreen() {
+  const theme = useAppTheme();
+  const router = useRouter();
+  const [kind, setKind] = useState<'spelling' | 'choice'>('spelling');
+
+  return (
+    <SafeAreaView style={[styles.safe, { backgroundColor: theme.bg }]} edges={['top', 'bottom']}>
+      <View style={styles.topBar}>
+        <Pressable
+          hitSlop={8}
+          style={styles.backBtn}
+          onPress={() => {
+            if (router.canGoBack()) router.back();
+            else router.replace('/');
+          }}
+        >
+          <LineIcon name="chevron-left" size={22} color={theme.textPrimary} />
+        </Pressable>
+
+        <Segmented
+          value={kind}
+          onChange={setKind}
+          options={[
+            { value: 'spelling', label: '拼写' },
+            { value: 'choice', label: '选择' },
+          ]}
+          style={{ width: 176 }}
+        />
+
+        <View style={styles.backBtn} />
+      </View>
+
+      <View style={styles.body}>
+        {kind === 'spelling' ? <SpellingDictationScreen /> : <ChoiceQuizScreen />}
+      </View>
+    </SafeAreaView>
+  );
+}
+
+const styles = StyleSheet.create({
+  safe: { flex: 1 },
+  topBar: {
+    height: 48,
+    paddingHorizontal: 16,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+  },
+  backBtn: {
+    width: 36,
+    height: 36,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  body: { flex: 1 },
+});
