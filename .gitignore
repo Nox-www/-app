@@ -1,0 +1,31 @@
+# Dependencies
+node_modules/
+
+# Expo
+.expo/
+.expo-check/
+.expo-web-check/
+dist/
+web-build/
+expo-env.d.ts
+
+# Native build folders (generated via expo prebuild)
+/android
+/ios
+
+# Build outputs & logs
+*.apk
+*.aab
+*.orig.*
+*.jks
+*.p8
+*.p12
+*.key
+*.mobileprovision
+npm-debug.*
+yarn-debug.*
+yarn-error.*
+
+# OS
+.DS_Store
+Thumbs.db

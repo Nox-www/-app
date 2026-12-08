@@ -1,0 +1,112 @@
+name: Build & Release Android APK
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version tag (e.g. 2.0)'
+        required: true
+        default: '2.0'
+
+permissions:
+  contents: write
+
+jobs:
+  build-android-apk:
+    name: Build Release APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release version
+        id: meta
+        run: |
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            TAG_NAME="${GITHUB_REF_NAME}"
+            VERSION_NUM="${TAG_NAME#v}"
+          else
+            VERSION_NUM="${{ github.event.inputs.version }}"
+            VERSION_NUM="${VERSION_NUM#v}"
+            TAG_NAME="v${VERSION_NUM}"
+          fi
+          echo "tag=${TAG_NAME}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION_NUM}" >> "$GITHUB_OUTPUT"
+          echo "apk_name=tantan-miraa-vocab-v${VERSION_NUM}.apk" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Gradle cache
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: TypeScript check
+        run: npm run typecheck
+
+      - name: Prebuild Android project (Expo SDK 58)
+        env:
+          EXPO_NO_TELEMETRY: '1'
+        run: npx expo prebuild --platform android --clean --non-interactive
+
+      - name: Build Android Release APK
+        working-directory: android
+        env:
+          NODE_OPTIONS: '--max-old-space-size=4096'
+          ORG_GRADLE_PROJECT_reactNativeArchitectures: 'arm64-v8a,armeabi-v7a'
+          GRADLE_OPTS: '-Xmx4096m -XX:MaxMetaspaceSize=1024m'
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleRelease --no-daemon --stacktrace
+
+      - name: Prepare APK artifact
+        run: |
+          APK_SRC="android/app/build/outputs/apk/release/app-release.apk"
+          if [ ! -f "$APK_SRC" ]; then
+            echo "Release APK not found at $APK_SRC"
+            find android/app/build/outputs -type f
+            exit 1
+          fi
+          cp "$APK_SRC" "${{ steps.meta.outputs.apk_name }}"
+          ls -lh "${{ steps.meta.outputs.apk_name }}"
+
+      - name: Upload APK to Workflow Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.meta.outputs.apk_name }}
+          path: ${{ steps.meta.outputs.apk_name }}
+          retention-days: 30
+
+      - name: Publish GitHub Release with APK
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: "炭语精听背词 ${{ steps.meta.outputs.tag }}"
+          body: |
+            ## 炭语精听背词 ${{ steps.meta.outputs.tag }} (Android APK)
+
+            ### 本版核心更新
+            - **全软件视觉统一**：日系文具感米白纸感底色 + 薄荷绿主色 + 深绿点缀 + 大圆角无重阴影 + 全线条极简图标
+            - **背单词交互优化**：单行互斥左右滑、R角连续无缺口；汉→英闪卡正反面等大，点击放大查看扩展详情
+            - **Miraa 精听升级**：双语字幕开关真正可用（支持无译文自动 AI 批量翻译）、淡黄/淡绿重点词高亮、日文假名注音、底部胶囊播放控制栏
+            - **全量词库与统一 AI 接口**：内置 3046 核心精简词库、统一 AI 接口中心、查词联想/AI 妙记/对讲机语音纠音
+          files: ${{ steps.meta.outputs.apk_name }}
+          make_latest: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

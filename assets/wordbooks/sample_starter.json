@@ -1,0 +1,250 @@
+{
+  "id": "book_starter_demo",
+  "title": "演示词书 · 高频核心 30 词",
+  "category": "cet4",
+  "wordsPerList": 15,
+  "isShuffle": false,
+  "words": [
+    {
+      "spelling": "abandon",
+      "phoneticUs": "əˈbændən",
+      "meanings": [{ "pos": "vt.", "zh": "放弃；抛弃；遗弃" }],
+      "syllables": ["a", "ban", "don"],
+      "tags": ["cet4", "kaoyan"]
+    },
+    {
+      "spelling": "absorb",
+      "phoneticUs": "əbˈzɔːrb",
+      "meanings": [{ "pos": "vt.", "zh": "吸收；使全神贯注" }],
+      "syllables": ["ab", "sorb"],
+      "rootAffix": "ab-(离开) + sorb(吸)",
+      "tags": ["cet4", "cet6"]
+    },
+    {
+      "spelling": "abstract",
+      "phoneticUs": "ˈæbstrækt",
+      "meanings": [
+        { "pos": "adj.", "zh": "抽象的" },
+        { "pos": "n.", "zh": "摘要" }
+      ],
+      "syllables": ["ab", "stract"],
+      "rootAffix": "abs-(离开) + tract(拉) → 从具体中抽离",
+      "tags": ["cet4", "kaoyan"]
+    },
+    {
+      "spelling": "academic",
+      "phoneticUs": "ˌækəˈdemɪk",
+      "meanings": [{ "pos": "adj.", "zh": "学术的；学院的" }],
+      "syllables": ["ac", "a", "dem", "ic"],
+      "tags": ["cet4"]
+    },
+    {
+      "spelling": "accelerate",
+      "phoneticUs": "əkˈseləreɪt",
+      "meanings": [{ "pos": "v.", "zh": "加速；促进" }],
+      "syllables": ["ac", "cel", "er", "ate"],
+      "rootAffix": "ac-(加强) + celer(快) + -ate(动词后缀)",
+      "tags": ["cet4", "cet6"]
+    },
+    {
+      "spelling": "accurate",
+      "phoneticUs": "ˈækjərət",
+      "meanings": [{ "pos": "adj.", "zh": "准确的；精确的" }],
+      "syllables": ["ac", "cu", "rate"],
+      "tags": ["cet4"]
+    },
+    {
+      "spelling": "achieve",
+      "phoneticUs": "əˈtʃiːv",
+      "meanings": [{ "pos": "vt.", "zh": "实现；达到；取得" }],
+      "syllables": ["a", "chieve"],
+      "tags": ["cet4"]
+    },
+    {
+      "spelling": "acknowledge",
+      "phoneticUs": "əkˈnɑːlɪdʒ",
+      "meanings": [{ "pos": "vt.", "zh": "承认；致谢；确认收到" }],
+      "syllables": ["ac", "knowl", "edge"],
+      "tags": ["cet6", "kaoyan"]
+    },
+    {
+      "spelling": "acquire",
+      "phoneticUs": "əˈkwaɪər",
+      "meanings": [{ "pos": "vt.", "zh": "获得；习得（知识、技能）" }],
+      "syllables": ["ac", "quire"],
+      "rootAffix": "ac-(加强) + quire(寻求)",
+      "tags": ["cet4", "kaoyan"]
+    },
+    {
+      "spelling": "adapt",
+      "phoneticUs": "əˈdæpt",
+      "meanings": [{ "pos": "v.", "zh": "适应；改编" }],
+      "syllables": ["a", "dapt"],
+      "rootAffix": "ad-(朝向) + apt(适合)",
+      "tags": ["cet4"]
+    },
+    {
+      "spelling": "adequate",
+      "phoneticUs": "ˈædɪkwət",
+      "meanings": [{ "pos": "adj.", "zh": "充足的；胜任的" }],
+      "syllables": ["ad", "e", "quate"],
+      "tags": ["cet6", "kaoyan"]
+    },
+    {
+      "spelling": "advocate",
+      "phoneticUs": "ˈædvəkeɪt",
+      "meanings": [
+        { "pos": "v.", "zh": "提倡；拥护" },
+        { "pos": "n.", "zh": "拥护者；辩护律师" }
+      ],
+      "syllables": ["ad", "vo", "cate"],
+      "rootAffix": "ad-(朝向) + voc(声音) + -ate → 为其发声",
+      "tags": ["cet6", "kaoyan"]
+    },
+    {
+      "spelling": "ambiguous",
+      "phoneticUs": "æmˈbɪɡjuəs",
+      "meanings": [{ "pos": "adj.", "zh": "含糊不清的；有歧义的" }],
+      "syllables": ["am", "big", "u", "ous"],
+      "rootAffix": "ambi-(两边) + ag(驱动) → 两边摇摆",
+      "tags": ["cet6", "kaoyan"]
+    },
+    {
+      "spelling": "analyze",
+      "phoneticUs": "ˈænəlaɪz",
+      "meanings": [{ "pos": "vt.", "zh": "分析；解析" }],
+      "syllables": ["an", "a", "lyze"],
+      "tags": ["cet4"]
+    },
+    {
+      "spelling": "apparent",
+      "phoneticUs": "əˈpærənt",
+      "meanings": [{ "pos": "adj.", "zh": "明显的；表面上的" }],
+      "syllables": ["ap", "par", "ent"],
+      "tags": ["cet4", "kaoyan"]
+    },
+    {
+      "spelling": "approach",
+      "phoneticUs": "əˈproʊtʃ",
+      "meanings": [
+        { "pos": "n.", "zh": "方法；途径" },
+        { "pos": "v.", "zh": "接近；着手处理" }
+      ],
+      "syllables": ["ap", "proach"],
+      "tags": ["cet4", "kaoyan"]
+    },
+    {
+      "spelling": "appropriate",
+      "phoneticUs": "əˈproʊpriət",
+      "meanings": [{ "pos": "adj.", "zh": "适当的；恰当的" }],
+      "syllables": ["ap", "pro", "pri", "ate"],
+      "tags": ["cet4", "cet6"]
+    },
+    {
+      "spelling": "assess",
+      "phoneticUs": "əˈses",
+      "meanings": [{ "pos": "vt.", "zh": "评估；评定" }],
+      "syllables": ["as", "sess"],
+      "tags": ["cet6", "kaoyan"]
+    },
+    {
+      "spelling": "assume",
+      "phoneticUs": "əˈsuːm",
+      "meanings": [{ "pos": "vt.", "zh": "假定；承担；呈现" }],
+      "syllables": ["as", "sume"],
+      "rootAffix": "as-(朝向) + sume(拿取)",
+      "tags": ["cet4", "kaoyan"]
+    },
+    {
+      "spelling": "attitude",
+      "phoneticUs": "ˈætɪtuːd",
+      "meanings": [{ "pos": "n.", "zh": "态度；看法" }],
+      "syllables": ["at", "ti", "tude"],
+      "tags": ["cet4"]
+    },
+    {
+      "spelling": "available",
+      "phoneticUs": "əˈveɪləbl",
+      "meanings": [{ "pos": "adj.", "zh": "可获得的；有空的" }],
+      "syllables": ["a", "vail", "a", "ble"],
+      "tags": ["cet4"]
+    },
+    {
+      "spelling": "benefit",
+      "phoneticUs": "ˈbenɪfɪt",
+      "meanings": [
+        { "pos": "n.", "zh": "益处；福利" },
+        { "pos": "v.", "zh": "受益；有益于" }
+      ],
+      "syllables": ["ben", "e", "fit"],
+      "rootAffix": "bene-(好) + fit(做)",
+      "tags": ["cet4"]
+    },
+    {
+      "spelling": "capacity",
+      "phoneticUs": "kəˈpæsəti",
+      "meanings": [{ "pos": "n.", "zh": "容量；能力；身份" }],
+      "syllables": ["ca", "pac", "i", "ty"],
+      "rootAffix": "cap(容纳) + -acity(名词后缀)",
+      "tags": ["cet4", "kaoyan"]
+    },
+    {
+      "spelling": "challenge",
+      "phoneticUs": "ˈtʃælɪndʒ",
+      "meanings": [
+        { "pos": "n.", "zh": "挑战" },
+        { "pos": "vt.", "zh": "质疑；向…挑战" }
+      ],
+      "syllables": ["chal", "lenge"],
+      "tags": ["cet4"]
+    },
+    {
+      "spelling": "cognitive",
+      "phoneticUs": "ˈkɑːɡnətɪv",
+      "meanings": [{ "pos": "adj.", "zh": "认知的；认识的" }],
+      "syllables": ["cog", "ni", "tive"],
+      "rootAffix": "cogn(知道) + -itive(形容词后缀)",
+      "tags": ["cet6", "kaoyan"]
+    },
+    {
+      "spelling": "commit",
+      "phoneticUs": "kəˈmɪt",
+      "meanings": [{ "pos": "v.", "zh": "承诺；投入；犯（错误、罪行）" }],
+      "syllables": ["com", "mit"],
+      "rootAffix": "com-(共同) + mit(送) → 把自己交出去",
+      "tags": ["cet4", "kaoyan"]
+    },
+    {
+      "spelling": "comprehensive",
+      "phoneticUs": "ˌkɑːmprɪˈhensɪv",
+      "meanings": [{ "pos": "adj.", "zh": "全面的；综合的" }],
+      "syllables": ["com", "pre", "hen", "sive"],
+      "rootAffix": "com-(全部) + prehens(抓住) → 全部抓住",
+      "tags": ["cet6", "kaoyan"]
+    },
+    {
+      "spelling": "concept",
+      "phoneticUs": "ˈkɑːnsept",
+      "meanings": [{ "pos": "n.", "zh": "概念；观念" }],
+      "syllables": ["con", "cept"],
+      "rootAffix": "con-(共同) + cept(拿) → 脑中形成的想法",
+      "tags": ["cet4", "kaoyan"]
+    },
+    {
+      "spelling": "consistent",
+      "phoneticUs": "kənˈsɪstənt",
+      "meanings": [{ "pos": "adj.", "zh": "一致的；始终如一的" }],
+      "syllables": ["con", "sist", "ent"],
+      "rootAffix": "con-(共同) + sist(站立) → 站在一起",
+      "tags": ["cet6", "kaoyan"]
+    },
+    {
+      "spelling": "crucial",
+      "phoneticUs": "ˈkruːʃl",
+      "meanings": [{ "pos": "adj.", "zh": "至关重要的；决定性的" }],
+      "syllables": ["cru", "cial"],
+      "rootAffix": "cruc(十字) + -ial → 十字路口般的抉择",
+      "tags": ["cet6", "kaoyan"]
+    }
+  ]
+}

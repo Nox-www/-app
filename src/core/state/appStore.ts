@@ -1,0 +1,342 @@
+/**
+ * 工单 #04 · 文件 ③  ——  src/core/state/appStore.ts
+ * --------------------------------------------------------
+ * 全局 Zustand 状态（App 唯一全局_store）：
+ *   - 启动引导：initDatabase -> 空库自动导入演示词书 -> 加载设置 -> bootstrapAllPlugins
+ *   - 今日任务：DailyTaskBundle / DailyTaskStats / 明日额外待背词数
+ *   - 用户设置：主题模式 / 发音口音 / 每日新学 List 配额 / 当前词书 / 首选练习模式
+ *     （全部经 PluginKVStore 持久化到 plugin_kv，自动进 sync_oplog 双机同步）
+ *
+ * 页面只 import 本文件的 hooks 与 actions，绝不直接拼 SQL。
+ */
+
+import { useColorScheme } from 'react-native';
+import { create } from 'zustand';
+
+import type { DailyTaskBundle, PracticeMode } from '../contracts/types';
+import { CORE_PLUGIN_ID, initDatabase } from '../database/schema';
+import { PluginKVStore } from '../database/PluginKVStore';
+import {
+  addExtraWordsForDate,
+  countWords,
+  listWordBooks,
+  seedBuiltinWordBooks,
+} from '../database/repositories';
+import {
+  DEFAULT_DAILY_NEW_LIST_QUOTA,
+  getTomorrowExtraWordCount,
+  getTodayTaskBundle,
+  normalizeQuota,
+  summarizeBundle,
+  type DailyTaskStats,
+} from '../scheduler/DailyTaskService';
+import { addDaysToDateKey, todayDateKey } from '../scheduler/EbbinghausScheduler';
+import { bootstrapAllPlugins } from '../../features/registerAllPlugins';
+import { audioService } from '../audio/AudioService';
+import { useUserContentStore } from './userContentStore';
+import {
+  getTheme,
+  type AppTheme,
+  type FontScaleMode,
+  type ThemeMode,
+} from '../theme/theme';
+
+import cet4CoreBook from '../../../assets/wordbooks/cet4_core.json';
+import cet6CoreBook from '../../../assets/wordbooks/cet6_core.json';
+import kaoyanCoreBook from '../../../assets/wordbooks/kaoyan_core.json';
+import essentialBaseBook from '../../../assets/wordbooks/essential_base.json';
+
+const BUILTIN_SEED_VERSION_KEY = 'builtin_vocab_seed_version';
+const BUILTIN_SEED_VERSION = 'v2_concise_3046';
+
+// ==========================================================
+// 设置模型与持久化
+// ==========================================================
+
+export type PreferredStudyMode = Extract<PracticeMode, 'list_mask' | 'zh_to_en_flashcard'>;
+
+export interface AppSettings {
+  themeMode: ThemeMode;
+  fontScale: FontScaleMode;
+  accent: 'us' | 'uk';
+  dailyNewListQuota: number;
+  activeBookId: string | null;
+  preferredStudyMode: PreferredStudyMode;
+  reminderEnabled: boolean;
+  reminderTime: string;
+}
+
+const SETTINGS_KV_KEY = 'app_settings';
+
+const DEFAULT_SETTINGS: AppSettings = {
+  themeMode: 'light',
+  fontScale: 'normal',
+  accent: 'us',
+  dailyNewListQuota: DEFAULT_DAILY_NEW_LIST_QUOTA,
+  activeBookId: null,
+  preferredStudyMode: 'list_mask',
+  reminderEnabled: false,
+  reminderTime: '21:00',
+};
+
+function sanitizeSettings(raw: Partial<AppSettings> | null): AppSettings {
+  if (raw === null || typeof raw !== 'object') return { ...DEFAULT_SETTINGS };
+  const themeMode: ThemeMode =
+    raw.themeMode === 'light' || raw.themeMode === 'dark' || raw.themeMode === 'system'
+      ? raw.themeMode
+      : DEFAULT_SETTINGS.themeMode;
+  const fontScale: FontScaleMode =
+    raw.fontScale === 'small' || raw.fontScale === 'large' || raw.fontScale === 'normal'
+      ? raw.fontScale
+      : DEFAULT_SETTINGS.fontScale;
+  const accent: 'us' | 'uk' = raw.accent === 'uk' ? 'uk' : 'us';
+  const dailyNewListQuota = normalizeQuota(
+    typeof raw.dailyNewListQuota === 'number' ? raw.dailyNewListQuota : DEFAULT_SETTINGS.dailyNewListQuota
+  );
+  const activeBookId =
+    typeof raw.activeBookId === 'string' && raw.activeBookId.trim().length > 0
+      ? raw.activeBookId
+      : null;
+  const preferredStudyMode: PreferredStudyMode =
+    raw.preferredStudyMode === 'zh_to_en_flashcard' ? 'zh_to_en_flashcard' : 'list_mask';
+  const reminderEnabled = raw.reminderEnabled === true;
+  const reminderTime =
+    typeof raw.reminderTime === 'string' && /^\d{2}:\d{2}$/.test(raw.reminderTime)
+      ? raw.reminderTime
+      : DEFAULT_SETTINGS.reminderTime;
+  return {
+    themeMode,
+    fontScale,
+    accent,
+    dailyNewListQuota,
+    activeBookId,
+    preferredStudyMode,
+    reminderEnabled,
+    reminderTime,
+  };
+}
+
+function persistSettings(settings: AppSettings): void {
+  void PluginKVStore.set(CORE_PLUGIN_ID, SETTINGS_KV_KEY, settings).catch((error: unknown) => {
+    console.warn('[appStore] 设置持久化失败：', error);
+  });
+}
+
+// ==========================================================
+// Store 定义
+// ==========================================================
+
+export type BootstrapStatus = 'idle' | 'loading' | 'ready' | 'error';
+
+interface AppStoreState {
+  bootstrapStatus: BootstrapStatus;
+  bootstrapError: string | null;
+  settings: AppSettings;
+  todayBundle: DailyTaskBundle | null;
+  todayStats: DailyTaskStats | null;
+  tomorrowExtraCount: number;
+  totalWordCount: number;
+  isRefreshingToday: boolean;
+
+  initialize: () => Promise<void>;
+  refreshToday: () => Promise<void>;
+  refreshTomorrowExtraCount: () => Promise<void>;
+  addExtraWordsForTomorrow: (rawText: string) => Promise<number>;
+  setThemeMode: (mode: ThemeMode) => void;
+  toggleLightDarkTheme: () => void;
+  setFontScale: (scale: FontScaleMode) => void;
+  setAccent: (accent: 'us' | 'uk') => void;
+  setDailyNewListQuota: (quota: number) => void;
+  setActiveBookId: (bookId: string | null) => void;
+  setPreferredStudyMode: (mode: PreferredStudyMode) => void;
+  setReminder: (enabled: boolean, time?: string) => void;
+}
+
+let initializePromise: Promise<void> | null = null;
+
+export const useAppStore = create<AppStoreState>()((set, get) => ({
+  bootstrapStatus: 'idle',
+  bootstrapError: null,
+  settings: { ...DEFAULT_SETTINGS },
+  todayBundle: null,
+  todayStats: null,
+  tomorrowExtraCount: 0,
+  totalWordCount: 0,
+  isRefreshingToday: false,
+
+  initialize: async () => {
+    if (get().bootstrapStatus === 'ready') return;
+    if (initializePromise !== null) return initializePromise;
+    set({ bootstrapStatus: 'loading', bootstrapError: null });
+
+    initializePromise = (async () => {
+      await initDatabase();
+
+      // 启动自动校验/升级全量内置精简词库（四级 / 六级 / 考研 / 基础日常全库共 3000+ 词，单事务极速批量写入）
+      const seededVersion = await PluginKVStore.get<string>(CORE_PLUGIN_ID, BUILTIN_SEED_VERSION_KEY);
+      const existingWordCount = await countWords();
+      if (seededVersion !== BUILTIN_SEED_VERSION || existingWordCount < 1000) {
+        await seedBuiltinWordBooks([
+          essentialBaseBook,
+          kaoyanCoreBook,
+          cet6CoreBook,
+          cet4CoreBook,
+        ]);
+        await PluginKVStore.set(CORE_PLUGIN_ID, BUILTIN_SEED_VERSION_KEY, BUILTIN_SEED_VERSION);
+      }
+
+      const stored = await PluginKVStore.get<Partial<AppSettings>>(CORE_PLUGIN_ID, SETTINGS_KV_KEY);
+      const nextSettings = sanitizeSettings(stored);
+      const allBooks = await listWordBooks();
+      if (
+        !nextSettings.activeBookId ||
+        !allBooks.some((b) => b.id === nextSettings.activeBookId)
+      ) {
+        const preferred =
+          allBooks.find((b) => b.id === 'book_cet4_core') ?? allBooks[0] ?? null;
+        nextSettings.activeBookId = preferred ? preferred.id : null;
+      }
+      set({ settings: nextSettings });
+      await useUserContentStore.getState().hydrate();
+
+      await bootstrapAllPlugins();
+      void audioService.init();
+
+      await get().refreshToday();
+      set({ bootstrapStatus: 'ready' });
+    })().catch((error: unknown) => {
+      initializePromise = null;
+      const message = error instanceof Error ? error.message : String(error);
+      console.error('[appStore] 启动失败：', error);
+      set({ bootstrapStatus: 'error', bootstrapError: message });
+    });
+
+    return initializePromise;
+  },
+
+  refreshToday: async () => {
+    if (get().isRefreshingToday) return;
+    set({ isRefreshingToday: true });
+    try {
+      const { settings } = get();
+      const dateKey = todayDateKey();
+      const bundle = await getTodayTaskBundle(dateKey, settings.activeBookId, settings.dailyNewListQuota);
+      const stats = summarizeBundle(bundle);
+      const tomorrowCount = await getTomorrowExtraWordCount(dateKey);
+      const wordCount = await countWords();
+      set({
+        todayBundle: bundle,
+        todayStats: stats,
+        tomorrowExtraCount: tomorrowCount,
+        totalWordCount: wordCount,
+      });
+    } catch (error: unknown) {
+      console.error('[appStore] 今日任务刷新失败：', error);
+    } finally {
+      set({ isRefreshingToday: false });
+    }
+  },
+
+  refreshTomorrowExtraCount: async () => {
+    try {
+      const count = await getTomorrowExtraWordCount(todayDateKey());
+      set({ tomorrowExtraCount: count });
+    } catch (error: unknown) {
+      console.warn('[appStore] 明日额外词计数刷新失败：', error);
+    }
+  },
+
+  /**
+   * 「明日额外待背池」批量加词：支持单个输入、整段粘贴（换行 / 逗号 / 分号 / 空格分隔）。
+   * 返回实际加入的词数；重复词由 repositories 层 ON CONFLICT 自动去重。
+   */
+  addExtraWordsForTomorrow: async (rawText: string) => {
+    const tokens = rawText
+      .split(/[\s,，;；、|]+/)
+      .map((token) => token.trim())
+      .filter((token) => /^[A-Za-z][A-Za-z'’\- ]*$/.test(token) && token.length <= 45);
+    if (tokens.length === 0) return 0;
+
+    const seen = new Set<string>();
+    const unique: string[] = [];
+    for (const token of tokens) {
+      const key = token.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      unique.push(token);
+    }
+
+    const targetDate = addDaysToDateKey(todayDateKey(), 1);
+    const source = unique.length > 1 ? 'clipboard_batch' : 'manual';
+    await addExtraWordsForDate(unique, targetDate, source);
+    await get().refreshTomorrowExtraCount();
+    return unique.length;
+  },
+
+  setThemeMode: (mode) => {
+    const settings = { ...get().settings, themeMode: mode };
+    set({ settings });
+    persistSettings(settings);
+  },
+
+  toggleLightDarkTheme: () => {
+    const current = get().settings.themeMode;
+    const next: ThemeMode = current === 'light' ? 'dark' : 'light';
+    const settings = { ...get().settings, themeMode: next };
+    set({ settings });
+    persistSettings(settings);
+  },
+
+  setFontScale: (fontScale) => {
+    const settings = { ...get().settings, fontScale };
+    set({ settings });
+    persistSettings(settings);
+  },
+
+  setAccent: (accent) => {
+    const settings = { ...get().settings, accent };
+    set({ settings });
+    persistSettings(settings);
+  },
+
+  setDailyNewListQuota: (quota) => {
+    const settings = { ...get().settings, dailyNewListQuota: normalizeQuota(quota) };
+    set({ settings });
+    persistSettings(settings);
+    void get().refreshToday();
+  },
+
+  setActiveBookId: (bookId) => {
+    const settings = { ...get().settings, activeBookId: bookId };
+    set({ settings });
+    persistSettings(settings);
+    void get().refreshToday();
+  },
+
+  setPreferredStudyMode: (mode) => {
+    const settings = { ...get().settings, preferredStudyMode: mode };
+    set({ settings });
+    persistSettings(settings);
+  },
+
+  setReminder: (reminderEnabled, time) => {
+    const prev = get().settings;
+    const settings: AppSettings = {
+      ...prev,
+      reminderEnabled,
+      reminderTime: time ?? prev.reminderTime,
+    };
+    set({ settings });
+    persistSettings(settings);
+  },
+}));
+
+// ==========================================================
+// 主题 hook（页面统一入口）
+// ==========================================================
+
+export function useAppTheme(): AppTheme {
+  const themeMode = useAppStore((state) => state.settings.themeMode);
+  const systemScheme = useColorScheme();
+  return getTheme(themeMode, systemScheme);
+}

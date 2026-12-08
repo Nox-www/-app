@@ -1,0 +1,2158 @@
+/**
+ * 工单 #12 · 文件 ①  ——  src/core/sync/WebDavSyncEngine.ts
+ * --------------------------------------------------------
+ * 双安卓（及 PC）无感互通内核：WebDAV 增量同步 + .tansync 离线互传。
+ *
+ * 一、任意标准 WebDAV（坚果云免费版 / Alist / Nextcloud / 群晖 …）
+ *     MKCOL 建目录 → PROPFIND 列文件 → PUT 上传增量包 → GET 拉取 → DELETE 清理
+ *     认证统一走 HTTP Basic（坚果云必须用「应用密码」，不是登录密码）。
+ *
+ * 二、增量推送（只上传本机新改动，绝不整库重传）
+ *     sync_oplog 中 seq > 上传水位 的本机记录 → /<远程目录>/oplog_<deviceId>_<ts>.json
+ *     每包 800 条封顶，超大词书导入自动分片；全部成功后才推进水位并裁剪本地日志。
+ *
+ * 三、增量拉取 + LWW 无损合并（一个事务内完成，失败整体回滚）
+ *     列出其他设备的 oplog_*.json，逐包按每条记录 updatedAt（Last-Write-Wins）合并：
+ *       word_books / words / study_lists / word_progress / extra_scheduled_words / plugin_kv
+ *     · 时间戳更大者胜；相等时保留本地（确定性，不来回抖动）
+ *     · 逻辑删除（is_deleted=1）同样参与 LWW，不会被另一台设备的旧快照“复活”
+ *     · words 是 extra_scheduled_words 的依赖表，必须一起合并，否则生词池只剩空壳
+ *
+ * 四、离线互传（没网也能一秒同步）
+ *     导出 .tansync（expo-sharing）→ OPPO 互传 / 蓝牙 / 微信文件传输助手 → 另一台导入
+ *     （expo-document-picker），导入走完全相同的 LWW 合并内核。
+ *
+ * 五、安全边界
+ *     任何以 "__" 开头的 plugin_kv 命名空间（__core__ 的 device_id、__sync__ 的 WebDAV 密码）
+ *     永不进入同步包：既不覆盖对方设备ID，也不把云盘密码上传到云盘。
+ */
+
+import * as DocumentPicker from 'expo-document-picker';
+import { File, Paths } from 'expo-file-system';
+import * as Sharing from 'expo-sharing';
+import type { SQLiteDatabase } from 'expo-sqlite';
+
+import type {
+  BookCategory,
+  ExtraScheduledWord,
+  ExtraWordSource,
+  MasteryColorTag,
+  PracticeMode,
+  StudyList,
+  Word,
+  WordBook,
+  WordMeaning,
+  WordStudyProgress,
+} from '../contracts/types';
+import { PluginKVStore } from '../database/PluginKVStore';
+import {
+  extraScheduledWordRowToExtra,
+  normalizeSpellingKey,
+  studyListRowToStudyList,
+  wordBookRowToWordBook,
+  wordProgressRowToProgress,
+  wordRowToWord,
+} from '../database/repositories';
+import {
+  getDeviceId,
+  initDatabase,
+  nowMs,
+  parseJsonValue,
+  toJsonString,
+  withExclusiveTransaction,
+  type ExtraScheduledWordRow,
+  type PluginKVRow,
+  type StudyListRow,
+  type SyncOpLogRow,
+  type WordBookRow,
+  type WordProgressRow,
+  type WordRow,
+} from '../database/schema';
+import { eventBus } from '../event-bus/EventBus';
+
+// ==========================================================
+// 0. 常量
+// ==========================================================
+
+/** 同步引擎自己的 plugin_kv 命名空间（"__" 前缀 = 永不参与同步） */
+export const SYNC_PLUGIN_ID = '__sync__';
+
+/** 远程目录默认名（挂在 WebDAV 根目录下） */
+export const DEFAULT_REMOTE_DIR = 'TanMiraaSync';
+
+/** 本地配置 / 游标在 plugin_kv 中的 key */
+const CONFIG_KEY = 'webdav_config';
+const STATE_KEY = 'sync_state';
+
+/** 增量包命名：oplog_<deviceId>_<YYYYMMDD_HHmmss>.json */
+const FILE_PREFIX = 'oplog_';
+const FILE_SUFFIX = '.json';
+
+/** 单次网络请求超时（毫秒） */
+const REQUEST_TIMEOUT_MS = 15000;
+
+/** 单个增量包最多封装的记录数（过大时部分网盘会 413） */
+const PUSH_CHUNK_SIZE = 800;
+
+/** 单次同步最多读取的本机 oplog 行数 */
+const MAX_PUSH_ROWS = 4000;
+
+/** 单次同步最多拉取的远端增量包数量（剩余的留给下一次，避免长时间卡住） */
+const MAX_PULL_FILES = 20;
+
+/** appliedFiles 游标表最多保留多少条（防止 plugin_kv 无限膨胀） */
+const MAX_APPLIED_FILE_ENTRIES = 400;
+
+/** PROPFIND 请求体：只取文件大小与修改时间，减少流量 */
+const PROPFIND_BODY = [
+  '<?xml version="1.0" encoding="utf-8"?>',
+  '<d:propfind xmlns:d="DAV:">',
+  '  <d:prop>',
+  '    <d:getcontentlength/>',
+  '    <d:getlastmodified/>',
+  '    <d:resourcetype/>',
+  '  </d:prop>',
+  '</d:propfind>',
+].join('');
+
+// ==========================================================
+// 1. 配置 / 状态 / 数据包模型
+// ==========================================================
+
+export interface WebDavConfig {
+  /** 总开关：关闭后自动同步与手动同步都不会发起网络请求 */
+  enabled: boolean;
+  /** WebDAV 根地址，如 https://dav.jianguoyun.com/dav/ */
+  baseUrl: string;
+  /** 账号（坚果云为注册邮箱） */
+  username: string;
+  /** 应用密码（坚果云「账户信息 → 安全选项 → 添加应用密码」） */
+  password: string;
+  /** 远程子目录，可多级，如 TanMiraaSync 或 backup/vocab */
+  remoteDir: string;
+  /** 背完一轮（session:finished）自动同步 */
+  autoSyncOnSessionFinish: boolean;
+  /** 自动清理已经被本机合并过的旧增量包（默认关闭，保守策略） */
+  autoCleanupRemote: boolean;
+  /** 旧增量包保留天数 */
+  remoteRetentionDays: number;
+}
+
+export const DEFAULT_WEBDAV_CONFIG: WebDavConfig = {
+  enabled: false,
+  baseUrl: '',
+  username: '',
+  password: '',
+  remoteDir: DEFAULT_REMOTE_DIR,
+  autoSyncOnSessionFinish: true,
+  autoCleanupRemote: false,
+  remoteRetentionDays: 60,
+};
+
+/** 同步表名（在契约的 5 张表之外，额外包含 words 依赖表） */
+export type SyncTableName =
+  | 'word_books'
+  | 'words'
+  | 'study_lists'
+  | 'word_progress'
+  | 'extra_words'
+  | 'plugin_kv';
+
+/** 与 SyncRecordEnvelope 同构，但允许 'words'（契约里未列出的依赖表） */
+export interface TansyncRecord {
+  tableName: SyncTableName;
+  recordId: string;
+  payload: unknown;
+  isDeleted: boolean;
+  deviceId: string;
+  updatedAt: number;
+}
+
+/** .tansync 文件与 WebDAV 增量包共用的数据包结构 */
+export interface TansyncPackage {
+  magic: 'TANSYNC';
+  version: number;
+  kind: 'incremental' | 'snapshot';
+  deviceId: string;
+  createdAt: number;
+  recordCount: number;
+  records: TansyncRecord[];
+}
+
+export interface MergeStats {
+  applied: number;
+  created: number;
+  updated: number;
+  deleted: number;
+  skipped: number;
+  byTable: Record<string, number>;
+}
+
+export type SyncTrigger = 'manual' | 'auto' | 'import';
+
+export interface SyncRunSummary {
+  at: number;
+  trigger: SyncTrigger;
+  pushed: number;
+  uploadedFiles: string[];
+  pulledFiles: number;
+  pulledRecords: number;
+  applied: number;
+  skipped: number;
+  message: string;
+}
+
+export interface SyncResult extends SyncRunSummary {
+  startedAt: number;
+  finishedAt: number;
+  merge: MergeStats;
+}
+
+export interface SyncState {
+  /** 已上传到云端的本地 oplog 水位（seq） */
+  lastPushedSeq: number;
+  /** 已经合并过的远端文件名 → 合并时间（避免重复下载） */
+  appliedFiles: Record<string, number>;
+  lastSyncAt: number;
+  lastResult: SyncRunSummary | null;
+}
+
+export type SyncErrorCode =
+  | 'config'
+  | 'disabled'
+  | 'auth'
+  | 'forbidden'
+  | 'not_found'
+  | 'quota'
+  | 'timeout'
+  | 'network'
+  | 'http'
+  | 'parse'
+  | 'import'
+  | 'share';
+
+/** 带中文可读信息的同步异常（UI 直接展示 message 即可） */
+export class SyncError extends Error {
+  public readonly code: SyncErrorCode;
+  public readonly status: number | undefined;
+
+  constructor(code: SyncErrorCode, message: string, status?: number) {
+    super(message);
+    this.name = 'SyncError';
+    this.code = code;
+    this.status = status;
+  }
+}
+
+// ==========================================================
+// 2. 纯函数工具
+// ==========================================================
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return null;
+  return value as Record<string, unknown>;
+}
+
+function readString(source: Record<string, unknown>, key: string): string | undefined {
+  const value = source[key];
+  return typeof value === 'string' ? value : undefined;
+}
+
+function readNumber(source: Record<string, unknown>, key: string, fallback: number): number {
+  const value = source[key];
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  if (typeof value === 'string' && value.trim().length > 0) {
+    const parsed = Number(value);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return fallback;
+}
+
+function readBoolean(source: Record<string, unknown>, key: string, fallback: boolean): boolean {
+  const value = source[key];
+  if (typeof value === 'boolean') return value;
+  if (typeof value === 'number') return value !== 0;
+  return fallback;
+}
+
+function readStringArray(source: Record<string, unknown>, key: string): string[] {
+  const value = source[key];
+  if (!Array.isArray(value)) return [];
+  const result: string[] = [];
+  for (const item of value) {
+    if (typeof item === 'string' && item.length > 0) result.push(item);
+  }
+  return result;
+}
+
+function readNumberArray(source: Record<string, unknown>, key: string): number[] {
+  const value = source[key];
+  if (!Array.isArray(value)) return [];
+  const result: number[] = [];
+  for (const item of value) {
+    if (typeof item === 'number' && Number.isFinite(item)) result.push(Math.trunc(item));
+  }
+  return result;
+}
+
+function readMeanings(source: Record<string, unknown>, key: string): WordMeaning[] {
+  const value = source[key];
+  if (!Array.isArray(value)) return [];
+  const result: WordMeaning[] = [];
+  for (const item of value) {
+    const record = asRecord(item);
+    if (record === null) continue;
+    const pos = readString(record, 'pos') ?? '';
+    const zh = readString(record, 'zh') ?? '';
+    if (zh.trim().length > 0) result.push({ pos, zh });
+  }
+  return result;
+}
+
+function stripBom(text: string): string {
+  return text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+}
+
+function clampInt(value: number, min: number, max: number, fallback: number): number {
+  if (!Number.isFinite(value)) return fallback;
+  const rounded = Math.floor(value);
+  if (rounded < min) return min;
+  if (rounded > max) return max;
+  return rounded;
+}
+
+function chunkArray<T>(items: readonly T[], size: number): T[][] {
+  const chunks: T[][] = [];
+  for (let i = 0; i < items.length; i += size) {
+    chunks.push(items.slice(i, i + size));
+  }
+  return chunks;
+}
+
+/** 以 "__" 开头的命名空间属于内核私密数据，永不参与同步 */
+function isReservedPluginId(pluginId: string): boolean {
+  return pluginId.startsWith('__');
+}
+
+export function normalizeBaseUrl(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) return '';
+  const withProtocol = /^https?:\/\//i.test(trimmed) ? trimmed : 'https://' + trimmed;
+  return withProtocol.replace(/\/+$/, '');
+}
+
+export function normalizeRemoteDir(raw: string): string {
+  const parts = raw
+    .split('/')
+    .map((part) => part.trim())
+    .filter((part) => part.length > 0 && part !== '.' && part !== '..');
+  return parts.length > 0 ? parts.join('/') : DEFAULT_REMOTE_DIR;
+}
+
+export function sanitizeConfig(raw: Partial<WebDavConfig> | null | undefined): WebDavConfig {
+  if (raw === null || raw === undefined || typeof raw !== 'object') {
+    return { ...DEFAULT_WEBDAV_CONFIG };
+  }
+  return {
+    enabled: typeof raw.enabled === 'boolean' ? raw.enabled : DEFAULT_WEBDAV_CONFIG.enabled,
+    baseUrl: typeof raw.baseUrl === 'string' ? raw.baseUrl.trim() : DEFAULT_WEBDAV_CONFIG.baseUrl,
+    username: typeof raw.username === 'string' ? raw.username.trim() : DEFAULT_WEBDAV_CONFIG.username,
+    password: typeof raw.password === 'string' ? raw.password : DEFAULT_WEBDAV_CONFIG.password,
+    remoteDir: normalizeRemoteDir(
+      typeof raw.remoteDir === 'string' ? raw.remoteDir : DEFAULT_WEBDAV_CONFIG.remoteDir
+    ),
+    autoSyncOnSessionFinish:
+      typeof raw.autoSyncOnSessionFinish === 'boolean'
+        ? raw.autoSyncOnSessionFinish
+        : DEFAULT_WEBDAV_CONFIG.autoSyncOnSessionFinish,
+    autoCleanupRemote:
+      typeof raw.autoCleanupRemote === 'boolean'
+        ? raw.autoCleanupRemote
+        : DEFAULT_WEBDAV_CONFIG.autoCleanupRemote,
+    remoteRetentionDays: clampInt(
+      typeof raw.remoteRetentionDays === 'number'
+        ? raw.remoteRetentionDays
+        : DEFAULT_WEBDAV_CONFIG.remoteRetentionDays,
+      1,
+      3650,
+      DEFAULT_WEBDAV_CONFIG.remoteRetentionDays
+    ),
+  };
+}
+
+function sanitizeState(raw: Partial<SyncState> | null | undefined): SyncState {
+  const appliedFiles: Record<string, number> = {};
+  const rawApplied = raw !== null && raw !== undefined ? raw.appliedFiles : undefined;
+  if (rawApplied !== null && rawApplied !== undefined && typeof rawApplied === 'object') {
+    for (const [name, at] of Object.entries(rawApplied)) {
+      if (typeof at === 'number' && Number.isFinite(at)) appliedFiles[name] = at;
+    }
+  }
+  const lastResult =
+    raw !== null && raw !== undefined && raw.lastResult !== null && raw.lastResult !== undefined
+      ? raw.lastResult
+      : null;
+  return {
+    lastPushedSeq:
+      raw !== null && raw !== undefined && typeof raw.lastPushedSeq === 'number'
+        ? Math.max(0, Math.trunc(raw.lastPushedSeq))
+        : 0,
+    appliedFiles: pruneAppliedFiles(appliedFiles),
+    lastSyncAt:
+      raw !== null && raw !== undefined && typeof raw.lastSyncAt === 'number'
+        ? Math.trunc(raw.lastSyncAt)
+        : 0,
+    lastResult,
+  };
+}
+
+function pruneAppliedFiles(map: Record<string, number>): Record<string, number> {
+  const entries = Object.entries(map)
+    .filter(([, at]) => Number.isFinite(at))
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, MAX_APPLIED_FILE_ENTRIES);
+  const next: Record<string, number> = {};
+  for (const [name, at] of entries) {
+    next[name] = at;
+  }
+  return next;
+}
+
+function emptyStats(): MergeStats {
+  return { applied: 0, created: 0, updated: 0, deleted: 0, skipped: 0, byTable: {} };
+}
+
+function bumpStats(stats: MergeStats, table: SyncTableName, kind: 'created' | 'updated' | 'deleted'): void {
+  stats.applied += 1;
+  stats[kind] += 1;
+  stats.byTable[table] = (stats.byTable[table] ?? 0) + 1;
+}
+
+function accumulateStats(target: MergeStats, source: MergeStats): void {
+  target.applied += source.applied;
+  target.created += source.created;
+  target.updated += source.updated;
+  target.deleted += source.deleted;
+  target.skipped += source.skipped;
+  for (const [table, count] of Object.entries(source.byTable)) {
+    target.byTable[table] = (target.byTable[table] ?? 0) + count;
+  }
+}
+
+/** LWW 判定：远端严格更新才覆盖；时间戳相等保留本地，避免两台设备来回抖动 */
+function shouldApply(incomingUpdatedAt: number, localUpdatedAt: number | undefined): boolean {
+  if (localUpdatedAt === undefined) return true;
+  return incomingUpdatedAt > localUpdatedAt;
+}
+
+const TABLE_ORDER: Record<SyncTableName, number> = {
+  word_books: 0,
+  words: 1,
+  study_lists: 2,
+  word_progress: 3,
+  extra_words: 4,
+  plugin_kv: 5,
+};
+
+function isSyncTableName(value: string): value is SyncTableName {
+  return (
+    value === 'word_books' ||
+    value === 'words' ||
+    value === 'study_lists' ||
+    value === 'word_progress' ||
+    value === 'extra_words' ||
+    value === 'plugin_kv'
+  );
+}
+
+const BOOK_CATEGORIES: readonly BookCategory[] = ['cet4', 'cet6', 'kaoyan', 'custom'];
+
+function coerceCategory(value: string | undefined): BookCategory {
+  return value !== undefined && (BOOK_CATEGORIES as readonly string[]).includes(value)
+    ? (value as BookCategory)
+    : 'custom';
+}
+
+const COLOR_TAGS: readonly MasteryColorTag[] = [
+  'unlearned',
+  'mastered_green',
+  'known_blue',
+  'fuzzy_yellow',
+  'unfamiliar_red',
+];
+
+function coerceColorTag(value: string | undefined): MasteryColorTag {
+  return value !== undefined && (COLOR_TAGS as readonly string[]).includes(value)
+    ? (value as MasteryColorTag)
+    : 'unlearned';
+}
+
+const PRACTICE_MODES: readonly PracticeMode[] = [
+  'list_mask',
+  'zh_to_en_flashcard',
+  'choice_quiz',
+  'spelling_dictation',
+  'walkman_audio',
+];
+
+function coercePracticeMode(value: string | undefined): PracticeMode | undefined {
+  return value !== undefined && (PRACTICE_MODES as readonly string[]).includes(value)
+    ? (value as PracticeMode)
+    : undefined;
+}
+
+const EXTRA_SOURCES: readonly ExtraWordSource[] = [
+  'manual',
+  'miraa_subtitle',
+  'ai_tutor',
+  'clipboard_batch',
+];
+
+function coerceExtraSource(value: string | undefined): ExtraWordSource {
+  return value !== undefined && (EXTRA_SOURCES as readonly string[]).includes(value)
+    ? (value as ExtraWordSource)
+    : 'manual';
+}
+
+// ==========================================================
+// 3. Base64（Hermes 无 Buffer / btoa，手写 UTF-8 + Base64）
+// ==========================================================
+
+const BASE64_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+
+function utf8Bytes(text: string): number[] {
+  const bytes: number[] = [];
+  for (let i = 0; i < text.length; i += 1) {
+    let code = text.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
+      const next = text.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        code = 0x10000 + ((code - 0xd800) << 10) + (next - 0xdc00);
+        i += 1;
+      }
+    }
+    if (code < 0x80) {
+      bytes.push(code);
+    } else if (code < 0x800) {
+      bytes.push(0xc0 | (code >> 6), 0x80 | (code & 0x3f));
+    } else if (code < 0x10000) {
+      bytes.push(0xe0 | (code >> 12), 0x80 | ((code >> 6) & 0x3f), 0x80 | (code & 0x3f));
+    } else {
+      bytes.push(
+        0xf0 | (code >> 18),
+        0x80 | ((code >> 12) & 0x3f),
+        0x80 | ((code >> 6) & 0x3f),
+        0x80 | (code & 0x3f)
+      );
+    }
+  }
+  return bytes;
+}
+
+export function base64Encode(text: string): string {
+  const bytes = utf8Bytes(text);
+  let output = '';
+  for (let i = 0; i < bytes.length; i += 3) {
+    const b0 = bytes[i];
+    const hasB1 = i + 1 < bytes.length;
+    const hasB2 = i + 2 < bytes.length;
+    const b1 = hasB1 ? bytes[i + 1] : 0;
+    const b2 = hasB2 ? bytes[i + 2] : 0;
+    output += BASE64_ALPHABET.charAt(b0 >> 2);
+    output += BASE64_ALPHABET.charAt(((b0 & 0x03) << 4) | (b1 >> 4));
+    output += hasB1 ? BASE64_ALPHABET.charAt(((b1 & 0x0f) << 2) | (b2 >> 6)) : '=';
+    output += hasB2 ? BASE64_ALPHABET.charAt(b2 & 0x3f) : '=';
+  }
+  return output;
+}
+
+// ==========================================================
+// 4. WebDAV 低层客户端
+// ==========================================================
+
+export interface RemoteFile {
+  name: string;
+  url: string;
+  lastModified: number;
+  size: number;
+}
+
+function originOf(url: string): string {
+  const match = /^(https?:\/\/[^/]+)/i.exec(url);
+  return match !== null ? match[1] : '';
+}
+
+function decodeXmlEntities(text: string): string {
+  return text
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&apos;/g, "'")
+    .replace(/&amp;/g, '&');
+}
+
+function firstTagText(xml: string, localName: string): string | null {
+  const pattern = new RegExp('<(?:[\\w.-]+:)?' + localName + '\\b[^>]*>([\\s\\S]*?)</(?:[\\w.-]+:)?' + localName + '>', 'i');
+  const match = pattern.exec(xml);
+  return match !== null ? match[1].trim() : null;
+}
+
+function matchAllTags(xml: string, localName: string): string[] {
+  const pattern = new RegExp('<(?:[\\w.-]+:)?' + localName + '\\b[^>]*>([\\s\\S]*?)</(?:[\\w.-]+:)?' + localName + '>', 'gi');
+  const results: string[] = [];
+  let match = pattern.exec(xml);
+  while (match !== null) {
+    results.push(match[1].trim());
+    match = pattern.exec(xml);
+  }
+  return results;
+}
+
+function fileNameOfHref(href: string): string {
+  const clean = href.split('?')[0].split('#')[0];
+  const segment = clean.substring(clean.lastIndexOf('/') + 1);
+  try {
+    return decodeURIComponent(segment);
+  } catch {
+    return segment;
+  }
+}
+
+function absolutizeHref(href: string, baseUrl: string): string {
+  if (/^https?:\/\//i.test(href)) return href;
+  const origin = originOf(baseUrl);
+  if (origin.length === 0) return href;
+  return origin + (href.startsWith('/') ? href : '/' + href);
+}
+
+/**
+ * 解析 PROPFIND 的 207 Multi-Status。
+ * 同时兼容 <d:href> / <D:href> / <lp1:href> 等任意命名空间前缀，
+ * 以及某些极简实现不带 <response> 包裹的返回。
+ */
+export function parsePropfind(xml: string, baseUrl: string): RemoteFile[] {
+  const files: RemoteFile[] = [];
+  const responses = matchAllTags(xml, 'response');
+
+  const pushHref = (entry: string, hrefRaw: string): void => {
+    const href = decodeXmlEntities(hrefRaw);
+    if (href.length === 0 || href.endsWith('/')) return;
+    const name = fileNameOfHref(href);
+    if (name.length === 0) return;
+    const lengthText = firstTagText(entry, 'getcontentlength');
+    const modifiedText = firstTagText(entry, 'getlastmodified');
+    const size = lengthText !== null ? Number(lengthText) : 0;
+    const modified = modifiedText !== null ? Date.parse(modifiedText) : 0;
+    files.push({
+      name,
+      url: absolutizeHref(href, baseUrl),
+      size: Number.isFinite(size) ? size : 0,
+      lastModified: Number.isFinite(modified) ? modified : 0,
+    });
+  };
+
+  if (responses.length > 0) {
+    for (const entry of responses) {
+      const hrefRaw = firstTagText(entry, 'href');
+      if (hrefRaw === null) continue;
+      pushHref(entry, hrefRaw);
+    }
+    return files;
+  }
+
+  for (const hrefRaw of matchAllTags(xml, 'href')) {
+    pushHref('', hrefRaw);
+  }
+  return files;
+}
+
+function httpErrorOf(action: string, status: number): SyncError {
+  if (status === 401) {
+    return new SyncError(
+      'auth',
+      action + '失败（401）：账号或应用密码不正确。坚果云必须使用「应用密码」，不能用登录密码。',
+      401
+    );
+  }
+  if (status === 403) {
+    return new SyncError('forbidden', action + '失败（403）：该账号对目标目录没有写入权限。', 403);
+  }
+  if (status === 404) {
+    return new SyncError(
+      'not_found',
+      action + '失败（404）：路径不存在。Nextcloud 请把地址填到 /remote.php/dav/files/你的用户名/。',
+      404
+    );
+  }
+  if (status === 507) {
+    return new SyncError('quota', action + '失败（507）：云盘空间不足。', 507);
+  }
+  return new SyncError('http', action + '失败：HTTP ' + String(status), status);
+}
+
+function toNetworkError(error: unknown): SyncError {
+  if (error instanceof SyncError) return error;
+  const message = error instanceof Error ? error.message : String(error);
+  if (/abort/i.test(message)) {
+    return new SyncError(
+      'timeout',
+      '连接 WebDAV 超时（' + String(Math.round(REQUEST_TIMEOUT_MS / 1000)) + ' 秒），请检查网络或更换地址。'
+    );
+  }
+  return new SyncError(
+    'network',
+    '网络请求失败：' + message + '（http:// 明文地址可能被安卓系统拦截，建议改用 https）。'
+  );
+}
+
+/** 一个配置对应一个客户端实例；每次同步临时创建，不做长连接 */
+class WebDavClient {
+  private readonly baseUrl: string;
+  private readonly dirSegments: string[];
+  private readonly authHeader: string | null;
+
+  constructor(config: WebDavConfig) {
+    this.baseUrl = normalizeBaseUrl(config.baseUrl);
+    this.dirSegments = normalizeRemoteDir(config.remoteDir).split('/');
+    const hasCredential = config.username.length > 0 || config.password.length > 0;
+    this.authHeader = hasCredential
+      ? 'Basic ' + base64Encode(config.username + ':' + config.password)
+      : null;
+  }
+
+  private headersOf(extra: Record<string, string>): Record<string, string> {
+    const headers: Record<string, string> = { Accept: '*/*' };
+    if (this.authHeader !== null) headers.Authorization = this.authHeader;
+    for (const [key, value] of Object.entries(extra)) {
+      headers[key] = value;
+    }
+    return headers;
+  }
+
+  /** 逐级拼出远程目录 URL（带结尾斜杠，WebDAV 集合地址的硬性要求） */
+  private dirUrl(depth: number = this.dirSegments.length): string {
+    const parts = this.dirSegments.slice(0, depth).map((segment) => encodeURIComponent(segment));
+    return this.baseUrl + '/' + parts.join('/') + '/';
+  }
+
+  private fileUrl(name: string): string {
+    return this.dirUrl() + encodeURIComponent(name);
+  }
+
+  private async request(
+    method: string,
+    url: string,
+    init: { headers?: Record<string, string>; body?: string } = {}
+  ): Promise<Response> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+      controller.abort();
+    }, REQUEST_TIMEOUT_MS);
+    try {
+      return await fetch(url, {
+        method,
+        headers: this.headersOf(init.headers !== undefined ? init.headers : {}),
+        body: init.body,
+        signal: controller.signal,
+      });
+    } catch (error: unknown) {
+      throw toNetworkError(error);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /** 目录是否已存在（MKCOL 返回 409 时用来区分「已存在」和「上级缺失」） */
+  private async dirExists(depth: number): Promise<boolean> {
+    try {
+      const response = await this.request('PROPFIND', this.dirUrl(depth), {
+        headers: { Depth: '0', 'Content-Type': 'application/xml; charset=utf-8' },
+        body: PROPFIND_BODY,
+      });
+      return response.status === 207 || response.status === 200;
+    } catch {
+      return false;
+    }
+  }
+
+  /** 逐级 MKCOL 建目录；405 = 已存在，视为成功 */
+  async ensureRemoteDir(): Promise<void> {
+    if (this.baseUrl.length === 0) {
+      throw new SyncError('config', '请先填写 WebDAV 服务器地址。');
+    }
+    if (!/^https?:\/\//i.test(this.baseUrl)) {
+      throw new SyncError('config', 'WebDAV 地址必须以 http:// 或 https:// 开头。');
+    }
+    for (let depth = 1; depth <= this.dirSegments.length; depth += 1) {
+      // 带一个空 body，确保服务端收到 Content-Length: 0（部分 Apache 配置对没有长度的 MKCOL 会 400）
+      const response = await this.request('MKCOL', this.dirUrl(depth), { body: '' });
+      const status = response.status;
+      if (status === 200 || status === 201 || status === 204) continue;
+      if (status === 405) continue; // 已存在（RFC 4918 标准返回）
+      if (status === 409) {
+        // 有的服务端（部分 Alist / 群晖版本）对已存在目录也回 409，先探测再决定
+        if (await this.dirExists(depth)) continue;
+        throw new SyncError(
+          'config',
+          '建目录失败（409）：上级目录不存在。Nextcloud 请把地址填到 /remote.php/dav/files/你的用户名/。',
+          409
+        );
+      }
+      if (status === 401 || status === 403 || status === 404 || status === 507) {
+        throw httpErrorOf('创建远程目录', status);
+      }
+      if (status === 301 || status === 302 || status === 307 || status === 308) continue;
+      throw httpErrorOf('创建远程目录', status);
+    }
+  }
+
+  async listFiles(): Promise<RemoteFile[]> {
+    const response = await this.request('PROPFIND', this.dirUrl(), {
+      headers: { Depth: '1', 'Content-Type': 'application/xml; charset=utf-8' },
+      body: PROPFIND_BODY,
+    });
+    if (response.status !== 207 && response.status !== 200) {
+      throw httpErrorOf('读取远程目录', response.status);
+    }
+    let xml = '';
+    try {
+      xml = await response.text();
+    } catch (error: unknown) {
+      throw toNetworkError(error);
+    }
+    return parsePropfind(xml, this.baseUrl);
+  }
+
+  async putJson(fileName: string, body: string): Promise<void> {
+    const response = await this.request('PUT', this.fileUrl(fileName), {
+      headers: { 'Content-Type': 'application/json; charset=utf-8' },
+      body,
+    });
+    const status = response.status;
+    if (status === 200 || status === 201 || status === 204) return;
+    throw httpErrorOf('上传增量包', status);
+  }
+
+  async putSkillPackage(skillMd: string, stateJson: string): Promise<void> {
+    await this.ensureRemoteDir();
+    const subDirUrl = this.dirUrl() + 'vocab-memory-coach/';
+    const mk = await this.request('MKCOL', subDirUrl, { body: '' });
+    if (mk.status !== 200 && mk.status !== 201 && mk.status !== 204 && mk.status !== 405 && mk.status !== 409) {
+      throw httpErrorOf('创建远程 Skill 目录', mk.status);
+    }
+    const mdRes = await this.request('PUT', subDirUrl + 'SKILL.md', {
+      headers: { 'Content-Type': 'text/markdown; charset=utf-8' },
+      body: skillMd,
+    });
+    if (mdRes.status !== 200 && mdRes.status !== 201 && mdRes.status !== 204) {
+      throw httpErrorOf('上传 SKILL.md', mdRes.status);
+    }
+    const jsonRes = await this.request('PUT', subDirUrl + 'learning_state.json', {
+      headers: { 'Content-Type': 'application/json; charset=utf-8' },
+      body: stateJson,
+    });
+    if (jsonRes.status !== 200 && jsonRes.status !== 201 && jsonRes.status !== 204) {
+      throw httpErrorOf('上传 learning_state.json', jsonRes.status);
+    }
+  }
+
+  async getText(url: string): Promise<string> {
+    const response = await this.request('GET', url);
+    if (response.status === 404) {
+      throw new SyncError('not_found', '增量包已被另一台设备清理（404）。', 404);
+    }
+    if (response.status !== 200) {
+      throw httpErrorOf('下载增量包', response.status);
+    }
+    try {
+      return await response.text();
+    } catch (error: unknown) {
+      throw toNetworkError(error);
+    }
+  }
+
+  async deleteFile(url: string): Promise<void> {
+    const response = await this.request('DELETE', url);
+    const status = response.status;
+    if (status === 200 || status === 204 || status === 404) return;
+    throw httpErrorOf('清理旧增量包', status);
+  }
+}
+
+// ==========================================================
+// 5. 数据包解析
+// ==========================================================
+
+function readEnvelope(item: unknown): TansyncRecord | null {
+  const record = asRecord(item);
+  if (record === null) return null;
+  const tableName = readString(record, 'tableName');
+  if (tableName === undefined || !isSyncTableName(tableName)) return null;
+  const recordId = readString(record, 'recordId');
+  if (recordId === undefined || recordId.length === 0) return null;
+  if (!('payload' in record)) return null;
+  const updatedAt = readNumber(record, 'updatedAt', 0);
+  return {
+    tableName,
+    recordId,
+    payload: record.payload,
+    isDeleted: readBoolean(record, 'isDeleted', false),
+    deviceId: readString(record, 'deviceId') ?? '',
+    updatedAt: Math.trunc(updatedAt),
+  };
+}
+
+/** 宽松解析：只要能找到 records 数组就吃，兼容手改过的旧备份 */
+export function parsePackage(raw: string): TansyncPackage | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(stripBom(raw));
+  } catch {
+    return null;
+  }
+  const root = asRecord(parsed);
+  if (root === null) return null;
+  const rawRecords = root.records;
+  if (!Array.isArray(rawRecords)) return null;
+
+  const records: TansyncRecord[] = [];
+  for (const item of rawRecords) {
+    const record = readEnvelope(item);
+    if (record !== null) records.push(record);
+  }
+  const kind = readString(root, 'kind') === 'snapshot' ? 'snapshot' : 'incremental';
+  return {
+    magic: 'TANSYNC',
+    version: readNumber(root, 'version', 1),
+    kind,
+    deviceId: readString(root, 'deviceId') ?? '',
+    createdAt: readNumber(root, 'createdAt', 0),
+    recordCount: records.length,
+    records,
+  };
+}
+
+// ==========================================================
+// 6. 合并 SQL（与 repositories 的落库口径保持一致）
+// ==========================================================
+
+const SQL_UPSERT_WORD_BOOK = [
+  'INSERT INTO word_books (id, title, category, total_words, words_per_list, is_shuffle, created_at, updated_at)',
+  'VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+  'ON CONFLICT(id) DO UPDATE SET',
+  '  title = excluded.title,',
+  '  category = excluded.category,',
+  '  total_words = excluded.total_words,',
+  '  words_per_list = excluded.words_per_list,',
+  '  is_shuffle = excluded.is_shuffle,',
+  '  updated_at = excluded.updated_at;',
+].join('\n');
+
+const SQL_UPSERT_WORD = [
+  'INSERT INTO words (id, spelling, spelling_key, phonetic_us, phonetic_uk, meanings, syllables, root_affix, tags, updated_at)',
+  'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+  'ON CONFLICT(id) DO UPDATE SET',
+  '  spelling = excluded.spelling,',
+  '  spelling_key = excluded.spelling_key,',
+  '  phonetic_us = excluded.phonetic_us,',
+  '  phonetic_uk = excluded.phonetic_uk,',
+  '  meanings = excluded.meanings,',
+  '  syllables = excluded.syllables,',
+  '  root_affix = excluded.root_affix,',
+  '  tags = excluded.tags,',
+  '  updated_at = excluded.updated_at;',
+].join('\n');
+
+const SQL_UPSERT_STUDY_LIST = [
+  'INSERT INTO study_lists (id, book_id, list_index, title, word_ids, first_studied_date, completed_review_stages, updated_at)',
+  'VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+  'ON CONFLICT(id) DO UPDATE SET',
+  '  book_id = excluded.book_id,',
+  '  list_index = excluded.list_index,',
+  '  title = excluded.title,',
+  '  word_ids = excluded.word_ids,',
+  '  first_studied_date = excluded.first_studied_date,',
+  '  completed_review_stages = excluded.completed_review_stages,',
+  '  updated_at = excluded.updated_at;',
+].join('\n');
+
+const SQL_UPSERT_PROGRESS = [
+  'INSERT INTO word_progress (word_id, color_tag, in_vocab_notebook, ebbinghaus_stage, next_review_date,',
+  '  total_review_count, wrong_count, spelling_wrong_count, last_studied_at, last_practice_mode, device_id, updated_at)',
+  'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+  'ON CONFLICT(word_id) DO UPDATE SET',
+  '  color_tag = excluded.color_tag,',
+  '  in_vocab_notebook = excluded.in_vocab_notebook,',
+  '  ebbinghaus_stage = excluded.ebbinghaus_stage,',
+  '  next_review_date = excluded.next_review_date,',
+  '  total_review_count = excluded.total_review_count,',
+  '  wrong_count = excluded.wrong_count,',
+  '  spelling_wrong_count = excluded.spelling_wrong_count,',
+  '  last_studied_at = excluded.last_studied_at,',
+  '  last_practice_mode = excluded.last_practice_mode,',
+  '  device_id = excluded.device_id,',
+  '  updated_at = excluded.updated_at;',
+].join('\n');
+
+const SQL_UPSERT_EXTRA_WORD = [
+  'INSERT INTO extra_scheduled_words (id, word_id, target_date, source, context_sentence, context_translation, is_consumed, created_at, updated_at)',
+  'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+  'ON CONFLICT(word_id, target_date) DO UPDATE SET',
+  '  source = excluded.source,',
+  '  context_sentence = COALESCE(excluded.context_sentence, extra_scheduled_words.context_sentence),',
+  '  context_translation = COALESCE(excluded.context_translation, extra_scheduled_words.context_translation),',
+  '  is_consumed = excluded.is_consumed,',
+  '  updated_at = excluded.updated_at;',
+].join('\n');
+
+const SQL_UPSERT_PLUGIN_KV = [
+  'INSERT INTO plugin_kv (plugin_id, key, json_value, updated_at) VALUES (?, ?, ?, ?)',
+  'ON CONFLICT(plugin_id, key) DO UPDATE SET',
+  '  json_value = excluded.json_value,',
+  '  updated_at = excluded.updated_at;',
+].join('\n');
+
+// ==========================================================
+// 7. 逐表 LWW 合并
+// ==========================================================
+
+async function mergeWordBook(
+  db: SQLiteDatabase,
+  record: TansyncRecord,
+  stats: MergeStats
+): Promise<void> {
+  const payload = asRecord(record.payload);
+  if (payload === null) {
+    stats.skipped += 1;
+    return;
+  }
+  const id = readString(payload, 'id') ?? record.recordId;
+  const local = await db.getFirstAsync<{ updated_at: number }>(
+    'SELECT updated_at FROM word_books WHERE id = ?;',
+    [id]
+  );
+  if (!shouldApply(record.updatedAt, local !== null ? local.updated_at : undefined)) {
+    stats.skipped += 1;
+    return;
+  }
+  if (record.isDeleted) {
+    if (local === null) {
+      stats.skipped += 1;
+      return;
+    }
+    await db.runAsync('DELETE FROM word_books WHERE id = ?;', [id]);
+    bumpStats(stats, 'word_books', 'deleted');
+    return;
+  }
+
+  const book: WordBook = {
+    id,
+    title: readString(payload, 'title') ?? '未命名词库',
+    category: coerceCategory(readString(payload, 'category')),
+    totalWords: Math.max(0, Math.trunc(readNumber(payload, 'totalWords', 0))),
+    wordsPerList: clampInt(readNumber(payload, 'wordsPerList', 50), 1, 500, 50),
+    isShuffle: readBoolean(payload, 'isShuffle', false),
+    createdAt: Math.trunc(readNumber(payload, 'createdAt', record.updatedAt)),
+    updatedAt: record.updatedAt,
+  };
+  await db.runAsync(SQL_UPSERT_WORD_BOOK, [
+    book.id,
+    book.title,
+    book.category,
+    book.totalWords,
+    book.wordsPerList,
+    book.isShuffle ? 1 : 0,
+    book.createdAt,
+    book.updatedAt,
+  ]);
+  bumpStats(stats, 'word_books', local !== null ? 'updated' : 'created');
+}
+
+async function mergeWord(db: SQLiteDatabase, record: TansyncRecord, stats: MergeStats): Promise<void> {
+  const payload = asRecord(record.payload);
+  if (payload === null) {
+    stats.skipped += 1;
+    return;
+  }
+  const id = readString(payload, 'id') ?? record.recordId;
+  const spelling = readString(payload, 'spelling');
+  if (spelling === undefined || spelling.trim().length === 0) {
+    stats.skipped += 1;
+    return;
+  }
+  const spellingKey = normalizeSpellingKey(spelling);
+
+  // 同一个拼写在两端必然生成同一个确定性 ID（wordIdForSpelling）；
+  // 若真出现 ID 不一致（历史手改数据），优先保住本地词条引用完整性，跳过而不是硬改主键。
+  const conflict = await db.getFirstAsync<{ id: string }>(
+    'SELECT id FROM words WHERE spelling_key = ?;',
+    [spellingKey]
+  );
+  if (conflict !== null && conflict.id !== id) {
+    stats.skipped += 1;
+    return;
+  }
+
+  const local = await db.getFirstAsync<{ updated_at: number }>(
+    'SELECT updated_at FROM words WHERE id = ?;',
+    [id]
+  );
+  if (!shouldApply(record.updatedAt, local !== null ? local.updated_at : undefined)) {
+    stats.skipped += 1;
+    return;
+  }
+  if (record.isDeleted) {
+    if (local === null) {
+      stats.skipped += 1;
+      return;
+    }
+    await db.runAsync('DELETE FROM words WHERE id = ?;', [id]);
+    bumpStats(stats, 'words', 'deleted');
+    return;
+  }
+
+  const word: Word = {
+    id,
+    spelling: spelling.trim(),
+    meanings: readMeanings(payload, 'meanings'),
+    updatedAt: record.updatedAt,
+  };
+  const phoneticUs = readString(payload, 'phoneticUs');
+  const phoneticUk = readString(payload, 'phoneticUk');
+  const rootAffix = readString(payload, 'rootAffix');
+  const syllables = readStringArray(payload, 'syllables');
+  const tags = readStringArray(payload, 'tags');
+  if (phoneticUs !== undefined && phoneticUs.length > 0) word.phoneticUs = phoneticUs;
+  if (phoneticUk !== undefined && phoneticUk.length > 0) word.phoneticUk = phoneticUk;
+  if (rootAffix !== undefined && rootAffix.length > 0) word.rootAffix = rootAffix;
+  if (syllables.length > 0) word.syllables = syllables;
+  if (tags.length > 0) word.tags = tags;
+
+  await db.runAsync(SQL_UPSERT_WORD, [
+    word.id,
+    word.spelling,
+    spellingKey,
+    word.phoneticUs !== undefined ? word.phoneticUs : null,
+    word.phoneticUk !== undefined ? word.phoneticUk : null,
+    toJsonString(word.meanings),
+    word.syllables !== undefined ? toJsonString(word.syllables) : null,
+    word.rootAffix !== undefined ? word.rootAffix : null,
+    word.tags !== undefined ? toJsonString(word.tags) : null,
+    word.updatedAt,
+  ]);
+  bumpStats(stats, 'words', local !== null ? 'updated' : 'created');
+}
+
+async function mergeStudyList(
+  db: SQLiteDatabase,
+  record: TansyncRecord,
+  stats: MergeStats
+): Promise<void> {
+  const payload = asRecord(record.payload);
+  if (payload === null) {
+    stats.skipped += 1;
+    return;
+  }
+  const id = readString(payload, 'id') ?? record.recordId;
+  const local = await db.getFirstAsync<{ updated_at: number }>(
+    'SELECT updated_at FROM study_lists WHERE id = ?;',
+    [id]
+  );
+  if (!shouldApply(record.updatedAt, local !== null ? local.updated_at : undefined)) {
+    stats.skipped += 1;
+    return;
+  }
+  if (record.isDeleted) {
+    if (local === null) {
+      stats.skipped += 1;
+      return;
+    }
+    await db.runAsync('DELETE FROM study_lists WHERE id = ?;', [id]);
+    bumpStats(stats, 'study_lists', 'deleted');
+    return;
+  }
+
+  const list: StudyList = {
+    id,
+    bookId: readString(payload, 'bookId') ?? '',
+    listIndex: Math.trunc(readNumber(payload, 'listIndex', 0)),
+    title: readString(payload, 'title') ?? id,
+    wordIds: readStringArray(payload, 'wordIds'),
+    completedReviewStages: readNumberArray(payload, 'completedReviewStages'),
+    updatedAt: record.updatedAt,
+  };
+  const firstStudiedDate = readString(payload, 'firstStudiedDate');
+
+  await db.runAsync(SQL_UPSERT_STUDY_LIST, [
+    list.id,
+    list.bookId,
+    list.listIndex,
+    list.title,
+    toJsonString(list.wordIds),
+    firstStudiedDate !== undefined && firstStudiedDate.length > 0 ? firstStudiedDate : null,
+    toJsonString(list.completedReviewStages),
+    list.updatedAt,
+  ]);
+  bumpStats(stats, 'study_lists', local !== null ? 'updated' : 'created');
+}
+
+async function mergeWordProgress(
+  db: SQLiteDatabase,
+  record: TansyncRecord,
+  stats: MergeStats
+): Promise<void> {
+  const payload = asRecord(record.payload);
+  if (payload === null) {
+    stats.skipped += 1;
+    return;
+  }
+  const wordId = readString(payload, 'wordId') ?? record.recordId;
+  const local = await db.getFirstAsync<{ updated_at: number }>(
+    'SELECT updated_at FROM word_progress WHERE word_id = ?;',
+    [wordId]
+  );
+  if (!shouldApply(record.updatedAt, local !== null ? local.updated_at : undefined)) {
+    stats.skipped += 1;
+    return;
+  }
+  if (record.isDeleted) {
+    if (local === null) {
+      stats.skipped += 1;
+      return;
+    }
+    await db.runAsync('DELETE FROM word_progress WHERE word_id = ?;', [wordId]);
+    bumpStats(stats, 'word_progress', 'deleted');
+    return;
+  }
+
+  const nextReviewDate = readString(payload, 'nextReviewDate');
+  const progress: WordStudyProgress = {
+    wordId,
+    colorTag: coerceColorTag(readString(payload, 'colorTag')),
+    inVocabNotebook: readBoolean(payload, 'inVocabNotebook', false),
+    ebbinghausStage: Math.max(0, Math.trunc(readNumber(payload, 'ebbinghausStage', 0))),
+    nextReviewDate: nextReviewDate !== undefined && nextReviewDate.length > 0 ? nextReviewDate : null,
+    totalReviewCount: Math.max(0, Math.trunc(readNumber(payload, 'totalReviewCount', 0))),
+    wrongCount: Math.max(0, Math.trunc(readNumber(payload, 'wrongCount', 0))),
+    spellingWrongCount: Math.max(0, Math.trunc(readNumber(payload, 'spellingWrongCount', 0))),
+    lastStudiedAt: Math.trunc(readNumber(payload, 'lastStudiedAt', 0)),
+    deviceId: readString(payload, 'deviceId') ?? record.deviceId,
+    updatedAt: record.updatedAt,
+  };
+  const practiceMode = coercePracticeMode(readString(payload, 'lastPracticeMode'));
+  if (practiceMode !== undefined) progress.lastPracticeMode = practiceMode;
+
+  await db.runAsync(SQL_UPSERT_PROGRESS, [
+    progress.wordId,
+    progress.colorTag,
+    progress.inVocabNotebook ? 1 : 0,
+    progress.ebbinghausStage,
+    progress.nextReviewDate,
+    progress.totalReviewCount,
+    progress.wrongCount,
+    progress.spellingWrongCount,
+    progress.lastStudiedAt,
+    progress.lastPracticeMode !== undefined ? progress.lastPracticeMode : null,
+    progress.deviceId,
+    progress.updatedAt,
+  ]);
+  bumpStats(stats, 'word_progress', local !== null ? 'updated' : 'created');
+}
+
+async function mergeExtraWord(
+  db: SQLiteDatabase,
+  record: TansyncRecord,
+  stats: MergeStats
+): Promise<void> {
+  const payload = asRecord(record.payload);
+  if (payload === null) {
+    stats.skipped += 1;
+    return;
+  }
+  const id = readString(payload, 'id') ?? record.recordId;
+  const wordId = readString(payload, 'wordId');
+  const targetDate = readString(payload, 'targetDate');
+
+  let local = await db.getFirstAsync<{ updated_at: number }>(
+    'SELECT updated_at FROM extra_scheduled_words WHERE id = ?;',
+    [id]
+  );
+  if (local === null && wordId !== undefined && targetDate !== undefined) {
+    local = await db.getFirstAsync<{ updated_at: number }>(
+      'SELECT updated_at FROM extra_scheduled_words WHERE word_id = ? AND target_date = ?;',
+      [wordId, targetDate]
+    );
+  }
+  if (!shouldApply(record.updatedAt, local !== null ? local.updated_at : undefined)) {
+    stats.skipped += 1;
+    return;
+  }
+
+  if (record.isDeleted) {
+    if (local === null) {
+      stats.skipped += 1;
+      return;
+    }
+    await db.runAsync('DELETE FROM extra_scheduled_words WHERE id = ?;', [id]);
+    if (wordId !== undefined && targetDate !== undefined) {
+      await db.runAsync(
+        'DELETE FROM extra_scheduled_words WHERE word_id = ? AND target_date = ?;',
+        [wordId, targetDate]
+      );
+    }
+    bumpStats(stats, 'extra_words', 'deleted');
+    return;
+  }
+
+  if (wordId === undefined || wordId.length === 0 || targetDate === undefined) {
+    stats.skipped += 1;
+    return;
+  }
+
+  const contextSentence = readString(payload, 'contextSentence');
+  const contextTranslation = readString(payload, 'contextTranslation');
+  const createdAt = Math.trunc(readNumber(payload, 'createdAt', record.updatedAt));
+  const extra: ExtraScheduledWord = {
+    id,
+    wordId,
+    targetDate,
+    source: coerceExtraSource(readString(payload, 'source')),
+    isConsumed: readBoolean(payload, 'isConsumed', false),
+    createdAt,
+    updatedAt: record.updatedAt,
+  };
+  if (contextSentence !== undefined && contextSentence.length > 0) {
+    extra.contextSentence = contextSentence;
+  }
+  if (contextTranslation !== undefined && contextTranslation.length > 0) {
+    extra.contextTranslation = contextTranslation;
+  }
+
+  await db.runAsync(SQL_UPSERT_EXTRA_WORD, [
+    extra.id,
+    extra.wordId,
+    extra.targetDate,
+    extra.source,
+    extra.contextSentence !== undefined ? extra.contextSentence : null,
+    extra.contextTranslation !== undefined ? extra.contextTranslation : null,
+    extra.isConsumed ? 1 : 0,
+    extra.createdAt,
+    extra.updatedAt,
+  ]);
+  bumpStats(stats, 'extra_words', local !== null ? 'updated' : 'created');
+}
+
+async function mergePluginKv(
+  db: SQLiteDatabase,
+  record: TansyncRecord,
+  stats: MergeStats
+): Promise<void> {
+  const payload = asRecord(record.payload);
+  if (payload === null) {
+    stats.skipped += 1;
+    return;
+  }
+  const pluginId = readString(payload, 'pluginId');
+  const key = readString(payload, 'key');
+  if (pluginId === undefined || key === undefined || pluginId.length === 0 || key.length === 0) {
+    stats.skipped += 1;
+    return;
+  }
+  // 内核私密命名空间（device_id / WebDAV 密码）永不跨设备
+  if (isReservedPluginId(pluginId)) {
+    stats.skipped += 1;
+    return;
+  }
+
+  const local = await db.getFirstAsync<{ updated_at: number }>(
+    'SELECT updated_at FROM plugin_kv WHERE plugin_id = ? AND key = ?;',
+    [pluginId, key]
+  );
+  if (!shouldApply(record.updatedAt, local !== null ? local.updated_at : undefined)) {
+    stats.skipped += 1;
+    return;
+  }
+
+  if (record.isDeleted) {
+    if (local === null) {
+      stats.skipped += 1;
+      return;
+    }
+    await db.runAsync('DELETE FROM plugin_kv WHERE plugin_id = ? AND key = ?;', [pluginId, key]);
+    bumpStats(stats, 'plugin_kv', 'deleted');
+    return;
+  }
+
+  if (!('value' in payload)) {
+    stats.skipped += 1;
+    return;
+  }
+
+  await db.runAsync(SQL_UPSERT_PLUGIN_KV, [
+    pluginId,
+    key,
+    toJsonString(payload.value),
+    record.updatedAt,
+  ]);
+  bumpStats(stats, 'plugin_kv', local !== null ? 'updated' : 'created');
+}
+
+async function mergeOneRecord(
+  db: SQLiteDatabase,
+  record: TansyncRecord,
+  stats: MergeStats
+): Promise<void> {
+  switch (record.tableName) {
+    case 'word_books':
+      await mergeWordBook(db, record, stats);
+      return;
+    case 'words':
+      await mergeWord(db, record, stats);
+      return;
+    case 'study_lists':
+      await mergeStudyList(db, record, stats);
+      return;
+    case 'word_progress':
+      await mergeWordProgress(db, record, stats);
+      return;
+    case 'extra_words':
+      await mergeExtraWord(db, record, stats);
+      return;
+    case 'plugin_kv':
+      await mergePluginKv(db, record, stats);
+      return;
+    default:
+      stats.skipped += 1;
+  }
+}
+
+// ==========================================================
+// 8. 同步引擎
+// ==========================================================
+
+export class WebDavSyncEngine {
+  private configCache: WebDavConfig | null = null;
+  private stateCache: SyncState | null = null;
+  private running: Promise<SyncResult> | null = null;
+  private unsubscribeSession: (() => void) | null = null;
+  private initialized = false;
+
+  /**
+   * 订阅 eventBus 的 session:finished：背完一轮自动同步。
+   * 永不抛错（插件 onInit 直接 await 也不会拖垮启动流程）。
+   */
+  async init(): Promise<void> {
+    if (this.initialized) return;
+    this.initialized = true;
+    try {
+      this.unsubscribeSession = eventBus.on('session:finished', async () => {
+        try {
+          const config = await this.loadConfig();
+          if (!config.enabled || !config.autoSyncOnSessionFinish) return;
+          await this.syncNow('auto');
+        } catch (error: unknown) {
+          console.warn('[WebDavSyncEngine] 背完自动同步失败（不影响背词）：', error);
+        }
+      });
+    } catch (error: unknown) {
+      console.warn('[WebDavSyncEngine] 订阅 session:finished 失败：', error);
+    }
+  }
+
+  dispose(): void {
+    if (this.unsubscribeSession !== null) {
+      this.unsubscribeSession();
+      this.unsubscribeSession = null;
+    }
+    this.initialized = false;
+  }
+
+  async getConfig(): Promise<WebDavConfig> {
+    return this.loadConfig();
+  }
+
+  async loadConfig(): Promise<WebDavConfig> {
+    if (this.configCache !== null) return { ...this.configCache };
+    const raw = await PluginKVStore.get<Partial<WebDavConfig>>(SYNC_PLUGIN_ID, CONFIG_KEY);
+    const config = sanitizeConfig(raw);
+    this.configCache = config;
+    return { ...config };
+  }
+
+  async saveConfig(patch: Partial<WebDavConfig>): Promise<WebDavConfig> {
+    const current = await this.loadConfig();
+    const next = sanitizeConfig({ ...current, ...patch });
+    this.configCache = next;
+    await PluginKVStore.set(SYNC_PLUGIN_ID, CONFIG_KEY, next);
+    return { ...next };
+  }
+
+  async getState(): Promise<SyncState> {
+    return this.loadState();
+  }
+
+  async getDeviceId(): Promise<string> {
+    return getDeviceId();
+  }
+
+  /** 将最新生成的外部 AI Skill 文件同步推送至 WebDAV 远程 vocab-memory-coach/ 目录 */
+  async uploadSkillFilesIfEnabled(skillMd: string, stateJson: string): Promise<void> {
+    const config = await this.loadConfig();
+    if (!config.enabled || config.baseUrl.length === 0) return;
+    const client = new WebDavClient(config);
+    await client.putSkillPackage(skillMd, stateJson);
+  }
+
+  /** 还未上传的本地增量条数（按记录去重，已过滤永不同步的内核 KV） */
+  async countPendingOps(): Promise<number> {
+    const state = await this.loadState();
+    const deviceId = await getDeviceId();
+    const rows = await this.listOpsAfter(state.lastPushedSeq, deviceId);
+    return dedupeRows(rows).length;
+  }
+
+  /** 连接测试：建目录 + 列目录，不需要先打开总开关 */
+  async testConnection(configOverride?: WebDavConfig): Promise<{
+    ok: boolean;
+    message: string;
+    remoteFiles: number;
+    peerFiles: number;
+    deviceId: string;
+  }> {
+    const config = sanitizeConfig(configOverride !== undefined ? configOverride : await this.loadConfig());
+    if (config.baseUrl.length === 0) {
+      throw new SyncError('config', '请先填写 WebDAV 服务器地址（例如 https://dav.jianguoyun.com/dav/）。');
+    }
+    const client = new WebDavClient(config);
+    const deviceId = await getDeviceId();
+    await client.ensureRemoteDir();
+    const files = await client.listFiles();
+    const ownPrefix = FILE_PREFIX + deviceId + '_';
+    const peerFiles = files.filter(
+      (file) =>
+        file.name.startsWith(FILE_PREFIX) &&
+        file.name.endsWith(FILE_SUFFIX) &&
+        !file.name.startsWith(ownPrefix)
+    ).length;
+    return {
+      ok: true,
+      remoteFiles: files.length,
+      peerFiles,
+      deviceId,
+      message:
+        '连接成功：远程目录可读写，现有 ' +
+        String(files.length) +
+        ' 个文件，其中 ' +
+        String(peerFiles) +
+        ' 个来自另一台设备。',
+    };
+  }
+
+  /**
+   * 一键双向同步：推送本机增量 → 拉取对方增量 → 事务内 LWW 合并。
+   * 并发调用会复用在途任务，避免两台手机狂点导致重复上传。
+   */
+  async syncNow(trigger: SyncTrigger = 'manual'): Promise<SyncResult> {
+    const existing = this.running;
+    if (existing !== null) return existing;
+
+    const task = this.runSync(trigger);
+    this.running = task;
+    try {
+      return await task;
+    } finally {
+      if (this.running === task) this.running = null;
+    }
+  }
+
+  private async runSync(trigger: SyncTrigger): Promise<SyncResult> {
+    const startedAt = nowMs();
+    const config = await this.loadConfig();
+    if (!config.enabled) {
+      throw new SyncError('disabled', '同步未启用：请先在设置里打开「启用双机同步」开关。');
+    }
+    if (config.baseUrl.length === 0) {
+      throw new SyncError('config', '请先填写 WebDAV 服务器地址与账号信息。');
+    }
+
+    const deviceId = await getDeviceId();
+    const client = new WebDavClient(config);
+
+    await client.ensureRemoteDir();
+
+    const push = await this.pushChanges(client, deviceId);
+    const pull = await this.pullChanges(client, deviceId);
+
+    if (config.autoCleanupRemote) {
+      try {
+        await this.cleanupRemoteOpLogs(client, config);
+      } catch (error: unknown) {
+        console.warn('[WebDavSyncEngine] 清理旧增量包失败（不影响同步结果）：', error);
+      }
+    }
+
+    const finishedAt = nowMs();
+    const message = buildResultMessage(push.records, push.files.length, pull.files, pull.records, pull.merge);
+    const result: SyncResult = {
+      trigger,
+      at: finishedAt,
+      startedAt,
+      finishedAt,
+      pushed: push.records,
+      uploadedFiles: push.files,
+      pulledFiles: pull.files,
+      pulledRecords: pull.records,
+      applied: pull.merge.applied,
+      skipped: pull.merge.skipped,
+      message,
+      merge: pull.merge,
+    };
+
+    await this.saveState({
+      lastSyncAt: finishedAt,
+      lastResult: {
+        at: finishedAt,
+        trigger,
+        pushed: result.pushed,
+        uploadedFiles: result.uploadedFiles,
+        pulledFiles: result.pulledFiles,
+        pulledRecords: result.pulledRecords,
+        applied: result.applied,
+        skipped: result.skipped,
+        message: result.message,
+      },
+    });
+
+    return result;
+  }
+
+  // --------------------------------------------------------
+  // 8.1 推送
+  // --------------------------------------------------------
+
+  private async listOpsAfter(sinceSeq: number, deviceId: string): Promise<SyncOpLogRow[]> {
+    const db = await initDatabase();
+    const rows = await db.getAllAsync<SyncOpLogRow>(
+      'SELECT * FROM sync_oplog WHERE seq > ? AND device_id = ? ORDER BY seq ASC LIMIT ?;',
+      [sinceSeq, deviceId, MAX_PUSH_ROWS]
+    );
+    return rows;
+  }
+
+  /**
+   * 裁剪已推送的日志，但**保留删除墓碑**（is_deleted = 1）：
+   * 删除操作只有墓碑这一份证据，留着才能随 .tansync 离线包传播到另一台设备，
+   * 否则"这边删了、那边还在"。墓碑体积极小，数量等于历史删除次数。
+   */
+  private async prunePushedOps(watermark: number): Promise<void> {
+    const db = await initDatabase();
+    await db.runAsync('DELETE FROM sync_oplog WHERE seq <= ? AND is_deleted = 0;', [watermark]);
+  }
+
+  private async pushChanges(
+    client: WebDavClient,
+    deviceId: string
+  ): Promise<{ records: number; files: string[] }> {
+    const state = await this.loadState();
+    const rows = await this.listOpsAfter(state.lastPushedSeq, deviceId);
+    if (rows.length === 0) return { records: 0, files: [] };
+
+    const records = dedupeRows(rows);
+    if (records.length === 0) {
+      // 全部是内核私密记录（如 WebDAV 密码），直接推进水位，避免每轮重复扫描
+      const watermark = rows[rows.length - 1].seq;
+      await this.saveState({ lastPushedSeq: watermark });
+      await this.prunePushedOps(watermark);
+      return { records: 0, files: [] };
+    }
+
+    const chunks = chunkArray(records, PUSH_CHUNK_SIZE);
+    const files: string[] = [];
+    for (let index = 0; index < chunks.length; index += 1) {
+      const chunk = chunks[index];
+      const stamp = nowMs();
+      const suffix = chunks.length > 1 ? '_part' + String(index + 1) : '';
+      const fileName = FILE_PREFIX + deviceId + '_' + fileStamp(stamp) + suffix + FILE_SUFFIX;
+      const payload: TansyncPackage = {
+        magic: 'TANSYNC',
+        version: 1,
+        kind: 'incremental',
+        deviceId,
+        createdAt: stamp,
+        recordCount: chunk.length,
+        records: chunk,
+      };
+      await client.putJson(fileName, JSON.stringify(payload));
+      files.push(fileName);
+    }
+
+    const watermark = rows[rows.length - 1].seq;
+    await this.saveState({ lastPushedSeq: watermark });
+    await this.prunePushedOps(watermark);
+
+    return { records: records.length, files };
+  }
+
+  // --------------------------------------------------------
+  // 8.2 拉取 + 合并
+  // --------------------------------------------------------
+
+  private async pullChanges(
+    client: WebDavClient,
+    deviceId: string
+  ): Promise<{ files: number; records: number; merge: MergeStats }> {
+    const state = await this.loadState();
+    const remoteFiles = await client.listFiles();
+    const ownPrefix = FILE_PREFIX + deviceId + '_';
+
+    const candidates = remoteFiles
+      .filter((file) => file.name.startsWith(FILE_PREFIX) && file.name.endsWith(FILE_SUFFIX))
+      .filter((file) => !file.name.startsWith(ownPrefix))
+      .filter((file) => state.appliedFiles[file.name] === undefined)
+      .sort((a, b) => a.lastModified - b.lastModified)
+      .slice(0, MAX_PULL_FILES);
+
+    const appliedFiles: Record<string, number> = { ...state.appliedFiles };
+    const mergeTotal = emptyStats();
+    let pulledFiles = 0;
+    let pulledRecords = 0;
+    let fatal: unknown = null;
+
+    try {
+      for (const file of candidates) {
+        try {
+          const text = await client.getText(file.url);
+          const pkg = parsePackage(text);
+          if (pkg === null) {
+            console.warn('[WebDavSyncEngine] 增量包格式异常，跳过：', file.name);
+            continue;
+          }
+          const merge = await this.applyRecords(pkg.records);
+          accumulateStats(mergeTotal, merge);
+          appliedFiles[file.name] = nowMs();
+          pulledFiles += 1;
+          pulledRecords += pkg.records.length;
+        } catch (error: unknown) {
+          // 单个包坏掉（对端上传中断 / 已被清理）不该拖死整轮同步：记下来继续下一个
+          if (fatal === null) fatal = error;
+          console.warn('[WebDavSyncEngine] 单个增量包拉取失败，继续处理其余包：', file.name, error);
+        }
+      }
+    } finally {
+      await this.saveState({ appliedFiles });
+    }
+
+    // 一个都没成功，且确实有候选包：把真实错误抛给 UI，避免"同步成功"的假象
+    if (pulledFiles === 0 && candidates.length > 0 && fatal !== null) {
+      throw fatal instanceof Error
+        ? fatal
+        : new SyncError('network', '拉取增量包失败：' + String(fatal));
+    }
+
+    return { files: pulledFiles, records: pulledRecords, merge: mergeTotal };
+  }
+
+  /** 清理「已被本机合并过」且超过保留期的旧增量包（对方未读的包绝不动） */
+  private async cleanupRemoteOpLogs(client: WebDavClient, config: WebDavConfig): Promise<void> {
+    const state = await this.loadState();
+    const deadline = nowMs() - config.remoteRetentionDays * 24 * 60 * 60 * 1000;
+    const files = await client.listFiles();
+    for (const file of files) {
+      if (!file.name.startsWith(FILE_PREFIX) || !file.name.endsWith(FILE_SUFFIX)) continue;
+      if (state.appliedFiles[file.name] === undefined) continue;
+      const modified = file.lastModified > 0 ? file.lastModified : state.appliedFiles[file.name];
+      if (modified >= deadline) continue;
+      try {
+        await client.deleteFile(file.url);
+      } catch (error: unknown) {
+        console.warn('[WebDavSyncEngine] 删除旧增量包失败：', file.name, error);
+      }
+    }
+  }
+
+  // --------------------------------------------------------
+  // 8.3 事务内 LWW 合并（WebDAV 与 .tansync 导入共用）
+  // --------------------------------------------------------
+
+  async applyRecords(records: readonly TansyncRecord[]): Promise<MergeStats> {
+    const stats = emptyStats();
+    const valid: TansyncRecord[] = [];
+    for (const record of records) {
+      if (!Number.isFinite(record.updatedAt) || record.updatedAt <= 0) {
+        stats.skipped += 1;
+        continue;
+      }
+      valid.push(record);
+    }
+    if (valid.length === 0) return stats;
+
+    const deduped = dedupeRecords(valid);
+
+    await withExclusiveTransaction(async (db) => {
+      for (const record of deduped) {
+        try {
+          await mergeOneRecord(db, record, stats);
+        } catch (error: unknown) {
+          stats.skipped += 1;
+          console.warn(
+            '[WebDavSyncEngine] 单条记录合并失败，已跳过：',
+            record.tableName,
+            record.recordId,
+            error
+          );
+        }
+      }
+    });
+
+    return stats;
+  }
+
+  // --------------------------------------------------------
+  // 8.4 导出 / 导入 .tansync（离线互传）
+  // --------------------------------------------------------
+
+  async buildSnapshotPackage(): Promise<TansyncPackage> {
+    const deviceId = await getDeviceId();
+    const records = await this.buildSnapshotRecords(deviceId);
+    const createdAt = nowMs();
+    return {
+      magic: 'TANSYNC',
+      version: 1,
+      kind: 'snapshot',
+      deviceId,
+      createdAt,
+      recordCount: records.length,
+      records,
+    };
+  }
+
+  private async buildSnapshotRecords(deviceId: string): Promise<TansyncRecord[]> {
+    const db = await initDatabase();
+    const records: TansyncRecord[] = [];
+
+    const books = await db.getAllAsync<WordBookRow>('SELECT * FROM word_books ORDER BY id ASC;');
+    for (const row of books) {
+      records.push({
+        tableName: 'word_books',
+        recordId: row.id,
+        payload: wordBookRowToWordBook(row),
+        isDeleted: false,
+        deviceId,
+        updatedAt: row.updated_at,
+      });
+    }
+
+    const words = await db.getAllAsync<WordRow>('SELECT * FROM words ORDER BY id ASC;');
+    for (const row of words) {
+      records.push({
+        tableName: 'words',
+        recordId: row.id,
+        payload: wordRowToWord(row),
+        isDeleted: false,
+        deviceId,
+        updatedAt: row.updated_at,
+      });
+    }
+
+    const lists = await db.getAllAsync<StudyListRow>('SELECT * FROM study_lists ORDER BY id ASC;');
+    for (const row of lists) {
+      records.push({
+        tableName: 'study_lists',
+        recordId: row.id,
+        payload: studyListRowToStudyList(row),
+        isDeleted: false,
+        deviceId,
+        updatedAt: row.updated_at,
+      });
+    }
+
+    const progressRows = await db.getAllAsync<WordProgressRow>(
+      'SELECT * FROM word_progress ORDER BY word_id ASC;'
+    );
+    for (const row of progressRows) {
+      records.push({
+        tableName: 'word_progress',
+        recordId: row.word_id,
+        payload: wordProgressRowToProgress(row),
+        isDeleted: false,
+        deviceId,
+        updatedAt: row.updated_at,
+      });
+    }
+
+    const extraRows = await db.getAllAsync<ExtraScheduledWordRow>(
+      'SELECT * FROM extra_scheduled_words ORDER BY id ASC;'
+    );
+    for (const row of extraRows) {
+      records.push({
+        tableName: 'extra_words',
+        recordId: row.id,
+        payload: extraScheduledWordRowToExtra(row),
+        isDeleted: false,
+        deviceId,
+        updatedAt: row.updated_at,
+      });
+    }
+
+    const kvRows = await db.getAllAsync<PluginKVRow>(
+      'SELECT * FROM plugin_kv ORDER BY plugin_id ASC, key ASC;'
+    );
+    for (const row of kvRows) {
+      if (isReservedPluginId(row.plugin_id)) continue;
+      records.push({
+        tableName: 'plugin_kv',
+        recordId: row.plugin_id + '::' + row.key,
+        payload: {
+          pluginId: row.plugin_id,
+          key: row.key,
+          value: parseJsonValue<unknown>(row.json_value),
+          updatedAt: row.updated_at,
+        },
+        isDeleted: false,
+        deviceId,
+        updatedAt: row.updated_at,
+      });
+    }
+
+    // 删除墓碑：离线 .tansync 也要能把「这边删掉的词书 / 额外加词」传播过去，
+    // 与同名活记录同时存在时由 applyRecords 的 updatedAt 去重自动裁决。
+    const tombstoneRows = await db.getAllAsync<SyncOpLogRow>(
+      'SELECT * FROM sync_oplog WHERE is_deleted = 1 ORDER BY updated_at ASC;'
+    );
+    for (const row of tombstoneRows) {
+      const record = rowToRecord(row);
+      if (record === null || !shouldSyncRecord(record)) continue;
+      records.push({
+        tableName: record.tableName,
+        recordId: record.recordId,
+        payload: record.payload,
+        isDeleted: true,
+        deviceId: record.deviceId.length > 0 ? record.deviceId : deviceId,
+        updatedAt: record.updatedAt,
+      });
+    }
+
+    return records;
+  }
+
+  /** 导出为 .tansync 并拉起系统分享（OPPO 互传 / 蓝牙 / 微信文件传输助手） */
+  async exportSnapshotAndShare(): Promise<{ fileName: string; uri: string; records: number }> {
+    const pkg = await this.buildSnapshotPackage();
+    const fileName = 'TanMiraaSync_' + fileStamp(pkg.createdAt) + '.tansync';
+    const file = new File(Paths.cache, fileName);
+    try {
+      if (!file.exists) {
+        file.create({ intermediates: true });
+      }
+      await file.write(JSON.stringify(pkg));
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : String(error);
+      throw new SyncError('share', '写入 .tansync 文件失败：' + message);
+    }
+
+    const available = await Sharing.isAvailableAsync();
+    if (!available) {
+      throw new SyncError(
+        'share',
+        '当前设备不支持系统分享。文件已生成在缓存目录：' + file.uri
+      );
+    }
+    await Sharing.shareAsync(file.uri, {
+      mimeType: 'application/octet-stream',
+      dialogTitle: '发送给另一台安卓（' + fileName + '）',
+      UTI: 'public.data',
+    });
+    return { fileName, uri: file.uri, records: pkg.recordCount };
+  }
+
+  /** 选择 .tansync 导入，并按完全相同的 LWW 规则合并 */
+  async importFromPicker(): Promise<{
+    fileName: string;
+    records: number;
+    merge: MergeStats;
+  } | null> {
+    const picked = await DocumentPicker.getDocumentAsync({
+      type: '*/*',
+      copyToCacheDirectory: true,
+      multiple: false,
+    });
+    if (picked.canceled || picked.assets === null || picked.assets.length === 0) return null;
+
+    const asset = picked.assets[0];
+    let text = '';
+    try {
+      text = await new File(asset.uri).text();
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : String(error);
+      throw new SyncError('import', '读取所选文件失败：' + message);
+    }
+
+    const pkg = parsePackage(text);
+    if (pkg === null) {
+      throw new SyncError(
+        'import',
+        '这不是有效的 .tansync 同步包（JSON 解析失败或缺少 records 字段）。'
+      );
+    }
+    const merge = await this.applyRecords(pkg.records);
+    return {
+      fileName: asset.name.length > 0 ? asset.name : 'imported.tansync',
+      records: pkg.records.length,
+      merge,
+    };
+  }
+
+  /** 云盘被误清空时：清空「已合并文件」游标，下一次同步会重新拉取全部增量包 */
+  async resetRemoteCursor(): Promise<void> {
+    await this.saveState({ appliedFiles: {} });
+  }
+
+  // --------------------------------------------------------
+  // 8.5 本地游标读写
+  // --------------------------------------------------------
+
+  private async loadState(): Promise<SyncState> {
+    if (this.stateCache !== null) return this.stateCache;
+    const raw = await PluginKVStore.get<Partial<SyncState>>(SYNC_PLUGIN_ID, STATE_KEY);
+    this.stateCache = sanitizeState(raw);
+    return this.stateCache;
+  }
+
+  private async saveState(patch: Partial<SyncState>): Promise<void> {
+    const current = await this.loadState();
+    const next: SyncState = {
+      lastPushedSeq: patch.lastPushedSeq !== undefined ? patch.lastPushedSeq : current.lastPushedSeq,
+      appliedFiles:
+        patch.appliedFiles !== undefined ? pruneAppliedFiles(patch.appliedFiles) : current.appliedFiles,
+      lastSyncAt: patch.lastSyncAt !== undefined ? patch.lastSyncAt : current.lastSyncAt,
+      lastResult: patch.lastResult !== undefined ? patch.lastResult : current.lastResult,
+    };
+    this.stateCache = next;
+    await PluginKVStore.set(SYNC_PLUGIN_ID, STATE_KEY, next);
+  }
+}
+
+// ==========================================================
+// 9. 包内去重 / 过滤 / 文案
+// ==========================================================
+
+function shouldSyncRecord(record: TansyncRecord): boolean {
+  if (record.tableName !== 'plugin_kv') return true;
+  if (record.recordId.startsWith('__')) return false;
+  const payload = asRecord(record.payload);
+  if (payload === null) return true;
+  const pluginId = readString(payload, 'pluginId');
+  if (pluginId === undefined) return true;
+  return !isReservedPluginId(pluginId);
+}
+
+function rowToRecord(row: SyncOpLogRow): TansyncRecord | null {
+  if (!isSyncTableName(row.table_name)) return null;
+  const payload = parseJsonValue<unknown>(row.payload_json);
+  if (payload === null) return null;
+  return {
+    tableName: row.table_name,
+    recordId: row.record_id,
+    payload,
+    isDeleted: row.is_deleted === 1,
+    deviceId: row.device_id,
+    updatedAt: row.updated_at,
+  };
+}
+
+function dedupeRows(rows: readonly SyncOpLogRow[]): TansyncRecord[] {
+  return dedupeRecords(
+    rows
+      .map((row) => rowToRecord(row))
+      .filter((record): record is TansyncRecord => record !== null && shouldSyncRecord(record))
+  );
+}
+
+/** 同一 (表, 主键) 只保留 updatedAt 最新的一条；同一时间戳保留 deviceId 更大者，保证双端收敛一致 */
+function dedupeRecords(records: readonly TansyncRecord[]): TansyncRecord[] {
+  const map = new Map<string, TansyncRecord>();
+  for (const record of records) {
+    if (!shouldSyncRecord(record)) continue;
+    const key = record.tableName + '::' + record.recordId;
+    const previous = map.get(key);
+    if (previous === undefined) {
+      map.set(key, record);
+      continue;
+    }
+    if (
+      record.updatedAt > previous.updatedAt ||
+      (record.updatedAt === previous.updatedAt && record.deviceId > previous.deviceId)
+    ) {
+      map.set(key, record);
+    }
+  }
+  const result = Array.from(map.values());
+  result.sort((a, b) => {
+    if (a.updatedAt !== b.updatedAt) return a.updatedAt - b.updatedAt;
+    return TABLE_ORDER[a.tableName] - TABLE_ORDER[b.tableName];
+  });
+  return result;
+}
+
+function buildResultMessage(
+  pushed: number,
+  uploadedFiles: number,
+  pulledFiles: number,
+  pulledRecords: number,
+  merge: MergeStats
+): string {
+  const parts: string[] = [];
+  if (pushed > 0) {
+    parts.push('上传 ' + String(pushed) + ' 条增量（' + String(uploadedFiles) + ' 个包）');
+  } else {
+    parts.push('本机没有新改动');
+  }
+  if (pulledFiles > 0) {
+    parts.push(
+      '拉取 ' +
+        String(pulledFiles) +
+        ' 个增量包 / ' +
+        String(pulledRecords) +
+        ' 条记录，合并生效 ' +
+        String(merge.applied) +
+        ' 条（新增 ' +
+        String(merge.created) +
+        ' · 更新 ' +
+        String(merge.updated) +
+        ' · 删除 ' +
+        String(merge.deleted) +
+        '）'
+    );
+  } else {
+    parts.push('云端暂无其他设备的新增量包');
+  }
+  if (merge.skipped > 0) {
+    parts.push('按 LWW 跳过 ' + String(merge.skipped) + ' 条旧记录');
+  }
+  if (pushed === 0 && pulledFiles === 0) {
+    return '两台设备已是最新，无需合并。';
+  }
+  return parts.join('；') + '。';
+}
+
+function fileStamp(ms: number): string {
+  const date = new Date(ms);
+  const pad = (value: number, width = 2): string => String(value).padStart(width, '0');
+  return (
+    String(date.getFullYear()) +
+    pad(date.getMonth() + 1) +
+    pad(date.getDate()) +
+    '_' +
+    pad(date.getHours()) +
+    pad(date.getMinutes()) +
+    pad(date.getSeconds()) +
+    '_' +
+    pad(date.getMilliseconds(), 3)
+  );
+}
+
+/** 全局单例：设置页、插件 onInit、事件监听统一使用 */
+export const webDavSyncEngine = new WebDavSyncEngine();
+
+export default webDavSyncEngine;

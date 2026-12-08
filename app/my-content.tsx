@@ -1,0 +1,700 @@
+/**
+ * app/my-content.tsx
+ * --------------------------------------------------------
+ * 图12「我的内容」页（100% 跟随双主题，彻底杜绝深色点进去变白！）：
+ *   - 顶栏下方：进度条卡片「完成度：XX%」
+ *   - 第一组（三行合一）：本书已学 / 本书待学 / 明日额外单词（支持直接查看、删除与批量添加）
+ *   - 组间统计：「总共学习 ___ 单词」（跨词书全局去重累计）
+ *   - 第二组：⭐ 生词 / ✓ 熟知词
+ *   - 第三组：我的收藏（记录收藏的 AI 妙记、例句卡等）
+ */
+
+import React, { useCallback, useState } from 'react';
+import {
+  Alert,
+  FlatList,
+  Modal,
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  Text,
+  TextInput,
+  View,
+} from 'react-native';
+import { useFocusEffect, useRouter } from 'expo-router';
+import { SafeAreaView } from 'react-native-safe-area-context';
+
+import { audioService } from '@core/audio/AudioService';
+import { LineIcon } from '@core/components/LineIcon';
+import type { ExtraScheduledWord, FavoriteSnippet, Word } from '@core/contracts/types';
+import {
+  getWordsByIds,
+  listAllWordProgress,
+  listExtraWordsWithWordByDate,
+  listStudyListsByBook,
+  listWordBooks,
+  removeExtraWord,
+  tomorrowKey,
+} from '@core/database/repositories';
+import { useAppStore, useAppTheme } from '@core/state/appStore';
+import { useUserContentStore } from '@core/state/userContentStore';
+import { fontSize, radius, spacing } from '@core/theme/theme';
+import { formatConciseMeaningLine } from '@core/utils/conciseMeaning';
+
+type DrawerKind =
+  | 'learned'
+  | 'pending'
+  | 'extra_tomorrow'
+  | 'notebook'
+  | 'mastered'
+  | 'favorites'
+  | null;
+
+interface ExtraWordItem {
+  extra: ExtraScheduledWord;
+  word: Word | null;
+}
+
+export default function MyContentScreen() {
+  const theme = useAppTheme();
+  const router = useRouter();
+  const settings = useAppStore((s) => s.settings);
+  const addExtraWordsForTomorrow = useAppStore((s) => s.addExtraWordsForTomorrow);
+  const refreshTomorrowExtraCount = useAppStore((s) => s.refreshTomorrowExtraCount);
+  const favorites = useUserContentStore((s) => s.favorites);
+  const removeFavorite = useUserContentStore((s) => s.removeFavorite);
+
+  const [bookTitle, setBookTitle] = useState('当前词书');
+  const [bookLearnedIds, setBookLearnedIds] = useState<string[]>([]);
+  const [bookPendingIds, setBookPendingIds] = useState<string[]>([]);
+  const [tomorrowExtras, setTomorrowExtras] = useState<ExtraWordItem[]>([]);
+  const [extraDraft, setExtraDraft] = useState('');
+  const [totalLearnedAllBooks, setTotalLearnedAllBooks] = useState(0);
+  const [notebookIds, setNotebookIds] = useState<string[]>([]);
+  const [masteredIds, setMasteredIds] = useState<string[]>([]);
+
+  const [drawerKind, setDrawerKind] = useState<DrawerKind>(null);
+  const [drawerWords, setDrawerWords] = useState<Word[]>([]);
+
+  const loadTomorrowExtras = useCallback(async () => {
+    const items = await listExtraWordsWithWordByDate(tomorrowKey());
+    setTomorrowExtras(items);
+  }, []);
+
+  const loadStats = useCallback(async () => {
+    const [books, allProgress] = await Promise.all([
+      listWordBooks(),
+      listAllWordProgress(),
+      loadTomorrowExtras(),
+    ]);
+    const activeBook =
+      books.find((b) => b.id === settings.activeBookId) ?? books[0] ?? null;
+    if (activeBook) setBookTitle(activeBook.title);
+
+    const progMap = new Map(allProgress.map((p) => [p.wordId, p]));
+
+    const learnedGlobal = allProgress.filter(
+      (p) => p.colorTag !== 'unlearned' || p.totalReviewCount > 0 || (p.unfamiliarCount ?? 0) > 0
+    );
+    setTotalLearnedAllBooks(learnedGlobal.length);
+
+    setNotebookIds(allProgress.filter((p) => p.inVocabNotebook).map((p) => p.wordId));
+    setMasteredIds(
+      allProgress.filter((p) => p.colorTag === 'mastered_green').map((p) => p.wordId)
+    );
+
+    if (activeBook) {
+      const lists = await listStudyListsByBook(activeBook.id);
+      const bookWordSet = new Set<string>();
+      for (const l of lists) {
+        for (const wid of l.wordIds) bookWordSet.add(wid);
+      }
+      const learned: string[] = [];
+      const pending: string[] = [];
+      for (const wid of bookWordSet) {
+        const p = progMap.get(wid);
+        const isLearned =
+          p !== undefined &&
+          (p.colorTag !== 'unlearned' || p.totalReviewCount > 0 || (p.unfamiliarCount ?? 0) > 0);
+        if (isLearned) learned.push(wid);
+        else pending.push(wid);
+      }
+      setBookLearnedIds(learned);
+      setBookPendingIds(pending);
+    }
+  }, [loadTomorrowExtras, settings.activeBookId]);
+
+  useFocusEffect(
+    useCallback(() => {
+      void loadStats();
+    }, [loadStats])
+  );
+
+  const totalInBook = bookLearnedIds.length + bookPendingIds.length;
+  const completionPct =
+    totalInBook > 0 ? Math.round((bookLearnedIds.length / totalInBook) * 100) : 0;
+
+  const openWordDrawer = async (
+    kind: Exclude<DrawerKind, null | 'favorites' | 'extra_tomorrow'>,
+    ids: string[]
+  ) => {
+    setDrawerKind(kind);
+    const loaded = ids.length > 0 ? await getWordsByIds(ids.slice(0, 500)) : [];
+    setDrawerWords(loaded);
+  };
+
+  const handleAddTomorrowWords = async () => {
+    const count = await addExtraWordsForTomorrow(extraDraft);
+    if (count <= 0) {
+      Alert.alert('请输入英文单词', '支持单个单词或空格、换行、逗号批量粘贴。');
+      return;
+    }
+    setExtraDraft('');
+    await loadTomorrowExtras();
+  };
+
+  const handleRemoveTomorrowExtra = async (extraId: string) => {
+    await removeExtraWord(extraId);
+    await refreshTomorrowExtraCount();
+    await loadTomorrowExtras();
+  };
+
+  const drawerTitleMap: Record<Exclude<DrawerKind, null>, string> = {
+    learned: `本书已学 (${bookLearnedIds.length} 词)`,
+    pending: `本书待学 (${bookPendingIds.length} 词)`,
+    extra_tomorrow: `明日额外单词 (${tomorrowExtras.length} 词)`,
+    notebook: `生词本 (${notebookIds.length} 词)`,
+    mastered: `熟知词 (${masteredIds.length} 词)`,
+    favorites: `我的收藏 (${favorites.length} 条)`,
+  };
+
+  return (
+    <SafeAreaView style={[styles.safe, { backgroundColor: theme.bg }]} edges={['top', 'bottom']}>
+      {/* 顶栏 */}
+      <View style={[styles.header, { borderBottomColor: theme.divider }]}>
+        <Pressable
+          style={styles.backBtn}
+          hitSlop={8}
+          onPress={() => {
+            if (router.canGoBack()) router.back();
+            else router.replace('/(tabs)/profile');
+          }}
+        >
+          <LineIcon name="chevron-left" size={22} color={theme.textPrimary} />
+        </Pressable>
+        <Text style={[styles.headerTitle, { color: theme.textPrimary }]}>我的内容</Text>
+        <View style={styles.backBtn} />
+      </View>
+
+      <ScrollView contentContainerStyle={styles.body}>
+        {/* 顶栏下方「完成度：XX%」进度条 */}
+        <View style={[styles.progressCard, { backgroundColor: theme.card, borderColor: theme.cardBorder }]}>
+          <View style={styles.progressHeader}>
+            <Text style={[styles.progressBook, { color: theme.textSecondary }]} numberOfLines={1}>
+              {bookTitle}
+            </Text>
+            <Text style={[styles.progressPct, { color: theme.accent }]}>
+              完成度：{completionPct}%
+            </Text>
+          </View>
+          <View style={[styles.progressTrack, { backgroundColor: theme.sunken }]}>
+            <View
+              style={[
+                styles.progressFill,
+                { backgroundColor: theme.accent, width: `${completionPct}%` },
+              ]}
+            />
+          </View>
+        </View>
+
+        {/* 第一组（三项合一）：本书已学 / 本书待学 / 明日额外单词 */}
+        <View style={[styles.groupCard, { backgroundColor: theme.card, borderColor: theme.cardBorder }]}>
+          <Pressable
+            style={[styles.row, { borderBottomColor: theme.divider }]}
+            onPress={() => void openWordDrawer('learned', bookLearnedIds)}
+          >
+            <View style={styles.rowLeft}>
+              <LineIcon name="check-circle" size={18} color={theme.accent} />
+              <Text style={[styles.rowTitle, { color: theme.textPrimary }]}>本书已学</Text>
+            </View>
+            <View style={styles.rowRight}>
+              <Text style={[styles.rowCount, { color: theme.textSecondary }]}>
+                {bookLearnedIds.length} 词
+              </Text>
+              <LineIcon name="chevron-right" size={16} color={theme.textTertiary} />
+            </View>
+          </Pressable>
+
+          <Pressable
+            style={[styles.row, { borderBottomColor: theme.divider }]}
+            onPress={() => void openWordDrawer('pending', bookPendingIds)}
+          >
+            <View style={styles.rowLeft}>
+              <LineIcon name="clock" size={18} color={theme.danger} />
+              <Text style={[styles.rowTitle, { color: theme.textPrimary }]}>本书待学</Text>
+            </View>
+            <View style={styles.rowRight}>
+              <Text style={[styles.rowCount, { color: theme.textSecondary }]}>
+                {bookPendingIds.length} 词
+              </Text>
+              <LineIcon name="chevron-right" size={16} color={theme.textTertiary} />
+            </View>
+          </Pressable>
+
+          <Pressable
+            style={[styles.row, { borderBottomWidth: 0 }]}
+            onPress={() => setDrawerKind('extra_tomorrow')}
+          >
+            <View style={styles.rowLeft}>
+              <LineIcon name="plus-circle" size={18} color={theme.fire} />
+              <View>
+                <Text style={[styles.rowTitle, { color: theme.textPrimary }]}>明日额外单词</Text>
+                <Text style={{ color: theme.textTertiary, fontSize: 11, marginTop: 2 }}>
+                  不受每日固定配额限制 · 查词/阅读加餐自动同步
+                </Text>
+              </View>
+            </View>
+            <View style={styles.rowRight}>
+              <Text style={[styles.rowCount, { color: tomorrowExtras.length > 0 ? theme.fire : theme.textSecondary }]}>
+                {tomorrowExtras.length > 0 ? `${tomorrowExtras.length} 词` : '添加'}
+              </Text>
+              <LineIcon name="chevron-right" size={16} color={theme.textTertiary} />
+            </View>
+          </Pressable>
+        </View>
+
+        {/* 第一组与第二组之间统计「总共学习 ___ 单词」 */}
+        <View style={[styles.totalBanner, { backgroundColor: theme.sunken }]}>
+          <Text style={[styles.totalText, { color: theme.textSecondary }]}>
+            总共学习{' '}
+            <Text style={{ color: theme.accent, fontWeight: '700', fontSize: 16 }}>
+              {totalLearnedAllBooks}
+            </Text>{' '}
+            单词
+          </Text>
+        </View>
+
+        {/* 第二组：生词 / 熟知词 */}
+        <View style={[styles.groupCard, { backgroundColor: theme.card, borderColor: theme.cardBorder }]}>
+          <Pressable
+            style={[styles.row, { borderBottomColor: theme.divider }]}
+            onPress={() => void openWordDrawer('notebook', notebookIds)}
+          >
+            <View style={styles.rowLeft}>
+              <LineIcon name="star" size={18} color={theme.swipeStar} />
+              <Text style={[styles.rowTitle, { color: theme.textPrimary }]}>生词</Text>
+            </View>
+            <View style={styles.rowRight}>
+              <Text style={[styles.rowCount, { color: theme.textSecondary }]}>
+                {notebookIds.length} 词
+              </Text>
+              <LineIcon name="chevron-right" size={16} color={theme.textTertiary} />
+            </View>
+          </Pressable>
+
+          <Pressable
+            style={[styles.row, { borderBottomWidth: 0 }]}
+            onPress={() => void openWordDrawer('mastered', masteredIds)}
+          >
+            <View style={styles.rowLeft}>
+              <LineIcon name="award" size={18} color={theme.accent} />
+              <Text style={[styles.rowTitle, { color: theme.textPrimary }]}>熟知词</Text>
+            </View>
+            <View style={styles.rowRight}>
+              <Text style={[styles.rowCount, { color: theme.textSecondary }]}>
+                {masteredIds.length} 词
+              </Text>
+              <LineIcon name="chevron-right" size={16} color={theme.textTertiary} />
+            </View>
+          </Pressable>
+        </View>
+
+        {/* 第三组：我的收藏 */}
+        <View
+          style={[
+            styles.groupCard,
+            { backgroundColor: theme.card, borderColor: theme.cardBorder, marginTop: 14 },
+          ]}
+        >
+          <Pressable
+            style={[styles.row, { borderBottomWidth: 0 }]}
+            onPress={() => setDrawerKind('favorites')}
+          >
+            <View style={styles.rowLeft}>
+              <LineIcon name="bookmark" size={18} color={theme.success} />
+              <View>
+                <Text style={[styles.rowTitle, { color: theme.textPrimary }]}>我的收藏</Text>
+                <Text style={{ color: theme.textTertiary, fontSize: 11, marginTop: 2 }}>
+                  收藏的 AI 妙记、例句卡与词典笔记
+                </Text>
+              </View>
+            </View>
+            <View style={styles.rowRight}>
+              <Text style={[styles.rowCount, { color: theme.textSecondary }]}>
+                {favorites.length} 条
+              </Text>
+              <LineIcon name="chevron-right" size={16} color={theme.textTertiary} />
+            </View>
+          </Pressable>
+        </View>
+      </ScrollView>
+
+      {/* 二级词表 / 明日额外单词 / 收藏抽屉 */}
+      <Modal
+        visible={drawerKind !== null}
+        animationType="slide"
+        onRequestClose={() => setDrawerKind(null)}
+      >
+        <SafeAreaView style={[styles.safe, { backgroundColor: theme.bg }]} edges={['top', 'bottom']}>
+          <View style={[styles.header, { borderBottomColor: theme.divider }]}>
+            <Pressable style={styles.backBtn} onPress={() => setDrawerKind(null)}>
+              <LineIcon name="chevron-left" size={22} color={theme.textPrimary} />
+            </Pressable>
+            <Text style={[styles.headerTitle, { color: theme.textPrimary }]}>
+              {drawerKind ? drawerTitleMap[drawerKind] : ''}
+            </Text>
+            <View style={styles.backBtn} />
+          </View>
+
+          {drawerKind === 'extra_tomorrow' ? (
+            <FlatList<ExtraWordItem>
+              data={tomorrowExtras}
+              keyExtractor={(item) => item.extra.id}
+              contentContainerStyle={styles.drawerList}
+              ListHeaderComponent={
+                <View
+                  style={[
+                    styles.extraInputCard,
+                    { backgroundColor: theme.card, borderColor: theme.cardBorder },
+                  ]}
+                >
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                    <LineIcon name="plus-circle" size={16} color={theme.accent} />
+                    <Text style={{ color: theme.textPrimary, fontSize: 14, fontWeight: '700' }}>
+                      批量添加明日额外单词
+                    </Text>
+                  </View>
+                  <Text style={{ color: theme.textSecondary, fontSize: 12, marginTop: 4, lineHeight: 18 }}>
+                    直接输入或粘贴英文单词（空格、逗号或换行分隔），明日会在首页自动生成「加餐」单元。
+                  </Text>
+                  <TextInput
+                    value={extraDraft}
+                    onChangeText={setExtraDraft}
+                    multiline
+                    placeholder="例如：problem, ephemeral, pragmatic"
+                    placeholderTextColor={theme.textTertiary}
+                    autoCapitalize="none"
+                    autoCorrect={false}
+                    style={[
+                      styles.extraInput,
+                      {
+                        backgroundColor: theme.sunken,
+                        color: theme.textPrimary,
+                        borderColor: theme.cardBorder,
+                      },
+                    ]}
+                  />
+                  <Pressable
+                    style={[styles.extraSubmitBtn, { backgroundColor: theme.accent }]}
+                    onPress={() => void handleAddTomorrowWords()}
+                  >
+                    <Text style={{ color: theme.onAccent, fontWeight: '700', fontSize: 14 }}>
+                      + 加入明日计划
+                    </Text>
+                  </Pressable>
+                </View>
+              }
+              renderItem={({ item }) => {
+                const spelling = item.word?.spelling ?? item.extra.wordId;
+                const meaningLine = item.word
+                  ? formatConciseMeaningLine(item.word.meanings)
+                  : '点击长按查看词典释义';
+                return (
+                  <Pressable
+                    style={[
+                      styles.wordItem,
+                      { backgroundColor: theme.card, borderColor: theme.cardBorder },
+                    ]}
+                    onPress={() => void audioService.speakWord(spelling, settings.accent)}
+                    onLongPress={() => {
+                      setDrawerKind(null);
+                      router.push({
+                        pathname: '/plugin/[route]',
+                        params: { route: 'dictionary', word: spelling },
+                      });
+                    }}
+                  >
+                    <View style={styles.favHeader}>
+                      <Text style={{ color: theme.textPrimary, fontSize: 16, fontWeight: '600' }}>
+                        {spelling}
+                      </Text>
+                      <Pressable
+                        hitSlop={8}
+                        onPress={() => void handleRemoveTomorrowExtra(item.extra.id)}
+                      >
+                        <Text style={{ color: theme.danger, fontSize: 12, fontWeight: '600' }}>
+                          移除
+                        </Text>
+                      </Pressable>
+                    </View>
+                    <Text style={{ color: theme.textSecondary, fontSize: 13 }}>
+                      {meaningLine}
+                    </Text>
+                    {item.extra.contextSentence ? (
+                      <Text
+                        style={{
+                          color: theme.textTertiary,
+                          fontSize: 12,
+                          marginTop: 6,
+                          fontStyle: 'italic',
+                        }}
+                      >
+                        “{item.extra.contextSentence}”
+                      </Text>
+                    ) : null}
+                  </Pressable>
+                );
+              }}
+              ListEmptyComponent={
+                <Text style={[styles.emptyHint, { color: theme.textSecondary }]}>
+                  明日还没有额外单词，可在上方直接输入，或在 Miraa 阅读精听时点词一键加入。
+                </Text>
+              }
+            />
+          ) : drawerKind === 'favorites' ? (
+            <FlatList<FavoriteSnippet>
+              data={favorites}
+              keyExtractor={(item) => item.id}
+              contentContainerStyle={styles.drawerList}
+              renderItem={({ item }) => (
+                <View
+                  style={[
+                    styles.favCard,
+                    { backgroundColor: theme.card, borderColor: theme.cardBorder },
+                  ]}
+                >
+                  <View style={styles.favHeader}>
+                    <Pressable
+                      onPress={() => void audioService.speakWord(item.spelling, settings.accent)}
+                    >
+                      <Text style={{ color: theme.accent, fontWeight: '700', fontSize: 15 }}>
+                        {item.spelling} · {item.title}
+                      </Text>
+                    </Pressable>
+                    <Pressable onPress={() => void removeFavorite(item.id)}>
+                      <Text style={{ color: theme.danger, fontSize: 12 }}>删除</Text>
+                    </Pressable>
+                  </View>
+                  <Text style={{ color: theme.textPrimary, fontSize: 14, lineHeight: 20 }}>
+                    {item.content}
+                  </Text>
+                  {item.translation && (
+                    <Text style={{ color: theme.textSecondary, fontSize: 12, marginTop: 4 }}>
+                      {item.translation}
+                    </Text>
+                  )}
+                </View>
+              )}
+              ListEmptyComponent={
+                <Text style={[styles.emptyHint, { color: theme.textSecondary }]}>
+                  还没有收藏内容，在查词页 AI 妙记或例句旁点击星标即可一键收藏。
+                </Text>
+              }
+            />
+          ) : (
+            <FlatList<Word>
+              data={drawerWords}
+              keyExtractor={(item) => item.id}
+              contentContainerStyle={styles.drawerList}
+              renderItem={({ item }) => (
+                <Pressable
+                  style={[
+                    styles.wordItem,
+                    { backgroundColor: theme.card, borderColor: theme.cardBorder },
+                  ]}
+                  onPress={() => void audioService.speakWord(item.spelling, settings.accent)}
+                  onLongPress={() => {
+                    setDrawerKind(null);
+                    router.push({
+                      pathname: '/plugin/[route]',
+                      params: { route: 'dictionary', word: item.spelling },
+                    });
+                  }}
+                >
+                  <Text style={{ color: theme.textPrimary, fontSize: 16, fontWeight: '600' }}>
+                    {item.spelling}
+                  </Text>
+                  <Text style={{ color: theme.textSecondary, fontSize: 13, marginTop: 4 }}>
+                    {formatConciseMeaningLine(item.meanings)}
+                  </Text>
+                </Pressable>
+              )}
+              ListEmptyComponent={
+                <Text style={[styles.emptyHint, { color: theme.textSecondary }]}>暂无单词记录</Text>
+              }
+            />
+          )}
+        </SafeAreaView>
+      </Modal>
+    </SafeAreaView>
+  );
+}
+
+const styles = StyleSheet.create({
+  safe: { flex: 1 },
+  header: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: spacing.md,
+    paddingVertical: 10,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  backBtn: {
+    width: 36,
+    height: 36,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  backGlyph: {
+    fontSize: 30,
+    lineHeight: 32,
+  },
+  headerTitle: {
+    fontSize: fontSize.title,
+    fontWeight: '600',
+  },
+  body: {
+    padding: spacing.lg,
+    paddingBottom: 40,
+  },
+  progressCard: {
+    borderRadius: radius.lg,
+    borderWidth: StyleSheet.hairlineWidth,
+    padding: 16,
+    marginBottom: 14,
+  },
+  progressHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: 10,
+  },
+  progressBook: {
+    fontSize: 13,
+    flex: 1,
+    marginRight: 8,
+  },
+  progressPct: {
+    fontSize: 14,
+    fontWeight: '700',
+  },
+  progressTrack: {
+    height: 8,
+    borderRadius: 4,
+    overflow: 'hidden',
+  },
+  progressFill: {
+    height: '100%',
+    borderRadius: 4,
+  },
+  groupCard: {
+    borderRadius: radius.lg,
+    borderWidth: StyleSheet.hairlineWidth,
+    overflow: 'hidden',
+  },
+  row: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: 16,
+    paddingVertical: 16,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  rowLeft: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    flex: 1,
+    paddingRight: 8,
+  },
+  rowRight: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+  },
+  rowIcon: {
+    fontSize: 18,
+    width: 24,
+    textAlign: 'center',
+  },
+  rowTitle: {
+    fontSize: 15,
+    fontWeight: '500',
+  },
+  rowCount: {
+    fontSize: 13,
+    fontWeight: '500',
+  },
+  totalBanner: {
+    marginVertical: 14,
+    paddingVertical: 12,
+    paddingHorizontal: 16,
+    borderRadius: radius.md,
+    alignItems: 'center',
+  },
+  totalText: {
+    fontSize: 14,
+    fontWeight: '500',
+  },
+  drawerList: {
+    padding: spacing.md,
+    gap: 10,
+    paddingBottom: 36,
+  },
+  extraInputCard: {
+    padding: 16,
+    borderRadius: radius.lg,
+    borderWidth: StyleSheet.hairlineWidth,
+    marginBottom: 8,
+  },
+  extraInput: {
+    minHeight: 74,
+    borderRadius: radius.md,
+    borderWidth: StyleSheet.hairlineWidth,
+    padding: 12,
+    fontSize: 14,
+    marginTop: 10,
+    textAlignVertical: 'top',
+  },
+  extraSubmitBtn: {
+    marginTop: 12,
+    height: 42,
+    borderRadius: radius.pill,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  wordItem: {
+    padding: 14,
+    borderRadius: radius.md,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  favCard: {
+    padding: 14,
+    borderRadius: radius.md,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  favHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: 6,
+  },
+  emptyHint: {
+    textAlign: 'center',
+    marginTop: 40,
+    fontSize: 14,
+    lineHeight: 22,
+    paddingHorizontal: 20,
+  },
+});
