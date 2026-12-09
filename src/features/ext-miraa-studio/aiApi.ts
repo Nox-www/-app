@@ -8,6 +8,7 @@
  * 兼容 DashScope(qwen-vl / cosyvoice)、OpenAI、OneAPI 等一切 OpenAI 形态网关。
  */
 
+import { Platform } from 'react-native';
 import { File } from 'expo-file-system';
 
 import { DEFAULT_AI_CONFIG, type AiApiConfig } from './types';
@@ -32,6 +33,10 @@ export function sanitizeAiConfig(raw: unknown): AiApiConfig {
     ocrModel: readStr('ocrModel', DEFAULT_AI_CONFIG.ocrModel) || DEFAULT_AI_CONFIG.ocrModel,
     ttsModel: readStr('ttsModel', DEFAULT_AI_CONFIG.ttsModel) || DEFAULT_AI_CONFIG.ttsModel,
     ttsVoice: readStr('ttsVoice', DEFAULT_AI_CONFIG.ttsVoice) || DEFAULT_AI_CONFIG.ttsVoice,
+    ttsStyle:
+      record.ttsStyle === 'clear_no_liaison' || record.ttsStyle === 'word_by_word'
+        ? record.ttsStyle
+        : 'natural',
     remoteTtsEnabled: record.remoteTtsEnabled === true,
   };
 }
@@ -131,14 +136,33 @@ function extractMessageText(content: unknown): string {
   return '';
 }
 
+function arrayBufferToBase64(buffer: ArrayBuffer): string {
+  const bytes = new Uint8Array(buffer);
+  let binary = '';
+  const CHUNK = 8192;
+  for (let i = 0; i < bytes.length; i += CHUNK) {
+    binary += String.fromCharCode.apply(null, Array.from(bytes.subarray(i, i + CHUNK)));
+  }
+  return typeof btoa === 'function' ? btoa(binary) : '';
+}
+
+async function readImageBase64(imageUri: string): Promise<string> {
+  if (Platform.OS === 'web') {
+    const resp = await fetch(imageUri);
+    const buf = await resp.arrayBuffer();
+    return arrayBufferToBase64(buf);
+  }
+  const file = new File(imageUri);
+  if (!file.exists) throw new Error('[OCR] 图片文件不存在：' + imageUri);
+  return file.base64();
+}
+
 /** 调用多模态视觉模型提取图片中的英文正文（返回原始文本，清洗交给 textUtils） */
 export async function ocrExtractEnglish(imageUri: string, cfg: AiApiConfig): Promise<string> {
   if (!isOcrConfigured(cfg)) {
     throw new Error('[OCR] 尚未配置视觉 API：请先在「⚙️ API 设置」填写 Base URL / API Key / 视觉模型');
   }
-  const file = new File(imageUri);
-  if (!file.exists) throw new Error('[OCR] 图片文件不存在：' + imageUri);
-  const base64 = await file.base64();
+  const base64 = await readImageBase64(imageUri);
   const mime = imageMimeOf(imageUri);
 
   const response = await postWithTimeout(
@@ -184,31 +208,123 @@ export async function ocrExtractEnglish(imageUri: string, cfg: AiApiConfig): Pro
 // 3. 流式 TTS：逐句合成 mp3 并落地缓存文件
 // ==========================================================
 
+/** 根据朗读风格（自然连读 / 清晰不连读）调整送入 TTS 的文本停顿 */
+export function shapeTextForTtsStyle(text: string, style: AiApiConfig['ttsStyle']): string {
+  const cleaned = text.trim();
+  if (style !== 'clear_no_liaison') return cleaned;
+  // 清晰不连读：在英文单词间加入轻微停顿提示，减少弱读与连读吞音
+  const words = cleaned.split(/\s+/).filter(Boolean);
+  if (words.length <= 2) return cleaned;
+  return words
+    .map((w, idx) => (idx < words.length - 1 && !/[,.;:!?]$/.test(w) ? w + ',' : w))
+    .join(' ');
+}
+
+const SILICONFLOW_PUBLIC_TTS_FALLBACKS = [
+  'FunAudioLLM/CosyVoice2-0.5B',
+  'fnlp/MOSS-TTSD-v0.5',
+  'fishaudio/fish-speech-1.5',
+] as const;
+
+/** 记录当前会话已验证可用的硅基流动模型，避免同一篇文章每句重复试错 */
+let resolvedSiliconFlowTtsModel: string | null = null;
+
+function extractVoiceSuffix(voice: string): string {
+  const trimmed = voice.trim();
+  if (!trimmed) return 'alex';
+  const idx = trimmed.lastIndexOf(':');
+  return idx >= 0 ? trimmed.slice(idx + 1) || 'alex' : trimmed;
+}
+
+/** 合成一句英文并返回原始 MP3 二进制（Web 端可直接转 Blob URL，零本地文件依赖） */
+export async function synthesizeSentenceAudioBuffer(
+  text: string,
+  cfg: AiApiConfig
+): Promise<ArrayBuffer> {
+  if (!isRemoteTtsReady(cfg)) {
+    throw new Error('[TTS] 远程 TTS 未配置或未启用');
+  }
+  const shapedInput = shapeTextForTtsStyle(text, cfg.ttsStyle);
+  const isSiliconFlow = /siliconflow/i.test(cfg.baseUrl);
+  const voiceSuffix = extractVoiceSuffix(cfg.ttsVoice);
+
+  const candidates: Array<{ model: string; voice: string }> = [];
+  const pushCandidate = (model: string, voice: string) => {
+    if (!model || candidates.some((c) => c.model === model)) return;
+    candidates.push({ model, voice });
+  };
+
+  if (isSiliconFlow) {
+    // 跳过已知私有不可用的 IndexTeam/IndexTTS-2，优先尝试用户配置或已验证可用的公开模型
+    if (cfg.ttsModel && cfg.ttsModel !== 'IndexTeam/IndexTTS-2') {
+      const normalizedVoice = cfg.ttsVoice.includes(':')
+        ? `${cfg.ttsModel}:${voiceSuffix}`
+        : `${cfg.ttsModel}:${voiceSuffix}`;
+      pushCandidate(cfg.ttsModel, normalizedVoice);
+    }
+    if (resolvedSiliconFlowTtsModel) {
+      pushCandidate(
+        resolvedSiliconFlowTtsModel,
+        `${resolvedSiliconFlowTtsModel}:${voiceSuffix}`
+      );
+    }
+    for (const fallbackModel of SILICONFLOW_PUBLIC_TTS_FALLBACKS) {
+      pushCandidate(fallbackModel, `${fallbackModel}:${voiceSuffix}`);
+    }
+  } else {
+    pushCandidate(cfg.ttsModel, cfg.ttsVoice);
+  }
+
+  let lastError: unknown = null;
+  for (const candidate of candidates) {
+    try {
+      const body: Record<string, unknown> = {
+        model: candidate.model,
+        voice: candidate.voice,
+        input: shapedInput,
+        response_format: 'mp3',
+      };
+      if (isSiliconFlow) {
+        // 32kHz 采样率能显著减少机械音，提升人声自然度
+        body.sample_rate = 32000;
+      }
+      const response = await postWithTimeout(
+        joinUrl(cfg.baseUrl, '/audio/speech'),
+        cfg.apiKey,
+        body,
+        TTS_TIMEOUT_MS,
+        'TTS'
+      );
+      const buffer = await response.arrayBuffer();
+      if (buffer.byteLength < 128) {
+        throw new Error('[TTS] 返回音频为空，请检查 TTS 模型与音色配置');
+      }
+      if (isSiliconFlow) {
+        resolvedSiliconFlowTtsModel = candidate.model;
+      }
+      return buffer;
+    } catch (err: unknown) {
+      lastError = err;
+      const msg = err instanceof Error ? err.message : String(err);
+      const isModelAccessError =
+        /403|404|30004|private|not exist|does not exist|unsupported|invalid.*model/i.test(msg);
+      if (!isSiliconFlow || !isModelAccessError) {
+        throw err;
+      }
+      console.warn('[TTS] 模型不可访问，自动回退下一个公开模型：', candidate.model, msg);
+    }
+  }
+
+  throw lastError instanceof Error ? lastError : new Error('[TTS] 云端朗读合成失败');
+}
+
 /** 合成一句英文到 dest 文件（mp3）。调用方负责缓存命中判断与流水线预取。 */
 export async function synthesizeSentenceAudio(
   text: string,
   cfg: AiApiConfig,
   dest: File
 ): Promise<File> {
-  if (!isRemoteTtsReady(cfg)) {
-    throw new Error('[TTS] 远程 TTS 未配置或未启用');
-  }
-  const response = await postWithTimeout(
-    joinUrl(cfg.baseUrl, '/audio/speech'),
-    cfg.apiKey,
-    {
-      model: cfg.ttsModel,
-      voice: cfg.ttsVoice,
-      input: text,
-      response_format: 'mp3',
-    },
-    TTS_TIMEOUT_MS,
-    'TTS'
-  );
-  const buffer = await response.arrayBuffer();
-  if (buffer.byteLength < 128) {
-    throw new Error('[TTS] 返回音频为空，请检查 TTS 模型与音色配置');
-  }
+  const buffer = await synthesizeSentenceAudioBuffer(text, cfg);
   if (dest.exists) dest.delete();
   await dest.write(new Uint8Array(buffer));
   return dest;

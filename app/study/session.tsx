@@ -196,7 +196,14 @@ export default function StudySessionScreen() {
         const target = lists.find((l) => l.id === unitId) ?? lists[0];
         if (target) {
           resolvedListId = target.id;
-          words = await getWordsByIds(target.wordIds);
+          const [loaded, allProg] = await Promise.all([
+            getWordsByIds(target.wordIds),
+            listAllWordProgress(),
+          ]);
+          const masteredSet = new Set(
+            allProg.filter((p) => p.colorTag === 'mastered_green').map((p) => p.wordId)
+          );
+          words = loaded.filter((w) => !masteredSet.has(w.id));
         }
       }
 
@@ -562,13 +569,6 @@ export default function StudySessionScreen() {
               ) : null}
             </View>
 
-            <Button
-              label="错词交给 AI 教练"
-              icon="message-circle"
-              variant={nextList ? 'secondary' : 'primary'}
-              onPress={() => router.replace('/(tabs)/coach')}
-              style={{ alignSelf: 'stretch', marginTop: 10 }}
-            />
             <Pressable hitSlop={8} style={styles.doneLink} onPress={handleClose}>
               <Text style={{ color: theme.accent, fontSize: 15, fontWeight: '600' }}>完成</Text>
             </Pressable>

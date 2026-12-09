@@ -12,6 +12,8 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
+  Keyboard,
+  KeyboardAvoidingView,
   Platform,
   Pressable,
   ScrollView,
@@ -33,6 +35,15 @@ import * as Speech from 'expo-speech';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
 import { LineIcon } from '@core/components/LineIcon';
+import {
+  addExtraWordForDate,
+  adjustWordUnfamiliarCount,
+  getOrCreateWordProgress,
+  tomorrowKey,
+  upsertWordProgress,
+  wordIdForSpelling,
+} from '@core/database/repositories';
+import { eventBus } from '@core/event-bus/EventBus';
 import { useAppStore, useAppTheme } from '@core/state/appStore';
 import { radius, spacing } from '@core/theme/theme';
 import {
@@ -63,12 +74,27 @@ const SCENE_META: Record<SceneKey, { label: string; prompt: string }> = {
   travel: { label: '旅行', prompt: '海外自由行机场、酒店与点餐场景' },
 };
 
+const WELCOME_GREETINGS = [
+  '你有什么想问的',
+  '今天想先聊聊哪个单词或句子？',
+  '发一句英语，我来帮你润色和接话',
+  '想用今天背的词练一段对话吗？',
+  '有拿不准的表达，直接问我就好',
+] as const;
+
+interface CoachAgentAction {
+  type: 'add_tomorrow' | 'add_notebook' | 'mark_unfamiliar';
+  word: string;
+  reason?: string;
+}
+
 interface CoachMessage {
   id: string;
   role: 'user' | 'assistant';
   en: string;
   zh?: string;
   tipZh?: string;
+  executedActions?: CoachAgentAction[];
 }
 
 interface WeakChip {
@@ -79,8 +105,14 @@ interface WeakChip {
 export default function ParroAiCoachScreen() {
   const theme = useAppTheme();
   const router = useRouter();
-  const params = useLocalSearchParams<{ focusWord?: string; focusMeaning?: string }>();
+  const params = useLocalSearchParams<{
+    focusWord?: string;
+    focusMeaning?: string;
+    prefillWord?: string;
+    prefillNonce?: string;
+  }>();
   const accent = useAppStore((s) => s.settings.accent);
+  const refreshTomorrowExtraCount = useAppStore((s) => s.refreshTomorrowExtraCount);
   const aiSettings = useAiCoachSettingsStore((s) => s.settings);
   const configured = isAiConfigured(aiSettings);
   const openWordSheet = useWordSheetStore((s) => s.openWordSheet);
@@ -91,8 +123,10 @@ export default function ParroAiCoachScreen() {
   const [scene, setScene] = useState<SceneKey>('daily');
   const [weakChips, setWeakChips] = useState<WeakChip[]>([]);
   const [messages, setMessages] = useState<CoachMessage[]>([]);
-  const [inputMode, setInputMode] = useState<'voice' | 'text'>('voice');
+  const [inputMode, setInputMode] = useState<'voice' | 'text'>('text');
   const [draft, setDraft] = useState('');
+  const [greetingIdx, setGreetingIdx] = useState(0);
+  const [keyboardHeight, setKeyboardHeight] = useState(0);
   const [busy, setBusy] = useState(false);
   const [hint, setHint] = useState<string | null>(null);
 
@@ -101,6 +135,34 @@ export default function ParroAiCoachScreen() {
   const webTextRef = useRef('');
 
   const focusWord = typeof params.focusWord === 'string' ? params.focusWord.trim() : '';
+  const prefillWord = typeof params.prefillWord === 'string' ? params.prefillWord.trim() : '';
+  const prefillNonce = typeof params.prefillNonce === 'string' ? params.prefillNonce : '';
+
+  // 从查词卡片点击「问 AI >」跳转过来时，自动切到文字输入并在输入框预填该单词
+  useEffect(() => {
+    if (prefillWord.length > 0) {
+      setInputMode('text');
+      setDraft(prefillWord);
+    }
+  }, [prefillWord, prefillNonce]);
+
+  // 键盘弹起时实时抬升输入框及其上方快捷胶囊，避免键盘遮挡任何交互内容
+  useEffect(() => {
+    if (Platform.OS === 'web') return;
+    const showEv = Platform.OS === 'ios' ? 'keyboardWillShow' : 'keyboardDidShow';
+    const hideEv = Platform.OS === 'ios' ? 'keyboardWillHide' : 'keyboardDidHide';
+    const subShow = Keyboard.addListener(showEv, (e) => {
+      setKeyboardHeight(e.endCoordinates?.height ?? 0);
+      setTimeout(() => scrollRef.current?.scrollToEnd({ animated: true }), 80);
+    });
+    const subHide = Keyboard.addListener(hideEv, () => {
+      setKeyboardHeight(0);
+    });
+    return () => {
+      subShow.remove();
+      subHide.remove();
+    };
+  }, []);
 
   useEffect(() => {
     void ensureAiCoachSettingsLoaded();
@@ -119,16 +181,23 @@ export default function ParroAiCoachScreen() {
     };
   }, []);
 
+  // 仅包含欢迎气泡时，定时自动轮换几条预生成开场白（也可点击开场气泡立即切换）
   useEffect(() => {
-    const starterWord = focusWord || weakChips[0]?.spelling;
-    const en = starterWord
-      ? `Let's practice "${starterWord}" in ${SCENE_META[scene].label} conversation. Can you make a short sentence with it?`
-      : `Welcome to Parro! Tap below to speak in English (${SCENE_META[scene].label}).`;
-    const zh = starterWord
-      ? `用 "${starterWord}" 聊一句近况吧？`
-      : `围绕「${SCENE_META[scene].label}」场景开口聊两句英语吧。`;
-    setMessages([{ id: 'welcome', role: 'assistant', en, zh }]);
-  }, [focusWord, scene, weakChips.length]);
+    setMessages((prev) => {
+      const greeting = WELCOME_GREETINGS[greetingIdx];
+      if (prev.length === 0 || (prev.length === 1 && prev[0].id === 'welcome')) {
+        return [{ id: 'welcome', role: 'assistant', en: greeting }];
+      }
+      return prev;
+    });
+  }, [greetingIdx, scene]);
+
+  useEffect(() => {
+    const timer = setInterval(() => {
+      setGreetingIdx((idx) => (idx + 1) % WELCOME_GREETINGS.length);
+    }, 5500);
+    return () => clearInterval(timer);
+  }, []);
 
   const speakEn = useCallback(
     (text: string) => {
@@ -161,24 +230,80 @@ export default function ParroAiCoachScreen() {
         const client = await getAiClient();
         const weakList = weakChips.map((w) => w.spelling).slice(0, 6).join(', ');
         const sysPrompt =
-          `你是 Parro 英语口语教练，当前场景：${SCENE_META[scene].prompt}。` +
+          `你是嵌入在 Parro 背词软件里的智能英语学习 Agent 教练，当前场景：${SCENE_META[scene].prompt}。` +
           (focusWord ? `重点练习词："${focusWord}"。` : '') +
-          (weakList ? `今日薄弱词：${weakList}。` : '') +
-          '只返回一个 JSON：{"replyEn":"1~2句自然英语回复并顺势追问","replyZh":"简短中文译文","tipZh":"若用户有更地道表达则给一句纠错建议（格式：原句 → 更地道），没有可留空"}';
+          (weakList ? `用户今日薄弱词：${weakList}。` : '') +
+          '你拥有直接操作软件学习计划的权限：\n' +
+          '1) 当对话中发现用户对某个英文单词理解不准、用错、表示不会/遗忘时，自动把该词放入 actions 数组（type: "add_tomorrow"）加入明日背词计划，并在回复中指出；\n' +
+          '2) 当用户主动要求把某些单词加入明天计划、加入词本或标记不熟时，立即在 actions 中输出对应动作。\n' +
+          '只返回一个合法 JSON：' +
+          '{"replyEn":"1~2句自然英语回复（如用户用中文提问可用简洁双语回应）","replyZh":"简短中文译文或中文说明","tipZh":"若用户有理解偏差或更地道表达，给一句纠错建议，没有可留空","actions":[{"type":"add_tomorrow"|"add_notebook"|"mark_unfamiliar","word":"纯英文单词原形","reason":"简短中文原因"}]}';
 
         const history = messages
           .filter((m) => m.id !== 'welcome')
           .slice(-4)
           .map((m) => ({ role: m.role, content: m.en }));
 
-        const res = await client.chatJson<{ replyEn?: string; replyZh?: string; tipZh?: string }>(
+        const res = await client.chatJson<{
+          replyEn?: string;
+          replyZh?: string;
+          tipZh?: string;
+          actions?: Array<{ type?: string; word?: string; reason?: string }>;
+        }>(
           [
             { role: 'system', content: sysPrompt },
             ...history,
             { role: 'user', content: cleaned },
           ],
-          { temperature: 0.65, maxTokens: 320 }
+          { temperature: 0.6, maxTokens: 460 }
         );
+
+        // 执行 Agent 工具调用：真正写入 SQLite 明日计划 / 词本 / 不熟度
+        const executedActions: CoachAgentAction[] = [];
+        const rawActions = Array.isArray(res.actions) ? res.actions : [];
+        const seenActionKeys = new Set<string>();
+        let touchedTomorrow = false;
+
+        for (const act of rawActions.slice(0, 8)) {
+          const w = typeof act?.word === 'string' ? act.word.trim().replace(/^[^A-Za-z]+|[^A-Za-z'-]+$/g, '') : '';
+          const type = act?.type;
+          if (!w || !/^[A-Za-z][A-Za-z' -]{0,36}$/.test(w)) continue;
+          if (type !== 'add_tomorrow' && type !== 'add_notebook' && type !== 'mark_unfamiliar') continue;
+          const dedupeKey = `${type}:${w.toLowerCase()}`;
+          if (seenActionKeys.has(dedupeKey)) continue;
+          seenActionKeys.add(dedupeKey);
+
+          try {
+            if (type === 'add_tomorrow') {
+              const targetDate = tomorrowKey();
+              const added = await addExtraWordForDate(w, targetDate, 'ai_tutor', cleaned);
+              await eventBus.emit('word:addedToExtraTomorrow', {
+                wordId: added.wordId,
+                targetDate,
+                source: 'ai_tutor',
+              });
+              touchedTomorrow = true;
+            } else if (type === 'add_notebook') {
+              const wid = wordIdForSpelling(w);
+              const curr = await getOrCreateWordProgress(wid);
+              await upsertWordProgress({ ...curr, inVocabNotebook: true });
+            } else if (type === 'mark_unfamiliar') {
+              const wid = wordIdForSpelling(w);
+              await adjustWordUnfamiliarCount(wid, 1);
+            }
+            executedActions.push({
+              type,
+              word: w,
+              reason: typeof act.reason === 'string' ? act.reason.trim() : undefined,
+            });
+          } catch (actErr: unknown) {
+            console.warn('[coach-agent] 执行动作失败：', actErr);
+          }
+        }
+        if (touchedTomorrow) {
+          void refreshTomorrowExtraCount();
+        }
+
         const replyEn = (res.replyEn ?? '').trim() || 'Great try! Could you say a bit more?';
         const aiMsg: CoachMessage = {
           id: 'a_' + Date.now(),
@@ -186,6 +311,7 @@ export default function ParroAiCoachScreen() {
           en: replyEn,
           zh: (res.replyZh ?? '').trim() || undefined,
           tipZh: (res.tipZh ?? '').trim() || undefined,
+          executedActions: executedActions.length > 0 ? executedActions : undefined,
         };
         setMessages((prev) => [...prev, aiMsg]);
         speakEn(replyEn);
@@ -196,7 +322,7 @@ export default function ParroAiCoachScreen() {
         setBusy(false);
       }
     },
-    [busy, focusWord, messages, scene, speakEn, weakChips]
+    [busy, focusWord, messages, refreshTomorrowExtraCount, scene, speakEn, weakChips]
   );
 
   const handleToggleVoice = useCallback(async () => {
@@ -291,6 +417,11 @@ export default function ParroAiCoachScreen() {
 
   return (
     <SafeAreaView style={[styles.safe, { backgroundColor: theme.bg }]} edges={['top']}>
+      <KeyboardAvoidingView
+        style={{ flex: 1 }}
+        behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+        keyboardVerticalOffset={Platform.OS === 'ios' ? 8 : 0}
+      >
       {/* 顶栏固定高 48px：AI 教练 | [日常 ⌄] 向左浮层弹出（严禁放右上 ⚙ — §4.2） */}
       <View style={styles.topBar}>
         <Text style={[styles.pageTitle, { color: theme.textPrimary }]}>AI 教练</Text>
@@ -394,6 +525,11 @@ export default function ParroAiCoachScreen() {
                 <View key={msg.id} style={{ gap: 6 }}>
                   <Pressable
                     onPress={() => {
+                      if (msg.id === 'welcome') {
+                        hapticSelection();
+                        setGreetingIdx((idx) => (idx + 1) % WELCOME_GREETINGS.length);
+                        return;
+                      }
                       if (!isUser) speakEn(msg.en);
                     }}
                     style={[
@@ -435,6 +571,52 @@ export default function ParroAiCoachScreen() {
                       </Text>
                     </View>
                   ) : null}
+
+                  {msg.executedActions && msg.executedActions.length > 0 ? (
+                    <View style={styles.agentActionsWrap}>
+                      {msg.executedActions.map((act, idx) => {
+                        const verb =
+                          act.type === 'add_tomorrow'
+                            ? '已加入明日计划'
+                            : act.type === 'add_notebook'
+                              ? '已加入词本'
+                              : '已标不熟 +1';
+                        return (
+                          <Pressable
+                            key={`${act.type}_${act.word}_${idx}`}
+                            onPress={() => {
+                              hapticSelection();
+                              openWordSheet({ word: act.word, source: 'ai_tutor' });
+                            }}
+                            style={[
+                              styles.agentActionPill,
+                              {
+                                backgroundColor: theme.semantic.mintGreen.bg,
+                                borderColor: theme.semantic.mintGreen.border,
+                              },
+                            ]}
+                          >
+                            <LineIcon
+                              name="check-circle"
+                              size={13}
+                              color={theme.semantic.mintGreen.fg}
+                            />
+                            <Text
+                              style={{
+                                color: theme.semantic.mintGreen.fg,
+                                fontSize: 12,
+                                fontWeight: '600',
+                                flexShrink: 1,
+                              }}
+                            >
+                              {verb}：{act.word}
+                              {act.reason ? `（${act.reason}）` : ''}
+                            </Text>
+                          </Pressable>
+                        );
+                      })}
+                    </View>
+                  ) : null}
                 </View>
               );
             })}
@@ -446,123 +628,132 @@ export default function ParroAiCoachScreen() {
             )}
           </ScrollView>
 
-          {hint ? (
-            <Text style={[styles.hintText, { color: theme.textSecondary }]}>{hint}</Text>
-          ) : null}
+          {/* 底部悬浮输入区（键盘弹起时整体随键盘同步抬升，快捷追问与换句提示始终浮在键盘之上） */}
+          <View
+            style={{
+              paddingBottom:
+                Platform.OS === 'android' && keyboardHeight > 0 ? 8 : 6,
+            }}
+          >
+            {hint ? (
+              <Text style={[styles.hintText, { color: theme.textSecondary }]}>{hint}</Text>
+            ) : null}
 
-          {/* 最多 2 颗快捷追问胶囊：(换个说法) (更难一点)（§5.7） */}
-          <View style={styles.quickRow}>
-            <Pressable
-              hitSlop={4}
-              disabled={busy}
-              style={[styles.quickPill, { backgroundColor: theme.sunken }]}
-              onPress={() => void sendMessage('Could you rephrase that in another natural way?')}
-            >
-              <Text style={{ color: theme.textSecondary, fontSize: 13, fontWeight: '600' }}>
-                换个说法
-              </Text>
-            </Pressable>
-            <Pressable
-              hitSlop={4}
-              disabled={busy}
-              style={[styles.quickPill, { backgroundColor: theme.sunken }]}
-              onPress={() => void sendMessage('Make the next question a bit more challenging.')}
-            >
-              <Text style={{ color: theme.textSecondary, fontSize: 13, fontWeight: '600' }}>
-                更难一点
-              </Text>
-            </Pressable>
-          </View>
-
-          {/* 底部固定高 52px：单一主输入控件 + 语音/键盘切换小圆钮（§5.7） */}
-          <View style={styles.inputBar}>
-            {inputMode === 'voice' ? (
+            {/* 快捷追问胶囊：(换个说法) (更难一点) */}
+            <View style={styles.quickRow}>
               <Pressable
+                hitSlop={4}
                 disabled={busy}
-                onPress={() => void handleToggleVoice()}
-                style={({ pressed }) => [
-                  styles.voiceMainBtn,
-                  {
-                    backgroundColor: recorderState.isRecording
-                      ? theme.semantic.pink.bg
-                      : theme.mint,
-                    transform: [{ scale: pressed ? 0.97 : 1 }],
-                  },
-                ]}
+                style={[styles.quickPill, { backgroundColor: theme.sunken }]}
+                onPress={() => void sendMessage('Could you rephrase that in another natural way?')}
               >
-                <LineIcon
-                  name={recorderState.isRecording ? 'square' : 'mic'}
-                  size={17}
-                  color={recorderState.isRecording ? theme.semantic.pink.fg : theme.onMint}
-                />
-                <Text
-                  style={[
-                    styles.voiceBtnText,
-                    { color: recorderState.isRecording ? theme.semantic.pink.fg : theme.onMint },
-                  ]}
-                >
-                  {recorderState.isRecording
-                    ? `说完了，点此发送 (${Math.max(1, Math.round((recorderState.durationMillis ?? 0) / 1000))}s)`
-                    : '点击说话'}
+                <Text style={{ color: theme.textSecondary, fontSize: 13, fontWeight: '600' }}>
+                  换个说法
                 </Text>
               </Pressable>
-            ) : (
-              <View
-                style={[
-                  styles.textInputWrap,
-                  { backgroundColor: theme.sunken, borderColor: theme.cardBorder },
-                ]}
+              <Pressable
+                hitSlop={4}
+                disabled={busy}
+                style={[styles.quickPill, { backgroundColor: theme.sunken }]}
+                onPress={() => void sendMessage('Make the next question a bit more challenging.')}
               >
-                <TextInput
-                  value={draft}
-                  onChangeText={setDraft}
-                  placeholder="输入英文回复…"
-                  placeholderTextColor={theme.textTertiary}
-                  returnKeyType="send"
-                  onSubmitEditing={() => {
-                    const t = draft.trim();
-                    if (t) {
-                      setDraft('');
-                      void sendMessage(t);
-                    }
-                  }}
-                  style={[styles.textInput, { color: theme.textPrimary }]}
-                />
-                {draft.trim().length > 0 && (
-                  <Pressable
-                    hitSlop={6}
-                    onPress={() => {
+                <Text style={{ color: theme.textSecondary, fontSize: 13, fontWeight: '600' }}>
+                  更难一点
+                </Text>
+              </Pressable>
+            </View>
+
+            {/* 底部固定高 52px：单一主输入控件 + 语音/键盘切换小圆钮 */}
+            <View style={styles.inputBar}>
+              {inputMode === 'voice' ? (
+                <Pressable
+                  disabled={busy}
+                  onPress={() => void handleToggleVoice()}
+                  style={({ pressed }) => [
+                    styles.voiceMainBtn,
+                    {
+                      backgroundColor: recorderState.isRecording
+                        ? theme.semantic.pink.bg
+                        : theme.mint,
+                      transform: [{ scale: pressed ? 0.97 : 1 }],
+                    },
+                  ]}
+                >
+                  <LineIcon
+                    name={recorderState.isRecording ? 'square' : 'mic'}
+                    size={17}
+                    color={recorderState.isRecording ? theme.semantic.pink.fg : theme.onMint}
+                  />
+                  <Text
+                    style={[
+                      styles.voiceBtnText,
+                      { color: recorderState.isRecording ? theme.semantic.pink.fg : theme.onMint },
+                    ]}
+                  >
+                    {recorderState.isRecording
+                      ? `说完了，点此发送 (${Math.max(1, Math.round((recorderState.durationMillis ?? 0) / 1000))}s)`
+                      : '点击说话'}
+                  </Text>
+                </Pressable>
+              ) : (
+                <View
+                  style={[
+                    styles.textInputWrap,
+                    { backgroundColor: theme.sunken, borderColor: theme.cardBorder },
+                  ]}
+                >
+                  <TextInput
+                    value={draft}
+                    onChangeText={setDraft}
+                    placeholder=""
+                    placeholderTextColor={theme.textTertiary}
+                    returnKeyType="send"
+                    onSubmitEditing={() => {
                       const t = draft.trim();
                       if (t) {
                         setDraft('');
                         void sendMessage(t);
                       }
                     }}
-                  >
-                    <LineIcon name="send" size={16} color={theme.accent} />
-                  </Pressable>
-                )}
-              </View>
-            )}
+                    style={[styles.textInput, { color: theme.textPrimary }]}
+                  />
+                  {draft.trim().length > 0 && (
+                    <Pressable
+                      hitSlop={6}
+                      onPress={() => {
+                        const t = draft.trim();
+                        if (t) {
+                          setDraft('');
+                          void sendMessage(t);
+                        }
+                      }}
+                    >
+                      <LineIcon name="send" size={16} color={theme.accent} />
+                    </Pressable>
+                  )}
+                </View>
+              )}
 
-            <Pressable
-              hitSlop={4}
-              style={[styles.modeCircleBtn, { backgroundColor: theme.sunken }]}
-              onPress={() => {
-                hapticSelection();
-                setInputMode((m) => (m === 'voice' ? 'text' : 'voice'));
-              }}
-              accessibilityLabel={inputMode === 'voice' ? '切换文字输入' : '切换语音输入'}
-            >
-              <LineIcon
-                name={inputMode === 'voice' ? 'edit-3' : 'mic'}
-                size={18}
-                color={theme.textSecondary}
-              />
-            </Pressable>
+              <Pressable
+                hitSlop={4}
+                style={[styles.modeCircleBtn, { backgroundColor: theme.sunken }]}
+                onPress={() => {
+                  hapticSelection();
+                  setInputMode((m) => (m === 'voice' ? 'text' : 'voice'));
+                }}
+                accessibilityLabel={inputMode === 'voice' ? '切换文字输入' : '切换语音输入'}
+              >
+                <LineIcon
+                  name={inputMode === 'voice' ? 'edit-3' : 'mic'}
+                  size={18}
+                  color={theme.textSecondary}
+                />
+              </Pressable>
+            </View>
           </View>
         </>
       )}
+      </KeyboardAvoidingView>
     </SafeAreaView>
   );
 }
@@ -647,6 +838,20 @@ const styles = StyleSheet.create({
     paddingHorizontal: 12,
     paddingVertical: 7,
     borderRadius: radius.md,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  agentActionsWrap: {
+    alignSelf: 'flex-start',
+    maxWidth: '90%',
+    gap: 6,
+  },
+  agentActionPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 11,
+    paddingVertical: 6,
+    borderRadius: radius.pill,
     borderWidth: StyleSheet.hairlineWidth,
   },
   hintText: {

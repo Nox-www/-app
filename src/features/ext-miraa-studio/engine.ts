@@ -13,6 +13,7 @@
  * 偏好经 PluginKVStore 持久化；严禁 expo-av。
  */
 
+import { Platform } from 'react-native';
 import { createAudioPlayer, type AudioPlayer } from 'expo-audio';
 import * as Speech from 'expo-speech';
 
@@ -21,8 +22,17 @@ import type { MediaEpisode, SubtitleCue } from '@core/contracts/types';
 import { PluginKVStore } from '@core/database/PluginKVStore';
 import { shortHash } from '@core/database/repositories';
 
-import { isRemoteTtsReady, sanitizeAiConfig, synthesizeSentenceAudio } from './aiApi';
-import { ttsCacheFileFor } from './importer';
+import {
+  isRemoteTtsReady,
+  sanitizeAiConfig,
+  shapeTextForTtsStyle,
+  synthesizeSentenceAudioBuffer,
+} from './aiApi';
+import {
+  calibrateWordTimingsForBuffer,
+  getPersistedAudioUri,
+  persistAudioBuffer,
+} from './audioTrackStore';
 import {
   estimateWordTimings,
   resolveWordStartMs,
@@ -42,9 +52,11 @@ import {
 } from './types';
 
 const PREFS_KEY = 'prefs';
-const TICK_MS = 100;
+const TICK_MS = 40;
 const SPEECH_GUARD_MS = 5000;
 const ALLOWED_RATES = [0.75, 1, 1.25, 1.5] as const;
+
+export type StudioLoopMode = 'off' | 'single' | 'all';
 
 // ==========================================================
 // 偏好持久化
@@ -107,10 +119,20 @@ export class MiraaStudioEngine {
 
   private ttsDriver: TtsDriverKind = 'system';
   private ttsPlayer: AudioPlayer | null = null;
-  private ttsInflight = new Map<string, Promise<void>>();
+  private ttsInflight = new Map<string, Promise<string>>();
+  private calibratedTimelines = new Map<string, Array<{ startMs: number; endMs: number }>>();
 
   private estimateTimer: ReturnType<typeof setInterval> | null = null;
   private boundaryReceived = false;
+  private loopMode: StudioLoopMode = 'off';
+
+  public setLoopMode(mode: StudioLoopMode): void {
+    this.loopMode = mode;
+  }
+
+  public getLoopMode(): StudioLoopMode {
+    return this.loopMode;
+  }
 
   // ---------- 订阅 ----------
 
@@ -262,20 +284,23 @@ export class MiraaStudioEngine {
   }
 
   /**
-   * 词级跳播：短按选中 -> 再短按直接跳到该单词音频位置继续播放。
-   * 定位口径：优先 token.startMs；无词级精确时间戳时按 cue.startMs + 词在句中字符比例偏移。
+   * 词级跳播 / 暂停仅高亮：
+   *   - autoPlay = true（播放中）：跳转音频到该词并立即从该词续播
+   *   - autoPlay = false（暂停中）：定位到该词并高亮，不自动启动播放
    */
-  public seekToWord(cueIndex: number, tokenIndex: number): void {
+  public seekToWord(cueIndex: number, tokenIndex: number, autoPlay?: boolean): void {
     const ep = this.episode;
     if (ep === null) return;
     const cue = ep.cues[cueIndex];
     if (cue === undefined) return;
 
+    const shouldPlay = autoPlay ?? this.snapshot.status === 'playing';
+
     if (this.snapshot.sourceKind === 'media' && this.mediaClock !== null) {
       const targetMs = resolveWordStartMs(cue, tokenIndex);
       this.mediaClock.seek(targetMs);
       this.emit({ activeCueIndex: cueIndex, activeTokenIndex: tokenIndex, positionMs: targetMs });
-      if (this.snapshot.status !== 'playing') {
+      if (shouldPlay && this.snapshot.status !== 'playing') {
         this.mediaClock.play();
         this.emit({ status: 'playing' });
         this.startTicker();
@@ -283,8 +308,18 @@ export class MiraaStudioEngine {
       return;
     }
 
-    // TTS：从句内该词起朗读（system 驱动从句内该词开始；remote 驱动整句合成后按字符比例 seek 进去）
     this.cancelSession();
+    if (!shouldPlay) {
+      const targetMs = resolveWordStartMs(cue, tokenIndex);
+      this.emit({
+        activeCueIndex: cueIndex,
+        activeTokenIndex: tokenIndex,
+        positionMs: targetMs,
+        status: this.snapshot.status === 'idle' ? 'paused' : this.snapshot.status,
+      });
+      return;
+    }
+
     const session = ++this.sessionToken;
     this.emit({ activeCueIndex: cueIndex, activeTokenIndex: tokenIndex, status: 'playing', error: null });
     if (this.ttsDriver === 'remote') {
@@ -351,7 +386,27 @@ export class MiraaStudioEngine {
     const liveDuration = this.mediaClock.getDurationMs();
     const durationMs = liveDuration > 0 ? liveDuration : ep.durationMs;
 
+    // 单句循环：原声播放到当前句结尾时无缝回跳句首
+    if (this.loopMode === 'single' && ep.cues.length > 0) {
+      const currCue = ep.cues[this.snapshot.activeCueIndex];
+      if (currCue !== undefined && currCue.endMs > currCue.startMs && positionMs >= currCue.endMs - 40) {
+        this.mediaClock.seek(currCue.startMs);
+        this.emit({
+          activeCueIndex: this.snapshot.activeCueIndex,
+          activeTokenIndex: 0,
+          positionMs: currCue.startMs,
+          durationMs,
+        });
+        return;
+      }
+    }
+
     if (durationMs > 0 && positionMs >= durationMs - 120) {
+      if (this.loopMode === 'all') {
+        this.mediaClock.seek(0);
+        this.emit({ activeCueIndex: 0, activeTokenIndex: 0, positionMs: 0, durationMs });
+        return;
+      }
       this.mediaClock.pause();
       this.stopTicker();
       this.emit({ status: 'finished', positionMs: durationMs, durationMs, activeTokenIndex: -1 });
@@ -360,11 +415,20 @@ export class MiraaStudioEngine {
 
     const cueIndex = ep.cues.length > 0 ? this.findCueIndex(ep.cues, positionMs) : 0;
     const cue = ep.cues[cueIndex];
-    const tokenIndex = cue !== undefined ? this.findTokenIndex(cue, positionMs) : -1;
+    const rawTokenIdx = cue !== undefined ? this.findTokenIndex(cue, positionMs) : -1;
+    // 防高倍速跳过短词：同一句内若一次跳跃超过 1 个词，逐步平滑递进
+    let tokenIndex = rawTokenIdx;
+    if (
+      cueIndex === this.snapshot.activeCueIndex &&
+      rawTokenIdx > this.snapshot.activeTokenIndex + 1 &&
+      this.snapshot.activeTokenIndex >= 0
+    ) {
+      tokenIndex = this.snapshot.activeTokenIndex + 1;
+    }
     const now = Date.now();
     const cueChanged =
       cueIndex !== this.snapshot.activeCueIndex || tokenIndex !== this.snapshot.activeTokenIndex;
-    if (cueChanged || now - this.lastPositionEmit >= 500) {
+    if (cueChanged || now - this.lastPositionEmit >= 250) {
       this.lastPositionEmit = now;
       this.emit({ activeCueIndex: cueIndex, activeTokenIndex: tokenIndex, positionMs, durationMs });
     }
@@ -482,22 +546,48 @@ export class MiraaStudioEngine {
 
       const guard = setTimeout(() => finish(true), SPEECH_GUARD_MS + text.length * 320);
 
-      // 估时兜底：700ms 内没收到任何 boundary 事件就按词长估算推进高亮
+      // 估时兜底：120ms 内无原生 boundary 即以 40ms 高频 + 词长加权步进高亮，彻底消除滞后与跳词
+      const startSpanIdx = Math.max(0, tokenIndexAtChar(spans, charOffset));
+      const wordSpans = spans.slice(startSpanIdx);
+      const weights = wordSpans.map((sp) => {
+        const len = Math.max(1, sp.token.text.replace(/[^A-Za-z0-9]/g, '').length);
+        const punctBonus = /[,;:]/.test(sp.token.text) ? 2.4 : /[.!?]/.test(sp.token.text) ? 3.2 : 0;
+        return Math.max(2.6, len + 1.4) + punctBonus;
+      });
+      const totalWeight = Math.max(1, weights.reduce((a, b) => a + b, 0));
+      const estimatedTotalMs = Math.max(450, (totalWeight * 66) / Math.max(0.5, rate));
+      const cumulativeEndMs: number[] = [];
+      let accW = 0;
+      for (const w of weights) {
+        accW += w;
+        cumulativeEndMs.push((accW / totalWeight) * estimatedTotalMs);
+      }
+
       const estimateKick = setTimeout(() => {
         if (this.boundaryReceived || settled || token !== this.sessionToken) return;
-        const msPerChar = 1000 / (14.5 * rate);
+        let lastEmittedIdx = startSpanIdx;
         this.estimateTimer = setInterval(() => {
           if (settled || token !== this.sessionToken) {
             this.clearEstimateTimer();
             return;
           }
-          const charPos = (Date.now() - startedAt) / msPerChar + charOffset;
-          const index = tokenIndexAtChar(spans, Math.min(charPos, text.length + charOffset - 1));
-          if (index >= 0 && index !== this.snapshot.activeTokenIndex) {
-            this.emit({ activeTokenIndex: index });
+          // 轻微提前 35ms 补偿 UI 渲染帧延迟
+          const elapsed = Date.now() - startedAt + 35;
+          let relIdx = 0;
+          while (relIdx < cumulativeEndMs.length - 1 && elapsed >= cumulativeEndMs[relIdx]) {
+            relIdx += 1;
           }
-        }, 120);
-      }, 700);
+          let targetIdx = startSpanIdx + relIdx;
+          // 顺序逐词推进，避免短词在高倍速下直接被跳过
+          if (targetIdx > lastEmittedIdx + 1) {
+            targetIdx = lastEmittedIdx + 1;
+          }
+          if (targetIdx !== this.snapshot.activeTokenIndex) {
+            lastEmittedIdx = targetIdx;
+            this.emit({ activeTokenIndex: targetIdx });
+          }
+        }, 40);
+      }, 120);
 
       const originalFinish = finish;
       const wrappedFinish = (ok: boolean): void => {
@@ -511,8 +601,10 @@ export class MiraaStudioEngine {
           rate,
           pitch: 1,
           onStart: () => {
-            // 起点高亮第一个词
-            if (token === this.sessionToken) this.emit({ activeTokenIndex: 0 });
+            // 起点高亮起始词
+            if (token === this.sessionToken) {
+              this.emit({ activeTokenIndex: Math.max(0, tokenIndexAtChar(spans, charOffset)) });
+            }
           },
           onBoundary: (ev: { charIndex: number; charLength: number }) => {
             this.boundaryReceived = true;
@@ -534,12 +626,14 @@ export class MiraaStudioEngine {
 
   private async runSystemTts(token: number, startCue: number, startToken: number): Promise<void> {
     const ep = this.episode;
-    if (ep === null) return;
-    for (let i = startCue; i < ep.cues.length; i += 1) {
-      if (token !== this.sessionToken) return;
+    if (ep === null || ep.cues.length === 0) return;
+    let i = Math.max(0, Math.min(startCue, ep.cues.length - 1));
+    let nextStartToken = startToken;
+    while (token === this.sessionToken && i < ep.cues.length) {
       const cue = ep.cues[i];
       const spans = tokenizeWithSpans(cue.enText);
-      const fromToken = i === startCue ? Math.max(0, Math.min(startToken, spans.length - 1)) : 0;
+      const fromToken = Math.max(0, Math.min(nextStartToken, Math.max(0, spans.length - 1)));
+      nextStartToken = 0;
       const charOffset = fromToken > 0 && spans[fromToken] !== undefined ? spans[fromToken].start : 0;
       const text = charOffset > 0 ? cue.enText.slice(charOffset) : cue.enText;
       this.emit({
@@ -548,8 +642,28 @@ export class MiraaStudioEngine {
         positionMs: cue.startMs,
         ttsPreparing: false,
       });
-      const result = await this.speakSystem(text, spans, charOffset, token);
+      const result =
+        this.prefs.ai.ttsStyle === 'word_by_word'
+          ? { ok: await this.playCueWordByWord(token, i, spans, fromToken, false) }
+          : await this.speakSystem(
+              shapeTextForTtsStyle(text, this.prefs.ai.ttsStyle),
+              spans,
+              charOffset,
+              token
+            );
       if (!result.ok || token !== this.sessionToken) return;
+
+      if (this.loopMode === 'single') {
+        continue;
+      }
+      if (i + 1 >= ep.cues.length) {
+        if (this.loopMode === 'all') {
+          i = 0;
+          continue;
+        }
+        break;
+      }
+      i += 1;
     }
     if (token === this.sessionToken) {
       this.emit({ status: 'finished', activeTokenIndex: -1 });
@@ -559,40 +673,215 @@ export class MiraaStudioEngine {
   // ---------- 远程 TTS 驱动（句级流水线） ----------
 
   private ttsCacheKey(text: string): string {
-    return shortHash(this.prefs.ai.ttsModel + '|' + this.prefs.ai.ttsVoice + '|' + text);
+    const style = this.prefs.ai.ttsStyle ?? 'natural';
+    return shortHash(this.prefs.ai.ttsModel + '|' + this.prefs.ai.ttsVoice + '|' + style + '|' + text);
   }
 
-  private ensureSentenceFile(text: string): Promise<void> {
+  private ensureSentenceAudioUri(text: string): Promise<string> {
     const key = this.ttsCacheKey(text);
-    const file = ttsCacheFileFor(key);
-    if (file.exists && file.size > 0) return Promise.resolve();
     const inflight = this.ttsInflight.get(key);
     if (inflight !== undefined) return inflight;
-    const task = synthesizeSentenceAudio(text, this.prefs.ai, file)
-      .then(() => undefined)
-      .finally(() => {
-        this.ttsInflight.delete(key);
-      });
+
+    const task = (async () => {
+      // 1. 优先命中本地永久音轨（Native document/saved_tts 或 Web IndexedDB），零重复生成！
+      const persistedUri = await getPersistedAudioUri(key);
+      if (persistedUri !== null) return persistedUri;
+
+      // 2. 首次生成：请求云端自然 TTS -> 永久保存到本地 -> 波形 VAD 真实词级校准
+      const buf = await synthesizeSentenceAudioBuffer(text, this.prefs.ai);
+      const uri = await persistAudioBuffer(key, buf);
+      const spans = tokenizeWithSpans(text);
+      const calibrated = await calibrateWordTimingsForBuffer(buf, spans, this.prefs.ai);
+      if (calibrated && calibrated.wordTokens.length === spans.length) {
+        this.calibratedTimelines.set(
+          key,
+          calibrated.wordTokens.map((t) => ({
+            startMs: t.startMs ?? 0,
+            endMs: t.endMs ?? 0,
+          }))
+        );
+      }
+      return uri;
+    })().finally(() => {
+      this.ttsInflight.delete(key);
+    });
+
     this.ttsInflight.set(key, task);
     return task;
   }
 
-  /** 播放一句远程 TTS 音频并做词级高亮；播完 resolve(true)，中断 false */
-  private playRemoteSentence(
+  /**
+   * 为整篇文章一次性生成并永久保存本地音轨，同时用真实音频波形/ASR 完成每句词级时间戳校准。
+   * 返回校准后的 cues（由调用方持久化到 SQLite，之后每次打开瞬时本地播放、不再重复生成）。
+   */
+  public async prepareAndAlignAllCues(
+    onProgress?: (current: number, total: number) => void
+  ): Promise<SubtitleCue[] | null> {
+    const ep = this.episode;
+    if (ep === null || ep.cues.length === 0) return null;
+    if (!isRemoteTtsReady(this.prefs.ai)) {
+      throw new Error('请先在「设置 → 统一 AI 接口中心」开启云端 TTS 并填写 API Key。');
+    }
+    const nextCues: SubtitleCue[] = [];
+    for (let i = 0; i < ep.cues.length; i += 1) {
+      const cue = ep.cues[i];
+      onProgress?.(i + 1, ep.cues.length);
+      const key = this.ttsCacheKey(cue.enText);
+      const spans = tokenizeWithSpans(cue.enText);
+
+      let persisted = await getPersistedAudioUri(key);
+      let calibratedTokens = cue.wordTokens;
+      const alreadyAligned =
+        persisted !== null &&
+        Array.isArray(cue.wordTokens) &&
+        cue.wordTokens.length === spans.length &&
+        cue.wordTokens.some((t) => typeof t.endMs === 'number' && t.endMs > (t.startMs ?? 0));
+
+      if (!alreadyAligned) {
+        let buf: ArrayBuffer | null = null;
+        if (persisted === null) {
+          buf = await synthesizeSentenceAudioBuffer(cue.enText, this.prefs.ai);
+          persisted = await persistAudioBuffer(key, buf);
+        } else if (Platform.OS === 'web') {
+          try {
+            const resp = await fetch(persisted);
+            buf = await resp.arrayBuffer();
+          } catch {
+            buf = null;
+          }
+        }
+        if (buf !== null) {
+          const calibrated = await calibrateWordTimingsForBuffer(buf, spans, this.prefs.ai);
+          if (calibrated && calibrated.wordTokens.length === spans.length) {
+            calibratedTokens = calibrated.wordTokens;
+            this.calibratedTimelines.set(
+              key,
+              calibrated.wordTokens.map((t) => ({
+                startMs: t.startMs ?? 0,
+                endMs: t.endMs ?? 0,
+              }))
+            );
+          }
+        }
+      } else if (Array.isArray(cue.wordTokens)) {
+        this.calibratedTimelines.set(
+          key,
+          cue.wordTokens.map((t) => ({
+            startMs: t.startMs ?? 0,
+            endMs: t.endMs ?? 0,
+          }))
+        );
+      }
+
+      nextCues.push({
+        ...cue,
+        wordTokens: calibratedTokens,
+      });
+    }
+    return nextCues;
+  }
+
+  /** 基于音节数 + 标点停顿构建高精度词级时间轴，并扣除 MP3 首尾静音 */
+  private buildWeightedWordTimeline(
+    spans: readonly TokenSpan[],
+    durationMs: number
+  ): Array<{ startMs: number; endMs: number }> {
+    if (spans.length === 0 || durationMs <= 0) return [];
+    const leadMs = Math.min(130, durationMs * 0.045);
+    const tailMs = Math.min(240, durationMs * 0.085);
+    const activeMs = Math.max(120, durationMs - leadMs - tailMs);
+    const isClear = this.prefs.ai.ttsStyle === 'clear_no_liaison';
+
+    const weights = spans.map((sp) => {
+      const clean = sp.token.text.replace(/[^A-Za-z0-9]/g, '');
+      const vowelGroups = (clean.toLowerCase().match(/[aeiouy]+/g) ?? []).length;
+      const syllableWeight = Math.max(1, vowelGroups) * 1.65 + clean.length * 0.35;
+      const punctPause = /[,;:]/.test(sp.token.text)
+        ? 2.2
+        : /[.!?]/.test(sp.token.text)
+          ? 2.8
+          : isClear
+            ? 1.15
+            : 0;
+      return Math.max(2.0, syllableWeight) + punctPause;
+    });
+    const totalW = Math.max(1, weights.reduce((a, b) => a + b, 0));
+
+    const timeline: Array<{ startMs: number; endMs: number }> = [];
+    let cursor = leadMs;
+    for (let i = 0; i < spans.length; i += 1) {
+      const spanMs = (weights[i] / totalW) * activeMs;
+      timeline.push({ startMs: cursor, endMs: cursor + spanMs });
+      cursor += spanMs;
+    }
+    if (timeline.length > 0) {
+      timeline[timeline.length - 1].endMs = durationMs;
+    }
+    return timeline;
+  }
+
+  /** 逐词精听（不连读、100% 绝对精准同步高亮）：每个单词独立播完再亮下一个词 */
+  private async playCueWordByWord(
     token: number,
     cueIndex: number,
-    text: string,
-    startRatio = 0
+    spans: readonly TokenSpan[],
+    startTokenIdx = 0,
+    useRemote = false
   ): Promise<boolean> {
+    const rate = Math.max(0.5, this.prefs.rate * 0.94);
+    for (let idx = startTokenIdx; idx < spans.length; idx += 1) {
+      if (token !== this.sessionToken) return false;
+      const wordRaw = spans[idx].token.text.replace(/^[^\w']+|[^\w']+$/g, '').trim();
+      if (!wordRaw) continue;
+      this.emit({ activeCueIndex: cueIndex, activeTokenIndex: idx, ttsPreparing: false });
+      if (useRemote) {
+        try {
+          const audioUri = await this.ensureSentenceAudioUri(wordRaw);
+          if (token !== this.sessionToken) return false;
+          const ok = await this.playRemoteSingleAudio(token, audioUri, rate);
+          if (!ok || token !== this.sessionToken) return false;
+        } catch {
+          await this.speakSingleWordSystem(wordRaw, rate, token);
+        }
+      } else {
+        await this.speakSingleWordSystem(wordRaw, rate, token);
+      }
+      if (token !== this.sessionToken) return false;
+      await sleep(75);
+    }
+    return token === this.sessionToken;
+  }
+
+  private speakSingleWordSystem(word: string, rate: number, token: number): Promise<void> {
+    return new Promise<void>((resolve) => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(guard);
+        resolve();
+      };
+      const guard = setTimeout(finish, 3500);
+      try {
+        Speech.speak(word, {
+          language: this.prefs.accent === 'uk' ? 'en-GB' : 'en-US',
+          rate,
+          pitch: 1,
+          onDone: finish,
+          onStopped: finish,
+          onError: finish,
+        });
+      } catch {
+        finish();
+      }
+      if (token !== this.sessionToken) finish();
+    });
+  }
+
+  private playRemoteSingleAudio(token: number, audioUri: string, rate: number): Promise<boolean> {
     return new Promise<boolean>((resolve) => {
-      const key = this.ttsCacheKey(text);
-      const file = ttsCacheFileFor(key);
-      const spans = tokenizeWithSpans(text);
       let settled = false;
       let subscription: { remove: () => void } | null = null;
-      // 句内定位：首帧拿到 duration 后按字符比例 seek 一次
-      let seekDone = startRatio <= 0;
-
       const finish = (ok: boolean): void => {
         if (settled) return;
         settled = true;
@@ -600,18 +889,149 @@ export class MiraaStudioEngine {
         if (subscription !== null) subscription.remove();
         resolve(ok);
       };
+      const guard = setTimeout(() => finish(true), 12000);
+      try {
+        if (this.ttsPlayer === null) {
+          this.ttsPlayer = createAudioPlayer({ uri: audioUri });
+        } else {
+          this.ttsPlayer.pause();
+          this.ttsPlayer.replace({ uri: audioUri });
+        }
+        const player = this.ttsPlayer;
+        player.playbackRate = rate;
+        subscription = player.addListener('playbackStatusUpdate', (status) => {
+          if (token !== this.sessionToken) {
+            finish(false);
+            return;
+          }
+          if (status.didJustFinish) finish(true);
+        });
+        player.play();
+      } catch {
+        finish(false);
+      }
+    });
+  }
+
+  /** 播放一句远程 TTS 音频并做 35ms 高频时钟插值词级高亮；播完 resolve(true)，中断 false */
+  private playRemoteSentence(
+    token: number,
+    cueIndex: number,
+    text: string,
+    audioUri: string,
+    startRatio = 0
+  ): Promise<boolean> {
+    return new Promise<boolean>((resolve) => {
+      const spans = tokenizeWithSpans(text);
+      let settled = false;
+      let subscription: { remove: () => void } | null = null;
+      let syncTicker: ReturnType<typeof setInterval> | null = null;
+      let seekDone = startRatio <= 0;
+
+      const effectiveRate =
+        this.prefs.ai.ttsStyle === 'clear_no_liaison'
+          ? Math.max(0.6, this.prefs.rate * 0.92)
+          : this.prefs.rate;
+
+      const key = this.ttsCacheKey(text);
+      const cueObj = this.episode?.cues[cueIndex];
+      const persistedAligned =
+        Array.isArray(cueObj?.wordTokens) &&
+        cueObj.wordTokens.length === spans.length &&
+        cueObj.wordTokens.some((t) => typeof t.endMs === 'number' && t.endMs > (t.startMs ?? 0))
+          ? cueObj.wordTokens.map((t) => ({ startMs: t.startMs ?? 0, endMs: t.endMs ?? 0 }))
+          : null;
+      const preCalibrated = this.calibratedTimelines.get(key) ?? persistedAligned;
+
+      let durationMs = 0;
+      let timeline: Array<{ startMs: number; endMs: number }> = preCalibrated ?? [];
+      let anchorAudioMs = 0;
+      let anchorWallMs = Date.now();
+      let lastEmittedToken = -1;
+
+      const finish = (ok: boolean): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(guard);
+        if (syncTicker !== null) {
+          clearInterval(syncTicker);
+          syncTicker = null;
+        }
+        if (subscription !== null) subscription.remove();
+        resolve(ok);
+      };
 
       const guard = setTimeout(() => finish(true), 90000);
 
+      const updateHighlightAt = (posMs: number) => {
+        if (timeline.length === 0 || token !== this.sessionToken) return;
+        // 轻微 +35ms 渲染补偿，避免视觉滞后于声音
+        const probeMs = posMs + 35;
+        let idx = timeline.length - 1;
+        for (let i = 0; i < timeline.length; i += 1) {
+          if (probeMs < timeline[i].endMs) {
+            idx = i;
+            break;
+          }
+        }
+        if (lastEmittedToken >= 0 && idx > lastEmittedToken + 1) {
+          idx = lastEmittedToken + 1;
+        }
+        if (idx !== lastEmittedToken || this.snapshot.activeCueIndex !== cueIndex) {
+          lastEmittedToken = idx;
+          this.emit({ activeCueIndex: cueIndex, activeTokenIndex: idx });
+        }
+      };
+
       try {
         if (this.ttsPlayer === null) {
-          this.ttsPlayer = createAudioPlayer({ uri: file.uri });
+          this.ttsPlayer = createAudioPlayer({ uri: audioUri });
         } else {
           this.ttsPlayer.pause();
-          this.ttsPlayer.replace({ uri: file.uri });
+          this.ttsPlayer.replace({ uri: audioUri });
         }
         const player = this.ttsPlayer;
-        player.playbackRate = this.prefs.rate;
+        player.playbackRate = effectiveRate;
+
+        // 35ms 高频插值定时器：不依赖慢速 playbackStatusUpdate，实时紧贴音频播放进度
+        syncTicker = setInterval(() => {
+          if (settled || token !== this.sessionToken) {
+            if (syncTicker !== null) {
+              clearInterval(syncTicker);
+              syncTicker = null;
+            }
+            return;
+          }
+          const rawDur = typeof player.duration === 'number' && player.duration > 0 ? player.duration * 1000 : 0;
+          if (rawDur > 0 && rawDur !== durationMs) {
+            durationMs = rawDur;
+            if (!preCalibrated) {
+              timeline = this.buildWeightedWordTimeline(spans, durationMs);
+            }
+            if (!seekDone) {
+              seekDone = true;
+              const target = Math.min(Math.max(0, durationMs - 80), startRatio * durationMs);
+              anchorAudioMs = target;
+              anchorWallMs = Date.now();
+              void player.seekTo(target / 1000).catch(() => undefined);
+              return;
+            }
+          }
+          const liveMs =
+            typeof player.currentTime === 'number' && Number.isFinite(player.currentTime)
+              ? player.currentTime * 1000
+              : 0;
+          if (Math.abs(liveMs - anchorAudioMs) > 25) {
+            anchorAudioMs = liveMs;
+            anchorWallMs = Date.now();
+          }
+          const interpolatedMs =
+            anchorAudioMs + Math.min(240, (Date.now() - anchorWallMs) * effectiveRate);
+          if (durationMs > 0) {
+            updateHighlightAt(Math.min(durationMs, interpolatedMs));
+          }
+        }, 35);
+
         subscription = player.addListener('playbackStatusUpdate', (status) => {
           if (token !== this.sessionToken) {
             finish(false);
@@ -621,28 +1041,25 @@ export class MiraaStudioEngine {
             finish(true);
             return;
           }
-          const durationMs = status.duration > 0 ? status.duration * 1000 : 0;
-          const positionMs = status.currentTime * 1000;
+          const nextDur = status.duration > 0 ? status.duration * 1000 : 0;
+          if (nextDur > 0 && nextDur !== durationMs) {
+            durationMs = nextDur;
+            if (!preCalibrated) {
+              timeline = this.buildWeightedWordTimeline(spans, durationMs);
+            }
+          }
           if (!seekDone && durationMs > 0) {
             seekDone = true;
             const target = Math.min(Math.max(0, durationMs - 80), startRatio * durationMs);
+            anchorAudioMs = target;
+            anchorWallMs = Date.now();
             void player.seekTo(target / 1000).catch(() => undefined);
-            return; // 等下一次 status 再做高亮
+            return;
           }
+          anchorAudioMs = status.currentTime * 1000;
+          anchorWallMs = Date.now();
           if (durationMs > 0) {
-            const timed = estimateWordTimings(spans, 0, durationMs);
-            let tokenIndex = -1;
-            for (let i = 0; i < timed.length; i += 1) {
-              const start = timed[i].startMs ?? 0;
-              const end = timed[i].endMs ?? 0;
-              if (positionMs >= start && positionMs < end) {
-                tokenIndex = i;
-                break;
-              }
-            }
-            if (tokenIndex !== this.snapshot.activeTokenIndex || this.snapshot.activeCueIndex !== cueIndex) {
-              this.emit({ activeCueIndex: cueIndex, activeTokenIndex: tokenIndex });
-            }
+            updateHighlightAt(anchorAudioMs);
           }
         });
         player.play();
@@ -658,12 +1075,17 @@ export class MiraaStudioEngine {
     if (ep === null) return false;
     const cue = ep.cues[cueIndex];
     if (cue === undefined) return false;
+    if (this.prefs.ai.ttsStyle === 'word_by_word') {
+      const spans = tokenizeWithSpans(cue.enText);
+      const startIdx = Math.max(0, Math.min(spans.length - 1, Math.floor(startRatio * spans.length)));
+      return this.playCueWordByWord(token, cueIndex, spans, startIdx, true);
+    }
     try {
       this.emit({ ttsPreparing: true, activeCueIndex: cueIndex, activeTokenIndex: -1 });
-      await this.ensureSentenceFile(cue.enText);
+      const audioUri = await this.ensureSentenceAudioUri(cue.enText);
       if (token !== this.sessionToken) return false;
       this.emit({ ttsPreparing: false });
-      return await this.playRemoteSentence(token, cueIndex, cue.enText, startRatio);
+      return await this.playRemoteSentence(token, cueIndex, cue.enText, audioUri, startRatio);
     } catch (error: unknown) {
       console.warn('[ext-miraa-studio] 远程 TTS 不可用，自动无感降级本地免费 TTS：', error);
       if (token === this.sessionToken) {
@@ -676,24 +1098,37 @@ export class MiraaStudioEngine {
 
   private async runRemoteTts(token: number, startCue: number, startRatio = 0): Promise<void> {
     const ep = this.episode;
-    if (ep === null) return;
-    for (let i = startCue; i < ep.cues.length; i += 1) {
-      if (token !== this.sessionToken) return;
+    if (ep === null || ep.cues.length === 0) return;
+    let i = Math.max(0, Math.min(startCue, ep.cues.length - 1));
+    let nextRatio = startRatio;
+    while (token === this.sessionToken && i < ep.cues.length) {
       const cue = ep.cues[i];
       // 流水线：播当前句的同时预取下一句，句间零等待
       const next = ep.cues[i + 1];
-      if (next !== undefined && this.ttsDriver === 'remote') {
-        void this.ensureSentenceFile(next.enText).catch(() => undefined);
+      if (next !== undefined && this.ttsDriver === 'remote' && this.loopMode !== 'single') {
+        void this.ensureSentenceAudioUri(next.enText).catch(() => undefined);
       }
-      const ok = await this.playRemoteCue(token, i, i === startCue ? startRatio : 0);
+      const ok = await this.playRemoteCue(token, i, nextRatio);
+      nextRatio = 0;
       if (token !== this.sessionToken) return;
       if (!ok) {
-        // 若云端 TTS 不支持或网络失败，无缝切换到 Expo Go 原生系统离线 TTS 继续播放，绝不报错中断！
+        // 若云端 TTS 不支持或网络失败，无缝切换到系统离线 TTS 继续播放，绝不报错中断
         if (this.ttsDriver === 'system') {
           await this.runSystemTts(token, i, 0);
         }
         return;
       }
+      if (this.loopMode === 'single') {
+        continue;
+      }
+      if (i + 1 >= ep.cues.length) {
+        if (this.loopMode === 'all') {
+          i = 0;
+          continue;
+        }
+        break;
+      }
+      i += 1;
     }
     if (token === this.sessionToken) {
       this.emit({ status: 'finished', activeTokenIndex: -1 });

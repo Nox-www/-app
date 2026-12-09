@@ -20,6 +20,9 @@ export type PlaybackSourceKind = 'media' | 'tts';
 /** TTS 驱动：系统离线 expo-speech / OpenAI 兼容流式 TTS 接口（逐句流水线） */
 export type TtsDriverKind = 'system' | 'remote';
 
+/** TTS 朗读风格：自然连读 / 清晰不连读 / 逐词精听 */
+export type TtsReadingStyle = 'natural' | 'clear_no_liaison' | 'word_by_word';
+
 /** OpenAI 兼容 API 配置（多模态 OCR + 流式 TTS），存 plugin_kv */
 export interface AiApiConfig {
   /** 兼容 OpenAI 的 Base URL，如 https://dashscope.aliyuncs.com/compatible-mode/v1 */
@@ -31,6 +34,8 @@ export interface AiApiConfig {
   ttsModel: string;
   /** TTS 音色，如 alloy / Cherry */
   ttsVoice: string;
+  /** TTS 朗读风格：natural(自然连读) / clear_no_liaison(清晰不连读) / word_by_word(逐词精听) */
+  ttsStyle?: TtsReadingStyle;
   /** 无原声时是否优先走远程 TTS（false 则用系统离线 TTS） */
   remoteTtsEnabled: boolean;
 }
@@ -53,6 +58,7 @@ export const DEFAULT_AI_CONFIG: AiApiConfig = {
   ocrModel: 'qwen-vl-max',
   ttsModel: 'gpt-4o-mini-tts',
   ttsVoice: 'alloy',
+  ttsStyle: 'natural',
   remoteTtsEnabled: false,
 };
 

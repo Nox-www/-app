@@ -247,7 +247,7 @@ export class AiClient {
 
   /** 纯文本对话 */
   public async chat(messages: AiChatMessage[], options: AiChatOptions = {}): Promise<string> {
-    const apiKey = this.config.apiKey.trim();
+    const apiKey = this.config.apiKey.replace(/[\s\u200B-\u200D\uFEFF]/g, '');
     const model = (options.model ?? this.config.model).trim();
     const baseUrl = this.config.baseUrl.trim();
 
@@ -287,6 +287,10 @@ export class AiClient {
       messages,
       stream: false,
     };
+    // 通义千问 Qwen3 / QwQ 思考模型在非流式调用下需显式关闭 enable_thinking，避免 DashScope 返回 400
+    if (/dashscope/i.test(baseUrl) && /^(qwen3|qwq)/i.test(model)) {
+      body.enable_thinking = false;
+    }
     const temperature = options.temperature ?? this.config.temperature;
     if (typeof temperature === 'number' && Number.isFinite(temperature)) {
       body.temperature = temperature;

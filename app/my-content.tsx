@@ -9,11 +9,13 @@
  *   - 第三组：我的收藏（记录收藏的 AI 妙记、例句卡等）
  */
 
-import React, { useCallback, useState } from 'react';
+import React, { useCallback, useMemo, useRef, useState } from 'react';
 import {
   Alert,
   FlatList,
   Modal,
+  PanResponder,
+  Platform,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -21,6 +23,12 @@ import {
   TextInput,
   View,
 } from 'react-native';
+import Animated, {
+  Easing,
+  useAnimatedStyle,
+  useSharedValue,
+  withTiming,
+} from 'react-native-reanimated';
 import { useFocusEffect, useRouter } from 'expo-router';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
@@ -28,6 +36,7 @@ import { audioService } from '@core/audio/AudioService';
 import { LineIcon } from '@core/components/LineIcon';
 import type { ExtraScheduledWord, FavoriteSnippet, Word } from '@core/contracts/types';
 import {
+  getOrCreateWordProgress,
   getWordsByIds,
   listAllWordProgress,
   listExtraWordsWithWordByDate,
@@ -35,10 +44,12 @@ import {
   listWordBooks,
   removeExtraWord,
   tomorrowKey,
+  upsertWordProgress,
 } from '@core/database/repositories';
 import { useAppStore, useAppTheme } from '@core/state/appStore';
 import { useUserContentStore } from '@core/state/userContentStore';
-import { fontSize, radius, spacing } from '@core/theme/theme';
+import { fontSize, radius, spacing, type AppTheme } from '@core/theme/theme';
+import { hapticSelection, hapticSuccess } from '@core/ui';
 import { formatConciseMeaningLine } from '@core/utils/conciseMeaning';
 
 type DrawerKind =
@@ -53,6 +64,124 @@ type DrawerKind =
 interface ExtraWordItem {
   extra: ExtraScheduledWord;
   word: Word | null;
+}
+
+/** 「生词」与「熟知词」专用的左滑移出行（移出后恢复为普通词，保留原不熟度） */
+function SwipeableVocabWordRow({
+  word,
+  theme,
+  canSwipeRemove,
+  onPress,
+  onLongPress,
+  onRemove,
+  onSwipeActive,
+}: {
+  word: Word;
+  theme: AppTheme;
+  canSwipeRemove: boolean;
+  onPress: () => void;
+  onLongPress: () => void;
+  onRemove: () => void;
+  onSwipeActive?: (closeSelf: () => void) => void;
+}) {
+  const translateX = useSharedValue(0);
+  const offsetRef = useRef(0);
+  const startRef = useRef(0);
+  const [swipingLeft, setSwipingLeft] = useState(false);
+
+  const closeSelf = useCallback(() => {
+    offsetRef.current = 0;
+    translateX.value = withTiming(0, { duration: 170, easing: Easing.out(Easing.cubic) });
+    setSwipingLeft(false);
+  }, [translateX]);
+
+  const panResponder = useMemo(
+    () =>
+      PanResponder.create({
+        onStartShouldSetPanResponder: () => false,
+        onMoveShouldSetPanResponder: (_evt, gs) =>
+          canSwipeRemove && Math.abs(gs.dx) > 7 && Math.abs(gs.dx) > Math.abs(gs.dy) * 1.25,
+        onPanResponderGrant: () => {
+          startRef.current = offsetRef.current;
+          onSwipeActive?.(closeSelf);
+        },
+        onPanResponderMove: (_evt, gs) => {
+          const next = Math.max(-104, Math.min(0, startRef.current + gs.dx));
+          offsetRef.current = next;
+          translateX.value = next;
+          setSwipingLeft(next < -2);
+        },
+        onPanResponderRelease: () => {
+          if (offsetRef.current < -38) {
+            offsetRef.current = -82;
+            translateX.value = withTiming(-82, { duration: 160, easing: Easing.out(Easing.cubic) });
+            setSwipingLeft(true);
+          } else {
+            closeSelf();
+          }
+        },
+        onPanResponderTerminate: () => closeSelf(),
+      }),
+    [canSwipeRemove, closeSelf, onSwipeActive, translateX]
+  );
+
+  const cardStyle = useAnimatedStyle(() => ({
+    transform: [{ translateX: translateX.value }],
+  }));
+
+  const webDrag =
+    Platform.OS === 'web' && canSwipeRemove
+      ? ({ userSelect: 'none', touchAction: 'pan-y' } as any)
+      : undefined;
+
+  return (
+    <View
+      style={[
+        styles.swipeWrap,
+        {
+          backgroundColor: swipingLeft ? theme.semantic.pink.bg : 'transparent',
+        },
+      ]}
+    >
+      {canSwipeRemove && swipingLeft && (
+        <Pressable
+          style={[styles.swipeRemoveBtn, { backgroundColor: theme.semantic.pink.bg }]}
+          onPress={() => {
+            closeSelf();
+            onRemove();
+          }}
+        >
+          <LineIcon name="log-out" size={15} color={theme.semantic.pink.fg} />
+          <Text style={{ color: theme.semantic.pink.fg, fontSize: 12, fontWeight: '700' }}>
+            移出
+          </Text>
+        </Pressable>
+      )}
+      <Animated.View {...(canSwipeRemove ? panResponder.panHandlers : {})} style={[cardStyle, webDrag]}>
+        <Pressable
+          style={[
+            styles.wordItem,
+            { backgroundColor: theme.card, borderColor: theme.cardBorder, marginBottom: 0 },
+          ]}
+          onPress={() => {
+            if (swipingLeft) {
+              closeSelf();
+              return;
+            }
+            onPress();
+          }}
+          onLongPress={onLongPress}
+        >
+          <Text style={{ color: theme.textPrimary, fontSize: 16, fontWeight: '600' }}>
+            {word.spelling}
+          </Text>
+          <Text style={{ color: theme.textSecondary, fontSize: 13, marginTop: 4 }}>
+            {formatConciseMeaningLine(word.meanings)}
+          </Text>
+        </Pressable>
+      </Animated.View>
+    </View>
+  );
 }
 
 export default function MyContentScreen() {
@@ -75,6 +204,14 @@ export default function MyContentScreen() {
 
   const [drawerKind, setDrawerKind] = useState<DrawerKind>(null);
   const [drawerWords, setDrawerWords] = useState<Word[]>([]);
+  const activeDrawerSwipeCloseRef = useRef<(() => void) | null>(null);
+
+  const handleDrawerSwipeActive = useCallback((closeFn: () => void) => {
+    if (activeDrawerSwipeCloseRef.current && activeDrawerSwipeCloseRef.current !== closeFn) {
+      activeDrawerSwipeCloseRef.current();
+    }
+    activeDrawerSwipeCloseRef.current = closeFn;
+  }, []);
 
   const loadTomorrowExtras = useCallback(async () => {
     const items = await listExtraWordsWithWordByDate(tomorrowKey());
@@ -124,6 +261,32 @@ export default function MyContentScreen() {
     }
   }, [loadTomorrowExtras, settings.activeBookId]);
 
+  /** 从「生词」或「熟知词」移出并恢复为普通词（严格保留原 unfamiliarCount 不熟度） */
+  const handleRemoveFromDrawer = useCallback(
+    async (word: Word) => {
+      if (drawerKind !== 'notebook' && drawerKind !== 'mastered') return;
+      hapticSuccess();
+      const curr = await getOrCreateWordProgress(word.id);
+      if (drawerKind === 'notebook') {
+        await upsertWordProgress({
+          ...curr,
+          inVocabNotebook: false,
+          colorTag: curr.colorTag === 'unfamiliar_red' ? 'unlearned' : curr.colorTag,
+          unfamiliarCount: curr.unfamiliarCount,
+        });
+      } else {
+        await upsertWordProgress({
+          ...curr,
+          colorTag: 'unlearned',
+          unfamiliarCount: curr.unfamiliarCount,
+        });
+      }
+      setDrawerWords((prev) => prev.filter((w) => w.id !== word.id));
+      await loadStats();
+    },
+    [drawerKind, loadStats]
+  );
+
   useFocusEffect(
     useCallback(() => {
       void loadStats();
@@ -163,7 +326,7 @@ export default function MyContentScreen() {
     learned: `本书已学 (${bookLearnedIds.length} 词)`,
     pending: `本书待学 (${bookPendingIds.length} 词)`,
     extra_tomorrow: `明日额外单词 (${tomorrowExtras.length} 词)`,
-    notebook: `生词本 (${notebookIds.length} 词)`,
+    notebook: `生词 (${notebookIds.length} 词)`,
     mastered: `熟知词 (${masteredIds.length} 词)`,
     favorites: `我的收藏 (${favorites.length} 条)`,
   };
@@ -182,7 +345,7 @@ export default function MyContentScreen() {
         >
           <LineIcon name="chevron-left" size={22} color={theme.textPrimary} />
         </Pressable>
-        <Text style={[styles.headerTitle, { color: theme.textPrimary }]}>生词本</Text>
+        <Text style={[styles.headerTitle, { color: theme.textPrimary }]}>词本</Text>
         <Pressable
           hitSlop={8}
           style={{
@@ -298,7 +461,7 @@ export default function MyContentScreen() {
             onPress={() => void openWordDrawer('notebook', notebookIds)}
           >
             <View style={styles.rowLeft}>
-              <LineIcon name="star" size={18} color={theme.swipeStar} />
+              <LineIcon name="star" size={18} filled color={theme.swipeStar} />
               <Text style={[styles.rowTitle, { color: theme.textPrimary }]}>生词</Text>
             </View>
             <View style={styles.rowRight}>
@@ -523,13 +686,22 @@ export default function MyContentScreen() {
               data={drawerWords}
               keyExtractor={(item) => item.id}
               contentContainerStyle={styles.drawerList}
+              ListHeaderComponent={
+                drawerKind === 'notebook' || drawerKind === 'mastered' ? (
+                  <Text style={{ color: theme.textTertiary, fontSize: 12, marginBottom: 10 }}>
+                    向左滑动单词可移出并恢复为普通词（保留原不熟度）
+                  </Text>
+                ) : undefined
+              }
               renderItem={({ item }) => (
-                <Pressable
-                  style={[
-                    styles.wordItem,
-                    { backgroundColor: theme.card, borderColor: theme.cardBorder },
-                  ]}
-                  onPress={() => void audioService.speakWord(item.spelling, settings.accent)}
+                <SwipeableVocabWordRow
+                  word={item}
+                  theme={theme}
+                  canSwipeRemove={drawerKind === 'notebook' || drawerKind === 'mastered'}
+                  onPress={() => {
+                    hapticSelection();
+                    void audioService.speakWord(item.spelling, settings.accent);
+                  }}
                   onLongPress={() => {
                     setDrawerKind(null);
                     router.push({
@@ -537,14 +709,9 @@ export default function MyContentScreen() {
                       params: { route: 'dictionary', word: item.spelling },
                     });
                   }}
-                >
-                  <Text style={{ color: theme.textPrimary, fontSize: 16, fontWeight: '600' }}>
-                    {item.spelling}
-                  </Text>
-                  <Text style={{ color: theme.textSecondary, fontSize: 13, marginTop: 4 }}>
-                    {formatConciseMeaningLine(item.meanings)}
-                  </Text>
-                </Pressable>
+                  onRemove={() => void handleRemoveFromDrawer(item)}
+                  onSwipeActive={handleDrawerSwipeActive}
+                />
               )}
               ListEmptyComponent={
                 <Text style={[styles.emptyHint, { color: theme.textSecondary }]}>暂无单词记录</Text>
@@ -690,6 +857,22 @@ const styles = StyleSheet.create({
     borderRadius: radius.pill,
     alignItems: 'center',
     justifyContent: 'center',
+  },
+  swipeWrap: {
+    borderRadius: radius.md,
+    overflow: 'hidden',
+    position: 'relative',
+  },
+  swipeRemoveBtn: {
+    position: 'absolute',
+    top: 0,
+    right: 0,
+    bottom: 0,
+    width: 82,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 4,
   },
   wordItem: {
     padding: 14,

@@ -12,6 +12,7 @@ export interface UnifiedAiWordLookupResult {
   wordId: string;
   spelling: string;
   targetLevel: string;
+  detailedMeanings?: Array<{ pos: string; zh: string }>; // 📖 完整多词性详细释义（含常见引申义/熟词僻义）
   coreNuance: string;          // 🎯 核心神韵：一句话大白话讲透这个词的画面感与地道语感
   aiMnemonic: string;          // 💡 一秒妙记：词根词缀拆解 + 谐音/联想画面助记
   collocations: Array<{ en: string; zh: string }>; // 🔗 2~3个高频真题/地道搭配
@@ -60,8 +61,9 @@ export function buildWordLookupSkillPrompts(
 
   const systemPrompt = [
     '你是一位精通认知记忆学与二语习得「i+1 可理解性输入」理论的顶级英语词汇教练。',
-    '无论用户查询哪个单词，你必须严格按照统一的 5 维助记模板输出纯 JSON（不要输出 markdown 代码块包裹符）：',
+    '无论用户查询哪个单词，你必须严格按照统一的 6 维助记模板输出纯 JSON（不要输出 markdown 代码块包裹符）：',
     '{',
+    '  "detailedMeanings": [{ "pos": "词性如 v. / n. / adj.", "zh": "该词性下的详尽中文释义（含常用引申义、语境义或熟词僻义）" }],',
     '  "coreNuance": "用一句生动大白话点透该词的本质画面感/地道语感（35字以内）",',
     '  "aiMnemonic": "词根词缀拆解 + 趣味谐音或联想记忆钩子，好记不生硬",',
     '  "collocations": [{ "en": "高频短语搭配", "zh": "精准释义" }],',

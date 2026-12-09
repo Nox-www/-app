@@ -10,7 +10,7 @@
  */
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { PanResponder, Platform, Pressable, StyleSheet, Text, View } from 'react-native';
+import { Alert, PanResponder, Platform, Pressable, StyleSheet, Text, View } from 'react-native';
 import Animated, {
   Easing,
   FadeIn,
@@ -45,6 +45,9 @@ export interface TantanWordRowProps {
   theme: AppTheme;
   fontScale: FontScaleMode;
   onRevealOnly: (wordId: string) => void;
+  /** 仅播放单词发音，不揭开遮罩、不增加不熟悉度 */
+  onPlayOnly: (word: Word) => void;
+  /** 仅当英文与中文同时显现时，点击卡片空白处增加不熟悉度 */
   onWordTap: (word: Word) => void;
   onLongPress: (word: Word) => void;
   onIncrementUnfamiliar: (word: Word) => void;
@@ -58,7 +61,7 @@ export interface TantanWordRowProps {
 }
 
 const CIRCLED_NUMS = ['', '①', '②', '③', '④', '⑤', '⑥', '⑦', '⑧', '⑨', '⑩'] as const;
-const ROW_HEIGHT = 60;
+const ROW_HEIGHT = 66;
 const ROW_MARGIN_BOTTOM = 8;
 const RIGHT_SNAP_WIDTH = 186;
 const LEFT_SNAP_WIDTH = 86;
@@ -74,10 +77,12 @@ export const TantanWordRow = React.memo(function TantanWordRow({
   progress,
   displayMode,
   isRevealed,
+  accent,
   customMeaning,
   theme,
   fontScale,
   onRevealOnly,
+  onPlayOnly,
   onWordTap,
   onLongPress,
   onIncrementUnfamiliar,
@@ -87,11 +92,23 @@ export const TantanWordRow = React.memo(function TantanWordRow({
   onMasterAndDismiss,
   onSwipeActive,
 }: TantanWordRowProps) {
+  const [rowWidth, setRowWidth] = useState(340);
   const rowWidthRef = useRef(340);
   const currentOffsetRef = useRef(0);
   const startOffsetRef = useRef(0);
+  const rawRightPullRef = useRef(0);
+  const lastSwipeEndAtRef = useRef(0);
+  const didDragRef = useRef(false);
+  const crossedEditMarkerRef = useRef(false);
   const crossedThirdRef = useRef(false);
   const dismissingRef = useRef(false);
+
+  // 三个按钮宽度按卡片宽度自适应（手机端约占卡片 49.5%，大屏上限 92px/键，保证不同设备比例一致）
+  const actionBtnWidth = Math.round(Math.min(92, Math.max(58, rowWidth * 0.165)));
+  const rightActionsWidth = actionBtnWidth * 3;
+  const editRightEdge = actionBtnWidth * 2;
+  const rightMetricsRef = useRef({ actionsW: rightActionsWidth, editEnd: editRightEdge });
+  rightMetricsRef.current = { actionsW: rightActionsWidth, editEnd: editRightEdge };
 
   const translateX = useSharedValue(0);
   const rowHeightSV = useSharedValue(ROW_HEIGHT);
@@ -99,7 +116,6 @@ export const TantanWordRow = React.memo(function TantanWordRow({
   const rowOpacitySV = useSharedValue(1);
 
   const [swipeDir, setSwipeDir] = useState<'none' | 'right' | 'left'>('none');
-  const [deepRightUnfamiliar, setDeepRightUnfamiliar] = useState(false);
 
   const unfamiliarCount =
     typeof progress?.unfamiliarCount === 'number' ? progress.unfamiliarCount : 0;
@@ -109,11 +125,22 @@ export const TantanWordRow = React.memo(function TantanWordRow({
   const meaningText = formatConciseMeaningLine(word.meanings, customMeaning);
   const zhMasked = displayMode === 'mask_zh' && !isRevealed;
   const enMasked = displayMode === 'mask_en' && !isRevealed;
+  const bothVisible = !zhMasked && !enMasked;
+
+  const phoneticDisplay = useMemo(() => {
+    const raw =
+      accent === 'uk'
+        ? word.phoneticUk ?? word.phoneticUs
+        : word.phoneticUs ?? word.phoneticUk;
+    if (!raw || !raw.trim()) return '';
+    const trimmed = raw.trim();
+    const wrapped = trimmed.startsWith('/') ? trimmed : `/${trimmed}/`;
+    return `${accent === 'uk' ? '英' : '美'} ${wrapped}`;
+  }, [accent, word.phoneticUk, word.phoneticUs]);
 
   const resetVisualDir = useCallback(() => {
     currentOffsetRef.current = 0;
     setSwipeDir('none');
-    setDeepRightUnfamiliar(false);
   }, []);
 
   const closeSwipe = useCallback(() => {
@@ -132,8 +159,8 @@ export const TantanWordRow = React.memo(function TantanWordRow({
     onSwipeActive?.(word.id, closeSwipe);
   }, [closeSwipe, onSwipeActive, word.id]);
 
-  /** 左滑超过 1/3 或点击「熟」按钮：整张卡片向左滑出列表，随后折叠高度并通知父列表重排 */
-  const triggerMasterSlideOut = useCallback(() => {
+  /** 左滑超过 1/3 或点击「熟」按钮：弹窗二次确认，确认后滑出列表并全局从所有词本计划移除 */
+  const executeMasterSlideOut = useCallback(() => {
     if (dismissingRef.current) return;
     dismissingRef.current = true;
     hapticSuccess();
@@ -157,23 +184,43 @@ export const TantanWordRow = React.memo(function TantanWordRow({
     );
   }, [onMasterAndDismiss, rowHeightSV, rowMarginSV, rowOpacitySV, translateX, word]);
 
-  const triggerUnfamiliarAndReturn = useCallback(() => {
-    hapticWarning();
-    onIncrementUnfamiliar(word);
-    closeSwipe();
-  }, [closeSwipe, onIncrementUnfamiliar, word]);
+  const triggerMasterSlideOut = useCallback(() => {
+    if (dismissingRef.current) return;
+    const msg = `是否确定移除「${word.spelling}」？移除后其他词本计划均不出现。`;
+    if (Platform.OS === 'web' && typeof window !== 'undefined') {
+      if (window.confirm(msg)) {
+        executeMasterSlideOut();
+      } else {
+        closeSwipe();
+      }
+      return;
+    }
+    Alert.alert('确认移除单词', msg, [
+      {
+        text: '取消',
+        style: 'cancel',
+        onPress: () => closeSwipe(),
+      },
+      {
+        text: '确定移除',
+        style: 'destructive',
+        onPress: () => executeMasterSlideOut(),
+      },
+    ]);
+  }, [closeSwipe, executeMasterSlideOut, word.spelling]);
+
+  // 保留 prop 兼容，不再在右滑深拉时自动标不熟
+  void onIncrementUnfamiliar;
 
   // 用 ref 保持最新回调，避免 PanResponder 频繁重建
   const callbacksRef = useRef({
     notifySwipeActive,
     triggerMasterSlideOut,
-    triggerUnfamiliarAndReturn,
     closeSwipe,
   });
   callbacksRef.current = {
     notifySwipeActive,
     triggerMasterSlideOut,
-    triggerUnfamiliarAndReturn,
     closeSwipe,
   };
 
@@ -196,56 +243,90 @@ export const TantanWordRow = React.memo(function TantanWordRow({
         onPanResponderTerminationRequest: () => false,
         onPanResponderGrant: () => {
           startOffsetRef.current = currentOffsetRef.current;
+          rawRightPullRef.current = currentOffsetRef.current;
+          didDragRef.current = false;
+          crossedEditMarkerRef.current =
+            currentOffsetRef.current >= rightMetricsRef.current.editEnd;
           crossedThirdRef.current = false;
           callbacksRef.current.notifySwipeActive();
         },
         onPanResponderMove: (_evt, gs) => {
+          if (Math.abs(gs.dx) > 6) {
+            didDragRef.current = true;
+            lastSwipeEndAtRef.current = Date.now();
+          }
           const width = Math.max(200, rowWidthRef.current);
-          const third = width / 3;
-          const next = Math.max(
-            -width * 0.72,
-            Math.min(width * 0.68, startOffsetRef.current + gs.dx)
-          );
+          const leftThird = width / 3;
+          const { actionsW, editEnd } = rightMetricsRef.current;
+          const rawNext = startOffsetRef.current + gs.dx;
+          rawRightPullRef.current = rawNext;
+
+          let next: number;
+          if (rawNext > actionsW) {
+            // 右滑超出三个按钮区：纯阻尼橡皮筋墙（0.18× 位移，最多再拉出 24px），绝不触发深拉不熟
+            const extra = rawNext - actionsW;
+            next = Math.min(actionsW + 24, actionsW + extra * 0.18);
+          } else if (rawNext > 0) {
+            next = rawNext;
+          } else {
+            next = Math.max(-width * 0.72, rawNext);
+          }
+
           currentOffsetRef.current = next;
           translateX.value = next;
 
           const dir: 'none' | 'right' | 'left' =
             next > 2 ? 'right' : next < -2 ? 'left' : 'none';
-          const isOverThird = Math.abs(next) >= third;
-          if (isOverThird && !crossedThirdRef.current) {
+
+          // 右滑越过「编辑」右边界时触发轻震动刻度，提示松手即悬停展开三按钮
+          const pastEdit = rawNext >= editEnd;
+          if (pastEdit && !crossedEditMarkerRef.current) {
+            crossedEditMarkerRef.current = true;
+            hapticSelection();
+          } else if (!pastEdit && crossedEditMarkerRef.current) {
+            crossedEditMarkerRef.current = false;
+          }
+
+          const isOverLeftThird = next <= -leftThird;
+          if (isOverLeftThird && !crossedThirdRef.current) {
             crossedThirdRef.current = true;
             hapticSelection();
-          } else if (!isOverThird && crossedThirdRef.current) {
+          } else if (!isOverLeftThird && crossedThirdRef.current) {
             crossedThirdRef.current = false;
           }
           setSwipeDir((prev) => (prev === dir ? prev : dir));
-          setDeepRightUnfamiliar((prev) => (prev === (next >= third) ? prev : next >= third));
         },
-        onPanResponderRelease: () => {
+        onPanResponderRelease: (_evt, gs) => {
+          if (didDragRef.current || Math.abs(gs.dx) > 6) {
+            // 记录拖拽结束时间戳，屏蔽浏览器 mouseup 后自动派发的合成 click 误触发 closeSwipe
+            lastSwipeEndAtRef.current = Date.now();
+          }
           const width = Math.max(200, rowWidthRef.current);
-          const third = width / 3;
+          const leftThird = width / 3;
+          const { actionsW, editEnd } = rightMetricsRef.current;
           const current = currentOffsetRef.current;
+          const rawRight = rawRightPullRef.current;
 
           // 向左滑动超过 1/3 -> 自动标「熟」并滑出列表重排
-          if (current <= -third) {
+          if (current <= -leftThird) {
             callbacksRef.current.triggerMasterSlideOut();
             return;
           }
-          // 向右滑动超过 1/3 -> 自动标「不熟 +1」并回弹
-          if (current >= third) {
-            callbacksRef.current.triggerUnfamiliarAndReturn();
+
+          // 若此前已悬停展开，向左回拖超过 24px 即丝滑收起
+          if (startOffsetRef.current > 0 && gs.dx < -24) {
+            callbacksRef.current.closeSwipe();
             return;
           }
 
-          // 未超过 1/3：轻滑停靠功能区，微滑回弹
-          if (current > 44) {
-            currentOffsetRef.current = RIGHT_SNAP_WIDTH;
-            translateX.value = withTiming(RIGHT_SNAP_WIDTH, {
-              duration: 170,
+          // 右滑越过「编辑」右边界（按比例精确对齐三按钮）-> 松手自动悬停展示「标记-1 | 编辑 | 生词」
+          if (rawRight >= editEnd) {
+            currentOffsetRef.current = actionsW;
+            translateX.value = withTiming(actionsW, {
+              duration: 180,
               easing: Easing.out(Easing.cubic),
             });
             setSwipeDir('right');
-            setDeepRightUnfamiliar(false);
           } else if (current < -40) {
             currentOffsetRef.current = -LEFT_SNAP_WIDTH;
             translateX.value = withTiming(-LEFT_SNAP_WIDTH, {
@@ -253,12 +334,12 @@ export const TantanWordRow = React.memo(function TantanWordRow({
               easing: Easing.out(Easing.cubic),
             });
             setSwipeDir('left');
-            setDeepRightUnfamiliar(false);
           } else {
             callbacksRef.current.closeSwipe();
           }
         },
         onPanResponderTerminate: () => {
+          lastSwipeEndAtRef.current = Date.now();
           callbacksRef.current.closeSwipe();
         },
       }),
@@ -279,9 +360,7 @@ export const TantanWordRow = React.memo(function TantanWordRow({
     swipeDir === 'left'
       ? theme.semantic.mintGreen.bg
       : swipeDir === 'right'
-        ? deepRightUnfamiliar
-          ? theme.semantic.pink.bg
-          : theme.swipeStar
+        ? theme.swipeStar
         : theme.card;
 
   const badgeText = formatUnfamiliarBadge(unfamiliarCount);
@@ -294,7 +373,10 @@ export const TantanWordRow = React.memo(function TantanWordRow({
     <Animated.View
       onLayout={(e) => {
         const w = e.nativeEvent.layout.width;
-        if (w > 120) rowWidthRef.current = w;
+        if (w > 120) {
+          rowWidthRef.current = w;
+          setRowWidth((prev) => (Math.abs(prev - w) > 2 ? w : prev));
+        }
       }}
       style={[
         styles.rowOuter,
@@ -308,47 +390,38 @@ export const TantanWordRow = React.memo(function TantanWordRow({
       {/* ================= 底层操作层（实色铺满，两边框之间 0 空白缝隙） ================= */}
       {swipeDir === 'right' && (
         <View style={styles.leftUnderlay}>
-          {deepRightUnfamiliar ? (
-            <View style={[styles.deepFeedbackStrip, { backgroundColor: theme.semantic.pink.bg }]}>
-              <LineIcon name="plus-circle" size={18} color={theme.semantic.pink.fg} />
-              <Text style={[styles.deepLabel, { color: theme.semantic.pink.fg }]}>
-                松手标为不熟 +1
-              </Text>
-            </View>
-          ) : (
-            <View style={styles.classicActionsRow}>
-              <Pressable
-                style={[styles.classicBtn, { backgroundColor: theme.swipeMinus }]}
-                onPress={() => {
-                  closeSwipe();
-                  onDecrementUnfamiliar(word);
-                }}
-              >
-                <LineIcon name="minus-circle" size={16} color="#FFFFFF" />
-                <Text style={styles.classicLabel}>标记-1</Text>
-              </Pressable>
-              <Pressable
-                style={[styles.classicBtn, { backgroundColor: theme.swipeEdit }]}
-                onPress={() => {
-                  closeSwipe();
-                  onEditMeaning(word);
-                }}
-              >
-                <LineIcon name="edit-3" size={16} color="#FFFFFF" />
-                <Text style={styles.classicLabel}>编辑</Text>
-              </Pressable>
-              <Pressable
-                style={[styles.classicBtn, { backgroundColor: theme.swipeStar }]}
-                onPress={() => {
-                  closeSwipe();
-                  onToggleNotebook(word);
-                }}
-              >
-                <LineIcon name="star" size={16} color="#FFFFFF" />
-                <Text style={styles.classicLabel}>{inNotebook ? '已生词' : '生词'}</Text>
-              </Pressable>
-            </View>
-          )}
+          <View style={styles.classicActionsRow}>
+            <Pressable
+              style={[styles.classicBtn, { width: actionBtnWidth, backgroundColor: theme.swipeMinus }]}
+              onPress={() => {
+                closeSwipe();
+                onDecrementUnfamiliar(word);
+              }}
+            >
+              <LineIcon name="minus-circle" size={16} color="#FFFFFF" />
+              <Text style={styles.classicLabel}>标记-1</Text>
+            </Pressable>
+            <Pressable
+              style={[styles.classicBtn, { width: actionBtnWidth, backgroundColor: theme.swipeEdit }]}
+              onPress={() => {
+                closeSwipe();
+                onEditMeaning(word);
+              }}
+            >
+              <LineIcon name="edit-3" size={16} color="#FFFFFF" />
+              <Text style={styles.classicLabel}>编辑</Text>
+            </Pressable>
+            <Pressable
+              style={[styles.classicBtn, { width: actionBtnWidth, backgroundColor: theme.swipeStar }]}
+              onPress={() => {
+                closeSwipe();
+                onToggleNotebook(word);
+              }}
+            >
+              <LineIcon name="star" size={16} filled={inNotebook} color="#FFFFFF" />
+              <Text style={styles.classicLabel}>{inNotebook ? '已生词' : '生词'}</Text>
+            </Pressable>
+          </View>
         </View>
       )}
 
@@ -385,100 +458,183 @@ export const TantanWordRow = React.memo(function TantanWordRow({
           ]}
         />
 
-        {/* 单词区：点击发音 + 增加不熟度 */}
+        {/* 卡片内容整体点击区：
+            - 有任意一侧被遮挡时：点击灰色遮挡块之外的任何区域 -> 只播放单词，不揭开遮罩，不加不熟悉度
+            - 单词和中文都显现时：点击单词本体之外的空白区域 -> 增加不熟悉度 */}
         <Pressable
-          style={styles.wordCol}
+          style={styles.cardBodyPressable}
           onPress={() => {
+            if (Date.now() - lastSwipeEndAtRef.current < 320) return;
             if (swipeDir !== 'none') {
               closeSwipe();
               return;
             }
-            if (enMasked) onRevealOnly(word.id);
-            else onWordTap(word);
+            if (bothVisible) {
+              onWordTap(word);
+            } else {
+              onPlayOnly(word);
+            }
           }}
           onLongPress={() => {
+            if (Date.now() - lastSwipeEndAtRef.current < 320) return;
             if (swipeDir !== 'none') closeSwipe();
             onLongPress(word);
           }}
           delayLongPress={280}
         >
-          {enMasked ? (
-            <View style={[styles.maskPill, { backgroundColor: theme.maskBlock }]}>
-              <Text
-                style={[
-                  styles.maskText,
-                  { color: theme.textSecondary, fontSize: scaleFont(13, fontScale) },
+          {/* 左侧单词列 */}
+          <View style={styles.wordCol}>
+            {enMasked ? (
+              <Pressable
+                style={({ pressed }) => [
+                  styles.maskPill,
+                  { backgroundColor: theme.maskBlock },
+                  pressed && { opacity: 0.78 },
                 ]}
+                onPress={(e) => {
+                  e?.stopPropagation?.();
+                  if (Date.now() - lastSwipeEndAtRef.current < 320) return;
+                  if (swipeDir !== 'none') {
+                    closeSwipe();
+                    return;
+                  }
+                  onRevealOnly(word.id);
+                }}
+                onLongPress={() => {
+                  if (Date.now() - lastSwipeEndAtRef.current < 320) return;
+                  if (swipeDir !== 'none') closeSwipe();
+                  onLongPress(word);
+                }}
+                delayLongPress={280}
               >
-                点击显示单词
-              </Text>
-            </View>
-          ) : (
-            <View style={styles.wordTitleRow}>
-              <Text
-                style={[
-                  styles.spelling,
-                  {
-                    color: theme.textPrimary,
-                    fontSize: scaleFont(19, fontScale),
-                  },
-                ]}
-                numberOfLines={1}
+                <Text
+                  style={[
+                    styles.maskText,
+                    { color: theme.textSecondary, fontSize: scaleFont(13, fontScale) },
+                  ]}
+                >
+                  点击显示单词
+                </Text>
+              </Pressable>
+            ) : (
+              <Pressable
+                style={({ pressed }) => [styles.wordTextHit, pressed && { opacity: 0.7 }]}
+                onPress={(e) => {
+                  e?.stopPropagation?.();
+                  if (Date.now() - lastSwipeEndAtRef.current < 320) return;
+                  if (swipeDir !== 'none') {
+                    closeSwipe();
+                    return;
+                  }
+                  // 点击单词本体：永远只播放发音，绝不揭开中文遮罩、不增加不熟悉度
+                  onPlayOnly(word);
+                }}
+                onLongPress={() => {
+                  if (Date.now() - lastSwipeEndAtRef.current < 320) return;
+                  if (swipeDir !== 'none') closeSwipe();
+                  onLongPress(word);
+                }}
+                delayLongPress={280}
               >
-                {word.spelling}
-              </Text>
-              {inNotebook ? (
-                <LineIcon name="star" size={12} color={theme.semantic.lemon.fg} />
-              ) : null}
-            </View>
-          )}
-        </Pressable>
+                <View style={styles.wordTitleRow}>
+                  <Text
+                    style={[
+                      styles.spelling,
+                      {
+                        color: theme.textPrimary,
+                        fontSize: scaleFont(
+                          word.spelling.length >= 16
+                            ? 13.5
+                            : word.spelling.length >= 13
+                              ? 15
+                              : word.spelling.length >= 10
+                                ? 16.5
+                                : 19,
+                          fontScale
+                        ),
+                      },
+                    ]}
+                    numberOfLines={1}
+                    adjustsFontSizeToFit
+                    minimumFontScale={0.62}
+                  >
+                    {word.spelling}
+                  </Text>
+                  {inNotebook ? (
+                    <LineIcon name="star" size={12} filled color={theme.semantic.lemon.fg} />
+                  ) : null}
+                </View>
+                {phoneticDisplay ? (
+                  <Text
+                    style={[
+                      styles.phoneticSub,
+                      {
+                        color: theme.textTertiary,
+                        fontSize: scaleFont(11, fontScale),
+                      },
+                    ]}
+                    numberOfLines={1}
+                  >
+                    {phoneticDisplay}
+                  </Text>
+                ) : null}
+              </Pressable>
+            )}
+          </View>
 
-        {/* 释义 / 遮罩区 */}
-        <Pressable
-          style={({ pressed }) => [styles.meaningCol, pressed && { opacity: 0.78 }]}
-          onPress={() => {
-            if (swipeDir !== 'none') {
-              closeSwipe();
-              return;
-            }
-            if (zhMasked) onRevealOnly(word.id);
-            else onWordTap(word);
-          }}
-          onLongPress={() => {
-            if (swipeDir !== 'none') closeSwipe();
-            onLongPress(word);
-          }}
-          delayLongPress={280}
-        >
-          {zhMasked ? (
-            <View style={[styles.maskPill, { backgroundColor: theme.maskBlock }]} />
-          ) : (
-            <Animated.View entering={FadeIn.duration(180)}>
-              <Text
-                style={[
-                  styles.meaningText,
-                  {
-                    color: theme.textSecondary,
-                    fontSize: scaleFont(14, fontScale),
-                  },
+          {/* 右侧释义 / 灰色遮挡区 */}
+          <View style={styles.meaningCol}>
+            {zhMasked ? (
+              <Pressable
+                style={({ pressed }) => [
+                  styles.maskPill,
+                  { backgroundColor: theme.maskBlock },
+                  pressed && { opacity: 0.78 },
                 ]}
-                numberOfLines={2}
-              >
-                {meaningText}
-              </Text>
-            </Animated.View>
-          )}
-        </Pressable>
+                onPress={(e) => {
+                  e?.stopPropagation?.();
+                  if (Date.now() - lastSwipeEndAtRef.current < 320) return;
+                  if (swipeDir !== 'none') {
+                    closeSwipe();
+                    return;
+                  }
+                  // 只有点击中文被遮挡的灰色区域，中文才会显现（不增加不熟悉度）
+                  onRevealOnly(word.id);
+                }}
+                onLongPress={() => {
+                  if (Date.now() - lastSwipeEndAtRef.current < 320) return;
+                  if (swipeDir !== 'none') closeSwipe();
+                  onLongPress(word);
+                }}
+                delayLongPress={280}
+              />
+            ) : (
+              <Animated.View entering={FadeIn.duration(180)}>
+                <Text
+                  style={[
+                    styles.meaningText,
+                    {
+                      color: theme.textSecondary,
+                      fontSize: scaleFont(14, fontScale),
+                    },
+                  ]}
+                  numberOfLines={2}
+                >
+                  {meaningText}
+                </Text>
+              </Animated.View>
+            )}
+          </View>
 
-        {/* 不熟悉度角标 */}
-        <View style={styles.badgeCol}>
-          {unfamiliarCount > 0 ? (
-            <View style={[styles.badgePill, { backgroundColor: stripColors.bg }]}>
-              <Text style={[styles.badgeText, { color: stripColors.text }]}>{badgeText}</Text>
-            </View>
-          ) : null}
-        </View>
+          {/* 不熟悉度角标 */}
+          <View style={styles.badgeCol}>
+            {unfamiliarCount > 0 ? (
+              <View style={[styles.badgePill, { backgroundColor: stripColors.bg }]}>
+                <Text style={[styles.badgeText, { color: stripColors.text }]}>{badgeText}</Text>
+              </View>
+            ) : null}
+          </View>
+        </Pressable>
       </Animated.View>
     </Animated.View>
   );
@@ -553,12 +709,23 @@ const styles = StyleSheet.create({
     width: 4,
     height: '100%',
   },
+  cardBodyPressable: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    height: '100%',
+  },
   wordCol: {
     flex: 1.05,
     height: '100%',
     justifyContent: 'center',
     paddingLeft: 12,
     paddingRight: 8,
+  },
+  wordTextHit: {
+    alignSelf: 'flex-start',
+    paddingVertical: 4,
+    paddingRight: 6,
   },
   wordTitleRow: {
     flexDirection: 'row',
@@ -569,6 +736,10 @@ const styles = StyleSheet.create({
     fontWeight: '700',
     letterSpacing: 0.1,
     flexShrink: 1,
+  },
+  phoneticSub: {
+    marginTop: 1,
+    fontWeight: '400',
   },
   meaningCol: {
     flex: 1.15,

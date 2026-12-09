@@ -17,7 +17,10 @@
 
 import type { FeaturePlugin } from '@core/contracts/types';
 
-import { AI_COACH_PLUGIN_ID, ensureAiCoachSettingsLoaded } from './aiSettings';
+import {
+  AI_COACH_PLUGIN_ID,
+  ensureAiCoachSettingsLoaded,
+} from './aiSettings';
 import { AiTutorScreen } from './AiTutorScreen';
 import { initSkillAutoExporter } from './SkillAutoExporter';
 import { AiCoachSettingsSlot, AiTutorQuickAction, AiWordDetailSection } from './slots';

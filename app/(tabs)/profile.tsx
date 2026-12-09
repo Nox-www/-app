@@ -56,7 +56,7 @@ function formatRelativeSync(ts: number): string {
  *   - 50% → 100%：左半圆满格 + 填充右半圆（6点 → 3点 → 12点，逆时针）
  *   - 底环：在当前主题色相上叠加柔和中性灰层；进度弧：取当前主题更深一度强调色
  */
-function AdaptiveProgressRing({ pct, label }: { pct: number; label: string }) {
+function AdaptiveProgressRing({ pct }: { pct: number }) {
   const theme = useAppTheme();
   const size = 58;
   const stroke = 6;
@@ -77,6 +77,14 @@ function AdaptiveProgressRing({ pct, label }: { pct: number; label: string }) {
   // 50~100% 逆时针扫过右半圆：borderBottom+borderLeft 在 +45deg 时位于左半圆(6->12)，递减角度逆时针进入右半圆
   const rightSweepDeg = clamped > 50 ? ((clamped - 50) / 50) * 180 : 0;
   const rightRotate = 45 - rightSweepDeg;
+
+  // 进度条两端半圆形圆帽坐标（沿圆环中线半径 R 从 12 点钟逆时针精确落点）
+  const centerR = (size - stroke) / 2;
+  const theta = (clamped / 100) * Math.PI * 2;
+  const startCapLeft = half - stroke / 2;
+  const startCapTop = half - centerR - stroke / 2;
+  const endCapLeft = half - centerR * Math.sin(theta) - stroke / 2;
+  const endCapTop = half - centerR * Math.cos(theta) - stroke / 2;
 
   return (
     <View style={{ width: size, height: size, alignItems: 'center', justifyContent: 'center' }}>
@@ -152,8 +160,35 @@ function AdaptiveProgressRing({ pct, label }: { pct: number; label: string }) {
         </View>
       )}
 
-      {/* 圆环中心精准百分比 */}
-      <Text style={{ color: arcColor, fontSize: 11, fontWeight: '800' }}>{label}</Text>
+      {/* 进度条两端半圆形圆帽 */}
+      {clamped > 0 && clamped < 100 && (
+        <>
+          <View
+            pointerEvents="none"
+            style={{
+              position: 'absolute',
+              left: startCapLeft,
+              top: startCapTop,
+              width: stroke,
+              height: stroke,
+              borderRadius: stroke / 2,
+              backgroundColor: arcColor,
+            }}
+          />
+          <View
+            pointerEvents="none"
+            style={{
+              position: 'absolute',
+              left: endCapLeft,
+              top: endCapTop,
+              width: stroke,
+              height: stroke,
+              borderRadius: stroke / 2,
+              backgroundColor: arcColor,
+            }}
+          />
+        </>
+      )}
     </View>
   );
 }
@@ -318,10 +353,12 @@ export default function ParroProfileScreen() {
         ? `${rawPct.toFixed(1)}%`
         : `${Math.round(rawPct)}%`;
 
+  const syncConfigured = Boolean(syncSaved.enabled && syncSaved.baseUrl.trim());
+
   const handleSyncPress = async () => {
     hapticSelection();
-    if (!syncSaved.enabled || !syncSaved.baseUrl.trim()) {
-      router.push('/settings');
+    if (!syncConfigured) {
+      router.push({ pathname: '/settings', params: { expand: 'sync' } });
       return;
     }
     await syncNow();
@@ -337,7 +374,7 @@ export default function ParroProfileScreen() {
         {/* 顶部进度卡：自适应进度圆环 + 进度 XX% */}
         <Card style={styles.heroCard}>
           <View style={styles.heroTop}>
-            <AdaptiveProgressRing pct={rawPct} label={pctLabel} />
+            <AdaptiveProgressRing pct={rawPct} />
             <View style={{ flex: 1 }}>
               <Text style={[styles.brandName, { color: theme.textPrimary }]}>
                 进度 {pctLabel}
@@ -426,7 +463,7 @@ export default function ParroProfileScreen() {
             <View style={[styles.entryIcon, { backgroundColor: theme.semantic.lemon.bg }]}>
               <LineIcon name="bookmark" size={20} color={theme.semantic.lemon.fg} />
             </View>
-            <Text style={[styles.entryTitle, { color: theme.textPrimary }]}>生词本</Text>
+            <Text style={[styles.entryTitle, { color: theme.textPrimary }]}>词本</Text>
             <Text style={[styles.entrySub, { color: theme.textSecondary }]}>
               {notebookCount} 生词 · {tomorrowExtraCount} 加餐
             </Text>
@@ -473,9 +510,15 @@ export default function ParroProfileScreen() {
           ) : (
             <>
               <Text style={{ color: theme.textSecondary, fontSize: 13 }}>
-                已同步 · {formatRelativeSync(lastSyncAt)}
+                {syncConfigured
+                  ? `已同步 · ${formatRelativeSync(lastSyncAt)}`
+                  : '未配置网盘 · 点击去设置同步'}
               </Text>
-              <LineIcon name="refresh-cw" size={14} color={theme.accent} />
+              <LineIcon
+                name={syncConfigured ? 'refresh-cw' : 'cloud'}
+                size={14}
+                color={theme.accent}
+              />
             </>
           )}
         </Pressable>

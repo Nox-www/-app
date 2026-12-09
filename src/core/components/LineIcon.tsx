@@ -6,7 +6,7 @@
  */
 
 import React from 'react';
-import { Feather } from '@expo/vector-icons';
+import { Feather, Ionicons } from '@expo/vector-icons';
 import type { StyleProp, TextStyle } from 'react-native';
 
 export type LineIconName = React.ComponentProps<typeof Feather>['name'];
@@ -15,10 +15,21 @@ export interface LineIconProps {
   name: LineIconName;
   size?: number;
   color?: string;
+  /** 点亮态实心填充（目前用于收藏星标 star） */
+  filled?: boolean;
   style?: StyleProp<TextStyle>;
 }
 
-export function LineIcon({ name, size = 18, color = '#1E251F', style }: LineIconProps) {
+export function LineIcon({
+  name,
+  size = 18,
+  color = '#1E251F',
+  filled = false,
+  style,
+}: LineIconProps) {
+  if (name === 'star' && filled) {
+    return <Ionicons name="star" size={size} color={color} style={style} />;
+  }
   return <Feather name={name} size={size} color={color} style={style} />;
 }
 

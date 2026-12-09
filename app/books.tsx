@@ -1,19 +1,24 @@
 /**
  * app/books.tsx
  * --------------------------------------------------------
- * Parro v3.02 词书计划页：
+ * Parro v3.03 词书计划页：
  *   - 每天固定安排 1 个新学 List，日期连续排列（Day1..DayN），绝不跳日
- *   - 切换在学词书弹窗：列表区固定高度，严格仅显示 4 本词书，超出上下滑动
- *   - 复习节奏支持预设（冲刺阶梯 / 艾宾浩斯）与完全自定义间隔天数（持久化到 PluginKVStore）
- *   - 调整界面实时推算并展示「最高单词日 xxx 个」与「完成计划所需 xxx 日」
- *   - 导入自定义词书新增 Excel (.xlsx) / CSV / TXT 文件导入（第一列单词，第二列可选释义，空则自动取内置词库简易释义）
+ *   - 切换在学词书弹窗：
+ *       · 列表区固定高度，严格仅显示 4 本词书，超出上下滑动
+ *       · 任意词书卡片支持向左滑动，露出「收藏图标」与「删除图标」（删除图标位于屏幕最右侧）
+ *   - 复习节奏支持预设与自定义：
+ *       · 添加自定义计划（如输入 1/2/3/4）后，在复习节奏同一行直接新增对应小胶囊「1/2/3/4」
+ *       · 调整界面实时推算并展示「最高单词日 xxx 个」与「完成计划所需 xxx 日」
+ *   - 导入自定义词书支持 Excel (.xlsx) / CSV / TXT 文件导入（第 2 列留空自动匹配内置 10,963 词库简易释义）
  */
 
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
   Modal,
+  PanResponder,
+  Platform,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -21,6 +26,12 @@ import {
   TextInput,
   View,
 } from 'react-native';
+import Animated, {
+  Easing,
+  useAnimatedStyle,
+  useSharedValue,
+  withTiming,
+} from 'react-native-reanimated';
 import { useFocusEffect, useRouter } from 'expo-router';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
@@ -33,33 +44,44 @@ import {
   listAllWordProgress,
   listStudyListsByBook,
   listWordBooks,
+  removeWordBook,
 } from '@core/database/repositories';
 import { CORE_PLUGIN_ID } from '@core/database/schema';
 import { useAppStore, useAppTheme } from '@core/state/appStore';
-import { fontSize, radius, spacing } from '@core/theme/theme';
-import { hapticSelection } from '@core/ui';
+import { fontSize, radius, spacing, type AppTheme } from '@core/theme/theme';
+import { hapticSelection, hapticSuccess } from '@core/ui';
 
-type SchedulePreset = 'sprint_4' | 'ebbinghaus_5' | 'custom';
+type ActivePlanId = 'sprint_4' | 'ebbinghaus_5' | string;
+
+interface SavedCustomPlan {
+  id: string;
+  label: string;
+  offsets: number[];
+}
 
 interface StoredScheduleConfig {
-  preset: SchedulePreset;
-  customOffsets: number[];
+  activePlanId: ActivePlanId;
+  customPlans: SavedCustomPlan[];
+  // 兼容旧版字段
+  preset?: 'sprint_4' | 'ebbinghaus_5' | 'custom';
+  customOffsets?: number[];
 }
 
 const SCHEDULE_KV_KEY = 'study_plan_schedule_v1';
+const FAVORITE_BOOKS_KV_KEY = 'favorite_wordbook_ids_v1';
 
-const PRESET_OFFSETS: Record<Exclude<SchedulePreset, 'custom'>, readonly number[]> = {
+const PRESET_OFFSETS: Record<'sprint_4' | 'ebbinghaus_5', readonly number[]> = {
   sprint_4: [1, 2, 3, 4],
   ebbinghaus_5: [1, 2, 4, 7, 15],
 };
 
-const DEFAULT_CUSTOM_OFFSETS = [1, 2, 4, 7, 15];
 const QUICK_ADD_DAYS = [1, 2, 3, 4, 7, 15, 30];
 
 /** 固定显示 4 本词书的高度常量：4 × 62 + 3 × 8 = 272 */
 const BOOK_OPTION_HEIGHT = 62;
 const BOOK_OPTION_GAP = 8;
 const BOOK_LIST_FIXED_HEIGHT = BOOK_OPTION_HEIGHT * 4 + BOOK_OPTION_GAP * 3;
+const BOOK_SWIPE_REVEAL_WIDTH = 112;
 
 interface PlanRow {
   day: number;
@@ -84,6 +106,18 @@ function normalizeOffsets(raw: readonly number[]): number[] {
     }
   }
   return Array.from(uniq).sort((a, b) => a - b);
+}
+
+function parseOffsetsFromInput(raw: string): number[] {
+  const tokens = raw
+    .split(/[^0-9]+/)
+    .map((s) => Number.parseInt(s, 10))
+    .filter((n) => Number.isFinite(n) && n >= 1 && n <= 180);
+  return normalizeOffsets(tokens);
+}
+
+function formatOffsetsLabel(offsets: readonly number[]): string {
+  return offsets.join('/');
 }
 
 /** 根据某词书的各 List 词数与复习间隔，精确推算「最高单词日」与「完成计划所需天数」 */
@@ -118,6 +152,164 @@ function computePlanMetrics(
   return { peakDailyWords, totalDays };
 }
 
+/** 词书卡片左滑行：左滑露出「收藏图标 + 删除图标（删除位于屏幕最右侧）」 */
+function SwipeableBookRow({
+  book,
+  selected,
+  favorited,
+  theme,
+  onSelect,
+  onToggleFavorite,
+  onDelete,
+  onSwipeActive,
+}: {
+  book: WordBook;
+  selected: boolean;
+  favorited: boolean;
+  theme: AppTheme;
+  onSelect: () => void;
+  onToggleFavorite: () => void;
+  onDelete: () => void;
+  onSwipeActive: (closeSelf: () => void) => void;
+}) {
+  const translateX = useSharedValue(0);
+  const offsetRef = useRef(0);
+  const startRef = useRef(0);
+  const [swiping, setSwiping] = useState(false);
+
+  const closeSelf = useCallback(() => {
+    offsetRef.current = 0;
+    translateX.value = withTiming(0, { duration: 170, easing: Easing.out(Easing.cubic) });
+    setSwiping(false);
+  }, [translateX]);
+
+  const panResponder = useMemo(
+    () =>
+      PanResponder.create({
+        onStartShouldSetPanResponder: () => false,
+        onMoveShouldSetPanResponder: (_evt, gs) =>
+          Math.abs(gs.dx) > 7 && Math.abs(gs.dx) > Math.abs(gs.dy) * 1.25,
+        onPanResponderGrant: () => {
+          startRef.current = offsetRef.current;
+          onSwipeActive(closeSelf);
+        },
+        onPanResponderMove: (_evt, gs) => {
+          const next = Math.max(-BOOK_SWIPE_REVEAL_WIDTH - 16, Math.min(0, startRef.current + gs.dx));
+          offsetRef.current = next;
+          translateX.value = next;
+          setSwiping(next < -2);
+        },
+        onPanResponderRelease: () => {
+          if (offsetRef.current < -42) {
+            offsetRef.current = -BOOK_SWIPE_REVEAL_WIDTH;
+            translateX.value = withTiming(-BOOK_SWIPE_REVEAL_WIDTH, {
+              duration: 165,
+              easing: Easing.out(Easing.cubic),
+            });
+            setSwiping(true);
+          } else {
+            closeSelf();
+          }
+        },
+        onPanResponderTerminate: () => closeSelf(),
+      }),
+    [closeSelf, onSwipeActive, translateX]
+  );
+
+  const cardAnimStyle = useAnimatedStyle(() => ({
+    transform: [{ translateX: translateX.value }],
+  }));
+
+  const webDrag =
+    Platform.OS === 'web' ? ({ userSelect: 'none', touchAction: 'pan-y' } as any) : undefined;
+
+  return (
+    <View style={styles.bookSwipeContainer}>
+      {/* 右侧底层操作区：收藏图标（内侧） + 删除图标（屏幕最右侧） */}
+      {swiping && (
+        <View style={styles.bookSwipeActions}>
+          <Pressable
+            accessibilityLabel="收藏词书"
+            style={[
+              styles.bookSwipeActionBtn,
+              { backgroundColor: theme.semantic.lemon.bg },
+            ]}
+            onPress={() => {
+              closeSelf();
+              onToggleFavorite();
+            }}
+          >
+            <LineIcon
+              name="star"
+              size={18}
+              filled={favorited}
+              color={favorited ? theme.accent : theme.semantic.lemon.fg}
+            />
+          </Pressable>
+          <Pressable
+            accessibilityLabel="删除词书"
+            style={[
+              styles.bookSwipeActionBtn,
+              { backgroundColor: theme.semantic.pink.bg },
+            ]}
+            onPress={() => {
+              closeSelf();
+              onDelete();
+            }}
+          >
+            <LineIcon name="trash-2" size={18} color={theme.semantic.pink.fg} />
+          </Pressable>
+        </View>
+      )}
+
+      <Animated.View {...panResponder.panHandlers} style={[cardAnimStyle, webDrag]}>
+        <Pressable
+          style={[
+            styles.bookOption,
+            {
+              backgroundColor: selected ? theme.accentSoft : theme.sunken,
+              borderColor: selected ? theme.accent : 'transparent',
+            },
+          ]}
+          onPress={() => {
+            if (swiping) {
+              closeSelf();
+              return;
+            }
+            onSelect();
+          }}
+        >
+          <View style={{ flex: 1, marginRight: 8 }}>
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5 }}>
+              {favorited && <LineIcon name="star" size={13} filled color={theme.semantic.lemon.fg} />}
+              <Text
+                style={{
+                  color: selected ? theme.accent : theme.textPrimary,
+                  fontWeight: '600',
+                  fontSize: 14,
+                  flexShrink: 1,
+                }}
+                numberOfLines={1}
+              >
+                {book.title}
+              </Text>
+            </View>
+            <Text
+              style={{ color: theme.textSecondary, fontSize: 12, marginTop: 2 }}
+              numberOfLines={1}
+            >
+              共 {book.totalWords} 词 · 每单元 {book.wordsPerList} 词
+            </Text>
+          </View>
+          {selected && (
+            <Text style={{ color: theme.accent, fontWeight: '700', fontSize: 12 }}>当前</Text>
+          )}
+        </Pressable>
+      </Animated.View>
+    </View>
+  );
+}
+
 export default function StudyPlanScreen() {
   const theme = useAppTheme();
   const router = useRouter();
@@ -126,12 +318,14 @@ export default function StudyPlanScreen() {
   const refreshToday = useAppStore((s) => s.refreshToday);
 
   const [books, setBooks] = useState<WordBook[]>([]);
+  const [favoriteBookIds, setFavoriteBookIds] = useState<string[]>([]);
   const [lists, setLists] = useState<StudyList[]>([]);
   const [learnedInBook, setLearnedInBook] = useState(0);
 
-  const [preset, setPreset] = useState<SchedulePreset>('sprint_4');
-  const [customOffsets, setCustomOffsets] = useState<number[]>(DEFAULT_CUSTOM_OFFSETS);
-  const [customDayInput, setCustomDayInput] = useState('');
+  const [activePlanId, setActivePlanId] = useState<ActivePlanId>('sprint_4');
+  const [customPlans, setCustomPlans] = useState<SavedCustomPlan[]>([]);
+  const [customEditorOpen, setCustomEditorOpen] = useState(false);
+  const [customPlanInput, setCustomPlanInput] = useState('');
 
   const [switcherOpen, setSwitcherOpen] = useState(false);
 
@@ -140,27 +334,53 @@ export default function StudyPlanScreen() {
   const [importBody, setImportBody] = useState('');
   const [importingExcel, setImportingExcel] = useState(false);
 
+  const activeBookSwipeCloseRef = useRef<(() => void) | null>(null);
+  const handleBookSwipeActive = useCallback((closeFn: () => void) => {
+    if (activeBookSwipeCloseRef.current && activeBookSwipeCloseRef.current !== closeFn) {
+      activeBookSwipeCloseRef.current();
+    }
+    activeBookSwipeCloseRef.current = closeFn;
+  }, []);
+
   useEffect(() => {
-    void PluginKVStore.get<StoredScheduleConfig>(CORE_PLUGIN_ID, SCHEDULE_KV_KEY).then((saved) => {
-      if (!saved || typeof saved !== 'object') return;
-      if (
-        saved.preset === 'sprint_4' ||
-        saved.preset === 'ebbinghaus_5' ||
-        saved.preset === 'custom'
-      ) {
-        setPreset(saved.preset);
+    void Promise.all([
+      PluginKVStore.get<StoredScheduleConfig>(CORE_PLUGIN_ID, SCHEDULE_KV_KEY),
+      PluginKVStore.get<string[]>(CORE_PLUGIN_ID, FAVORITE_BOOKS_KV_KEY),
+    ]).then(([saved, favIds]) => {
+      if (Array.isArray(favIds)) {
+        setFavoriteBookIds(favIds.filter((id): id is string => typeof id === 'string'));
       }
-      if (Array.isArray(saved.customOffsets)) {
+      if (!saved || typeof saved !== 'object') return;
+      let loadedPlans: SavedCustomPlan[] = Array.isArray(saved.customPlans)
+        ? saved.customPlans.filter(
+            (p): p is SavedCustomPlan =>
+              Boolean(p) && typeof p.id === 'string' && Array.isArray(p.offsets) && p.offsets.length > 0
+          )
+        : [];
+      // 兼容旧版 customOffsets -> 自动转成一个胶囊
+      if (loadedPlans.length === 0 && Array.isArray(saved.customOffsets) && saved.customOffsets.length > 0) {
         const cleaned = normalizeOffsets(saved.customOffsets);
-        if (cleaned.length > 0) setCustomOffsets(cleaned);
+        if (cleaned.length > 0) {
+          loadedPlans = [
+            { id: 'custom_legacy', label: formatOffsetsLabel(cleaned), offsets: cleaned },
+          ];
+        }
+      }
+      setCustomPlans(loadedPlans);
+      if (typeof saved.activePlanId === 'string' && saved.activePlanId.length > 0) {
+        setActivePlanId(saved.activePlanId);
+      } else if (saved.preset === 'ebbinghaus_5') {
+        setActivePlanId('ebbinghaus_5');
+      } else if (saved.preset === 'custom' && loadedPlans[0]) {
+        setActivePlanId(loadedPlans[0].id);
       }
     });
   }, []);
 
-  const persistSchedule = useCallback((nextPreset: SchedulePreset, nextCustom: number[]) => {
+  const persistSchedule = useCallback((nextActiveId: ActivePlanId, nextPlans: SavedCustomPlan[]) => {
     void PluginKVStore.set<StoredScheduleConfig>(CORE_PLUGIN_ID, SCHEDULE_KV_KEY, {
-      preset: nextPreset,
-      customOffsets: nextCustom,
+      activePlanId: nextActiveId,
+      customPlans: nextPlans,
     }).catch((err: unknown) => {
       console.warn('[books] 保存复习节奏失败：', err);
     });
@@ -209,6 +429,16 @@ export default function StudyPlanScreen() {
     }, [loadPlan])
   );
 
+  // 收藏的词书置顶排列
+  const orderedBooks = useMemo(() => {
+    const favSet = new Set(favoriteBookIds);
+    return books.slice().sort((a, b) => {
+      const af = favSet.has(a.id) ? 0 : 1;
+      const bf = favSet.has(b.id) ? 0 : 1;
+      return af - bf;
+    });
+  }, [books, favoriteBookIds]);
+
   const activeBook = useMemo(
     () => books.find((b) => b.id === settings.activeBookId) ?? books[0] ?? null,
     [books, settings.activeBookId]
@@ -220,10 +450,12 @@ export default function StudyPlanScreen() {
       ? Math.min(100, Math.round((learnedInBook / totalWords) * 100))
       : 0;
 
-  const reviewOffsets = useMemo(
-    () => (preset === 'custom' ? customOffsets : PRESET_OFFSETS[preset]),
-    [preset, customOffsets]
-  );
+  const reviewOffsets = useMemo<readonly number[]>(() => {
+    if (activePlanId === 'sprint_4') return PRESET_OFFSETS.sprint_4;
+    if (activePlanId === 'ebbinghaus_5') return PRESET_OFFSETS.ebbinghaus_5;
+    const found = customPlans.find((p) => p.id === activePlanId);
+    return found ? found.offsets : PRESET_OFFSETS.sprint_4;
+  }, [activePlanId, customPlans]);
 
   const { matrixRows, totalDays, peakDailyWords } = useMemo(() => {
     const totalLists = lists.length;
@@ -253,35 +485,90 @@ export default function StudyPlanScreen() {
     };
   }, [lists, reviewOffsets]);
 
-  const handleSelectPreset = (next: SchedulePreset) => {
+  const handleSelectPlan = (planId: ActivePlanId) => {
     hapticSelection();
-    setPreset(next);
-    persistSchedule(next, customOffsets);
+    setActivePlanId(planId);
+    persistSchedule(planId, customPlans);
   };
 
-  const handleAddCustomDay = (dayVal?: number) => {
-    const num =
-      typeof dayVal === 'number'
-        ? dayVal
-        : Number.parseInt(customDayInput.trim(), 10);
-    if (!Number.isFinite(num) || num < 1 || num > 180) {
-      Alert.alert('天数范围无效', '请输入 1 ~ 180 之间的整数天数');
+  /** 解析输入的「1/2/3/4」并直接在同一行新增小胶囊 */
+  const handleSaveCustomPlan = () => {
+    const offsets = parseOffsetsFromInput(customPlanInput);
+    if (offsets.length === 0) {
+      Alert.alert('格式提示', '请输入 1~180 的间隔天数，例如：1/2/3/4 或 1/3/7/14');
       return;
     }
-    const next = normalizeOffsets([...customOffsets, num]);
-    hapticSelection();
-    setPreset('custom');
-    setCustomOffsets(next);
-    setCustomDayInput('');
-    persistSchedule('custom', next);
+    const label = formatOffsetsLabel(offsets);
+    const existing = customPlans.find((p) => p.label === label);
+    if (existing) {
+      handleSelectPlan(existing.id);
+      setCustomPlanInput('');
+      setCustomEditorOpen(false);
+      return;
+    }
+    const newPlan: SavedCustomPlan = {
+      id: 'custom_' + Date.now().toString(36),
+      label,
+      offsets,
+    };
+    const nextPlans = [...customPlans, newPlan];
+    hapticSuccess();
+    setCustomPlans(nextPlans);
+    setActivePlanId(newPlan.id);
+    setCustomPlanInput('');
+    setCustomEditorOpen(false);
+    persistSchedule(newPlan.id, nextPlans);
   };
 
-  const handleRemoveCustomDay = (dayVal: number) => {
-    const next = customOffsets.filter((d) => d !== dayVal);
+  const handleDeleteCustomPlan = (planId: string) => {
     hapticSelection();
-    setPreset('custom');
-    setCustomOffsets(next);
-    persistSchedule('custom', next);
+    const nextPlans = customPlans.filter((p) => p.id !== planId);
+    const nextActive = activePlanId === planId ? 'sprint_4' : activePlanId;
+    setCustomPlans(nextPlans);
+    setActivePlanId(nextActive);
+    persistSchedule(nextActive, nextPlans);
+  };
+
+  const handleToggleFavoriteBook = (bookId: string) => {
+    hapticSelection();
+    setFavoriteBookIds((prev) => {
+      const exists = prev.includes(bookId);
+      const next = exists ? prev.filter((id) => id !== bookId) : [bookId, ...prev];
+      void PluginKVStore.set(CORE_PLUGIN_ID, FAVORITE_BOOKS_KV_KEY, next);
+      return next;
+    });
+  };
+
+  const handleDeleteBook = (book: WordBook) => {
+    if (books.length <= 1) {
+      Alert.alert('无法删除', '至少需要保留 1 本在学词书。');
+      return;
+    }
+    const performDelete = async () => {
+      await removeWordBook(book.id);
+      const remaining = books.filter((b) => b.id !== book.id);
+      if (activeBook?.id === book.id && remaining[0]) {
+        setActiveBookId(remaining[0].id);
+      }
+      setFavoriteBookIds((prev) => {
+        const next = prev.filter((id) => id !== book.id);
+        void PluginKVStore.set(CORE_PLUGIN_ID, FAVORITE_BOOKS_KV_KEY, next);
+        return next;
+      });
+      await loadPlan();
+      void refreshToday();
+      hapticSuccess();
+    };
+
+    const msg = `确定删除词书《${book.title}》吗？删除后该词书及其单元分组将被移除（已学单词进度会保留）。`;
+    if (Platform.OS === 'web' && typeof window !== 'undefined') {
+      if (window.confirm(msg)) void performDelete();
+      return;
+    }
+    Alert.alert('删除词书', msg, [
+      { text: '取消', style: 'cancel' },
+      { text: '删除', style: 'destructive', onPress: () => void performDelete() },
+    ]);
   };
 
   const handleImportExcel = async () => {
@@ -342,6 +629,20 @@ export default function StudyPlanScreen() {
       Alert.alert('导入失败', error instanceof Error ? error.message : String(error));
     }
   };
+
+  // 若正在编辑自定义节奏，推算预览实时显示输入框里的新计划（若合法）或当前计划
+  const previewOffsets = useMemo(() => {
+    if (customEditorOpen && customPlanInput.trim().length > 0) {
+      const parsed = parseOffsetsFromInput(customPlanInput);
+      if (parsed.length > 0) return parsed;
+    }
+    return reviewOffsets;
+  }, [customEditorOpen, customPlanInput, reviewOffsets]);
+
+  const sheetMetrics = useMemo(
+    () => computePlanMetrics(lists, previewOffsets),
+    [lists, previewOffsets]
+  );
 
   return (
     <SafeAreaView style={[styles.safe, { backgroundColor: theme.bg }]} edges={['top', 'bottom']}>
@@ -436,7 +737,7 @@ export default function StudyPlanScreen() {
               ))}
             </View>
 
-            {/* 计划矩阵主体（连续 Day1..DayN，不跳日） */}
+            {/* 计划矩阵主体 */}
             <ScrollView contentContainerStyle={styles.tableBody}>
               {matrixRows.map((row) => {
                 const isCurrent = row.day === 1;
@@ -515,9 +816,14 @@ export default function StudyPlanScreen() {
             onPress={() => undefined}
           >
             <View style={styles.sheetHeaderRow}>
-              <Text style={[styles.sheetTitle, { color: theme.textPrimary }]}>
-                切换在学词书 ({books.length})
-              </Text>
+              <View>
+                <Text style={[styles.sheetTitle, { color: theme.textPrimary }]}>
+                  切换在学词书 ({books.length})
+                </Text>
+                <Text style={{ color: theme.textTertiary, fontSize: 11, marginTop: 2 }}>
+                  左滑任意词书可收藏或删除
+                </Text>
+              </View>
               <View style={{ flexDirection: 'row', alignItems: 'center', gap: 14 }}>
                 <Pressable
                   onPress={() => {
@@ -537,7 +843,7 @@ export default function StudyPlanScreen() {
               </View>
             </View>
 
-            {/* 固定高度词书切换区：严格仅展示 4 本，超出上下滑动 */}
+            {/* 固定高度词书切换区：严格仅展示 4 本，超出上下滑动，支持左滑收藏/删除 */}
             <View style={styles.bookListViewport}>
               <ScrollView
                 style={{ height: BOOK_LIST_FIXED_HEIGHT }}
@@ -545,49 +851,22 @@ export default function StudyPlanScreen() {
                 showsVerticalScrollIndicator
                 nestedScrollEnabled
               >
-                {books.map((book) => {
-                  const selected = book.id === activeBook?.id;
-                  return (
-                    <Pressable
-                      key={book.id}
-                      style={[
-                        styles.bookOption,
-                        {
-                          backgroundColor: selected ? theme.accentSoft : theme.sunken,
-                          borderColor: selected ? theme.accent : 'transparent',
-                        },
-                      ]}
-                      onPress={() => {
-                        hapticSelection();
-                        setActiveBookId(book.id);
-                      }}
-                    >
-                      <View style={{ flex: 1, marginRight: 8 }}>
-                        <Text
-                          style={{
-                            color: selected ? theme.accent : theme.textPrimary,
-                            fontWeight: '600',
-                            fontSize: 14,
-                          }}
-                          numberOfLines={1}
-                        >
-                          {book.title}
-                        </Text>
-                        <Text
-                          style={{ color: theme.textSecondary, fontSize: 12, marginTop: 2 }}
-                          numberOfLines={1}
-                        >
-                          共 {book.totalWords} 词 · 每单元 {book.wordsPerList} 词
-                        </Text>
-                      </View>
-                      {selected && (
-                        <Text style={{ color: theme.accent, fontWeight: '700', fontSize: 12 }}>
-                          当前
-                        </Text>
-                      )}
-                    </Pressable>
-                  );
-                })}
+                {orderedBooks.map((book) => (
+                  <SwipeableBookRow
+                    key={book.id}
+                    book={book}
+                    selected={book.id === activeBook?.id}
+                    favorited={favoriteBookIds.includes(book.id)}
+                    theme={theme}
+                    onSelect={() => {
+                      hapticSelection();
+                      setActiveBookId(book.id);
+                    }}
+                    onToggleFavorite={() => handleToggleFavoriteBook(book.id)}
+                    onDelete={() => handleDeleteBook(book)}
+                    onSwipeActive={handleBookSwipeActive}
+                  />
+                ))}
               </ScrollView>
             </View>
 
@@ -606,7 +885,7 @@ export default function StudyPlanScreen() {
                   最高单词日
                 </Text>
                 <Text style={[styles.forecastValue, { color: theme.accent }]}>
-                  {peakDailyWords}
+                  {sheetMetrics.peakDailyWords}
                   <Text style={styles.forecastUnit}> 个</Text>
                 </Text>
               </View>
@@ -616,26 +895,29 @@ export default function StudyPlanScreen() {
                   完成计划所需
                 </Text>
                 <Text style={[styles.forecastValue, { color: theme.accent }]}>
-                  {totalDays}
+                  {sheetMetrics.totalDays}
                   <Text style={styles.forecastUnit}> 日</Text>
                 </Text>
               </View>
             </View>
 
-            {/* 复习节奏：预设 + 自定义 */}
+            {/* 复习节奏行：预设 + 已保存自定义小胶囊（如 1/2/3/4）+ 添加自定义按钮 */}
             <View style={styles.quotaRow}>
               <Text style={{ color: theme.textSecondary, fontSize: 13, fontWeight: '600' }}>
                 复习节奏：
               </Text>
-              <View style={styles.quotaPills}>
+              <ScrollView
+                horizontal
+                showsHorizontalScrollIndicator={false}
+                contentContainerStyle={styles.quotaPillsScroll}
+              >
                 {(
                   [
                     { key: 'sprint_4', label: '冲刺 (1/2/3/4天)' },
                     { key: 'ebbinghaus_5', label: '艾宾浩斯 (1/2/4/7/15天)' },
-                    { key: 'custom', label: '自定义节奏' },
                   ] as const
                 ).map((item) => {
-                  const active = preset === item.key;
+                  const active = activePlanId === item.key;
                   return (
                     <Pressable
                       key={item.key}
@@ -643,7 +925,7 @@ export default function StudyPlanScreen() {
                         styles.quotaPill,
                         { backgroundColor: active ? theme.accent : theme.sunken },
                       ]}
-                      onPress={() => handleSelectPreset(item.key)}
+                      onPress={() => handleSelectPlan(item.key)}
                     >
                       <Text
                         style={{
@@ -657,50 +939,82 @@ export default function StudyPlanScreen() {
                     </Pressable>
                   );
                 })}
-              </View>
 
-              {preset === 'custom' && (
-                <View style={styles.customScheduleBox}>
-                  <View style={styles.customTagWrap}>
-                    {customOffsets.length === 0 ? (
-                      <Text style={{ color: theme.textTertiary, fontSize: 12 }}>
-                        当前无复习列（仅每日新学），可在下方添加间隔天数
+                {/* 自定义保存的小胶囊，直接展示例如 1/2/3/4 */}
+                {customPlans.map((plan) => {
+                  const active = activePlanId === plan.id;
+                  return (
+                    <Pressable
+                      key={plan.id}
+                      style={[
+                        styles.quotaPill,
+                        styles.customPlanCapsule,
+                        { backgroundColor: active ? theme.accent : theme.sunken },
+                      ]}
+                      onPress={() => handleSelectPlan(plan.id)}
+                    >
+                      <Text
+                        style={{
+                          color: active ? theme.onAccent : theme.textPrimary,
+                          fontWeight: '700',
+                          fontSize: 12,
+                        }}
+                      >
+                        {plan.label}
                       </Text>
-                    ) : (
-                      customOffsets.map((d) => (
-                        <Pressable
-                          key={d}
-                          onPress={() => handleRemoveCustomDay(d)}
-                          style={[
-                            styles.customDayTag,
-                            {
-                              backgroundColor: theme.sunken,
-                              borderColor: theme.cardBorder,
-                            },
-                          ]}
-                        >
-                          <Text
-                            style={{
-                              color: theme.textPrimary,
-                              fontSize: 12,
-                              fontWeight: '600',
-                            }}
-                          >
-                            {d}天后
-                          </Text>
-                          <LineIcon name="x" size={11} color={theme.textTertiary} />
-                        </Pressable>
-                      ))
-                    )}
-                  </View>
+                      <Pressable
+                        hitSlop={6}
+                        onPress={(e) => {
+                          e.stopPropagation();
+                          handleDeleteCustomPlan(plan.id);
+                        }}
+                      >
+                        <LineIcon
+                          name="x"
+                          size={11}
+                          color={active ? theme.onAccent : theme.textTertiary}
+                        />
+                      </Pressable>
+                    </Pressable>
+                  );
+                })}
 
+                <Pressable
+                  style={[
+                    styles.quotaPill,
+                    {
+                      backgroundColor: customEditorOpen ? theme.mint : theme.sunken,
+                      borderWidth: StyleSheet.hairlineWidth,
+                      borderColor: theme.cardBorder,
+                    },
+                  ]}
+                  onPress={() => {
+                    hapticSelection();
+                    setCustomEditorOpen((v) => !v);
+                  }}
+                >
+                  <Text
+                    style={{
+                      color: customEditorOpen ? theme.onMint : theme.accent,
+                      fontWeight: '700',
+                      fontSize: 12,
+                    }}
+                  >
+                    + 自定义节奏
+                  </Text>
+                </Pressable>
+              </ScrollView>
+
+              {customEditorOpen && (
+                <View style={styles.customScheduleBox}>
                   <View style={styles.customAddRow}>
                     <TextInput
-                      value={customDayInput}
-                      onChangeText={(t) => setCustomDayInput(t.replace(/[^\d]/g, ''))}
-                      keyboardType="number-pad"
-                      placeholder="输入天数（如 3 / 10 / 30）"
+                      value={customPlanInput}
+                      onChangeText={setCustomPlanInput}
+                      placeholder="输入复习天数，如 1/2/3/4 或 1/3/7/14"
                       placeholderTextColor={theme.textTertiary}
+                      autoCapitalize="none"
+                      autoCorrect={false}
                       style={[
                         styles.customDayInput,
                         {
@@ -712,23 +1026,28 @@ export default function StudyPlanScreen() {
                     />
                     <Pressable
                       style={[styles.customAddBtn, { backgroundColor: theme.accent }]}
-                      onPress={() => handleAddCustomDay()}
+                      onPress={handleSaveCustomPlan}
                     >
                       <Text style={{ color: theme.onAccent, fontSize: 12, fontWeight: '700' }}>
-                        + 添加
+                        添加胶囊
                       </Text>
                     </Pressable>
                   </View>
 
                   <View style={styles.quickDaysRow}>
                     {QUICK_ADD_DAYS.map((d) => {
-                      const added = customOffsets.includes(d);
+                      const currentTokens = parseOffsetsFromInput(customPlanInput);
+                      const added = currentTokens.includes(d);
                       return (
                         <Pressable
                           key={d}
-                          onPress={() =>
-                            added ? handleRemoveCustomDay(d) : handleAddCustomDay(d)
-                          }
+                          onPress={() => {
+                            hapticSelection();
+                            const next = added
+                              ? currentTokens.filter((v) => v !== d)
+                              : normalizeOffsets([...currentTokens, d]);
+                            setCustomPlanInput(formatOffsetsLabel(next));
+                          }}
                           style={[
                             styles.quickDayChip,
                             {
@@ -757,7 +1076,7 @@ export default function StudyPlanScreen() {
         </Pressable>
       </Modal>
 
-      {/* 导入自定义词书弹窗（支持 Excel .xlsx / CSV 文件导入 + 文本粘贴） */}
+      {/* 导入自定义词书弹窗 */}
       <Modal
         visible={importOpen}
         transparent
@@ -789,7 +1108,6 @@ export default function StudyPlanScreen() {
               ]}
             />
 
-            {/* Excel / CSV 一键导入卡片 */}
             <Pressable
               style={[
                 styles.excelImportBtn,
@@ -1000,6 +1318,25 @@ const styles = StyleSheet.create({
   bookListContent: {
     gap: BOOK_OPTION_GAP,
   },
+  bookSwipeContainer: {
+    height: BOOK_OPTION_HEIGHT,
+    borderRadius: radius.md,
+    overflow: 'hidden',
+    position: 'relative',
+  },
+  bookSwipeActions: {
+    position: 'absolute',
+    top: 0,
+    right: 0,
+    bottom: 0,
+    width: BOOK_SWIPE_REVEAL_WIDTH,
+    flexDirection: 'row',
+  },
+  bookSwipeActionBtn: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
   bookOption: {
     height: BOOK_OPTION_HEIGHT,
     flexDirection: 'row',
@@ -1042,33 +1379,25 @@ const styles = StyleSheet.create({
     marginTop: 12,
     gap: 8,
   },
-  quotaPills: {
+  quotaPillsScroll: {
     flexDirection: 'row',
-    flexWrap: 'wrap',
+    alignItems: 'center',
     gap: 8,
+    paddingRight: 8,
   },
   quotaPill: {
     paddingHorizontal: 12,
     paddingVertical: 7,
     borderRadius: radius.pill,
   },
+  customPlanCapsule: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+  },
   customScheduleBox: {
     marginTop: 4,
     gap: 8,
-  },
-  customTagWrap: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    gap: 6,
-  },
-  customDayTag: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
-    paddingHorizontal: 10,
-    paddingVertical: 5,
-    borderRadius: radius.pill,
-    borderWidth: StyleSheet.hairlineWidth,
   },
   customAddRow: {
     flexDirection: 'row',

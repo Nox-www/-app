@@ -237,6 +237,34 @@ function findReusedWords(sentence: string, candidates: readonly string[]): strin
   return result;
 }
 
+function normalizeDetailedMeanings(
+  value: unknown,
+  fallback: Word['meanings']
+): Array<{ pos: string; zh: string }> {
+  const result: Array<{ pos: string; zh: string }> = [];
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      if (typeof item === 'string') {
+        const text = cleanupText(item);
+        if (!text) continue;
+        const m = /^([a-zA-Z]{1,8}\.)\s*(.+)$/.exec(text);
+        if (m) result.push({ pos: m[1].trim(), zh: m[2].trim() });
+        else result.push({ pos: '', zh: text });
+      } else {
+        const rec = asRecord(item);
+        if (!rec) continue;
+        const pos = pickString(rec, ['pos', 'partOfSpeech', '词性']);
+        const zh = pickString(rec, ['zh', 'meaning', 'definition', 'cn', '释义', '详细释义']);
+        if (!zh) continue;
+        result.push({ pos, zh });
+      }
+      if (result.length >= 6) break;
+    }
+  }
+  if (result.length > 0) return result;
+  return fallback.map((m) => ({ pos: m.pos, zh: m.zh })).filter((m) => m.zh.trim().length > 0);
+}
+
 function normalizeCollocations(value: unknown): Array<{ en: string; zh: string }> {
   if (!Array.isArray(value)) return [];
   const result: Array<{ en: string; zh: string }> = [];
@@ -322,6 +350,10 @@ export function normalizeWordLookupResult(
     });
   }
 
+  const detailedMeanings = normalizeDetailedMeanings(
+    pickArray(record, ['detailedMeanings', 'meanings', 'definitions', '详细释义', '释义']),
+    word.meanings
+  );
   const coreNuance = pickString(record, [
     'coreNuance',
     'core',
@@ -363,6 +395,7 @@ export function normalizeWordLookupResult(
     wordId: word.id,
     spelling: word.spelling,
     targetLevel: profile.targetLevel,
+    detailedMeanings,
     coreNuance:
       coreNuance.length > 0 ? coreNuance : '（本次未返回核心神韵，可点右上角 🔄 重新生成）',
     aiMnemonic: aiMnemonic.length > 0 ? aiMnemonic : '（本次未返回助记，可点 🔄 重新生成）',

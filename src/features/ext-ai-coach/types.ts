@@ -60,6 +60,8 @@ export interface AiProviderPreset {
   hint: string;
 }
 
+export type TtsReadingStyle = 'natural' | 'clear_no_liaison' | 'word_by_word';
+
 export interface AiCoachSettings {
   providerId: string;
   baseUrl: string;
@@ -73,6 +75,7 @@ export interface AiCoachSettings {
   /** 统一可选云端 TTS 模型与音色（失败或关闭时自动回退本地免费 TTS） */
   ttsModel: string;
   ttsVoice: string;
+  ttsStyle: TtsReadingStyle;
   remoteTtsEnabled: boolean;
   /** 查词卡片未命中缓存时，是否自动生成（关闭后改为手动点按钮） */
   autoGenerateCard: boolean;
@@ -90,6 +93,7 @@ export const DEFAULT_AI_COACH_SETTINGS: AiCoachSettings = {
   sttModel: 'FunAudioLLM/SenseVoiceSmall',
   ttsModel: 'FunAudioLLM/CosyVoice2-0.5B',
   ttsVoice: 'FunAudioLLM/CosyVoice2-0.5B:alex',
+  ttsStyle: 'natural',
   remoteTtsEnabled: false,
   autoGenerateCard: true,
   autoExportSkill: true,
@@ -183,12 +187,45 @@ export interface SkillExportCounts {
  * 前 5 个字段严格满足 ExternalSkillSnapshot 契约，其余为本插件扩展字段，
  * 方便外部 AI 更精细地区分「加餐词 / 模糊词 / 拼错词」。
  */
+export interface SkillLearnerOverview {
+  activeBookTitle: string;
+  targetVocabSize: number;
+  learnedWordCount: number;
+  progressPercent: number;
+  masteredCount: number;
+  knownCount: number;
+  fuzzyCount: number;
+  unfamiliarCount: number;
+  dailyNewListQuota: number;
+}
+
+export interface SkillHardWordItem {
+  spelling: string;
+  zh: string;
+  unfamiliarCount: number;
+  wrongCount: number;
+  spellingWrongCount: number;
+  status: MasteryColorTag;
+}
+
+export interface SkillListeningItem {
+  title: string;
+  sourceType: string;
+  cueCount: number;
+}
+
 export interface SkillLearningState extends ExternalSkillSnapshot {
   schemaVersion: number;
   extraAddedWords: Array<{ spelling: string; zh: string }>;
   fuzzyWords: Array<{ spelling: string; zh: string }>;
   spellingErrorWords: Array<{ spelling: string; zh: string; errorCount: number }>;
   counts: SkillExportCounts;
+  /** 详细学习者全景画像（供外部 AI 替代内置教练深度分析） */
+  learnerOverview?: SkillLearnerOverview;
+  /** 全局历史最高不熟度 / 高频顽固词 Top 25 */
+  topUnfamiliarWords?: SkillHardWordItem[];
+  /** 最近在精听室学习过的文章 / 播客主题 */
+  recentListeningEpisodes?: SkillListeningItem[];
 }
 
 export interface SkillExportMeta {

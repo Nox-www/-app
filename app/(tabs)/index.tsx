@@ -80,6 +80,10 @@ function formatDatePill(dateKey: string): string {
   return `${Number.parseInt(parts[1], 10)}月${Number.parseInt(parts[2], 10)}日`;
 }
 
+/** 跨 Tab 切换持久化保持每个单元已揭开的单词状态（不再切回主界面后重新盖上） */
+const persistedRevealedByUnitKey: Record<string, Record<string, boolean>> = {};
+const prefetchedUnitAudioKeys = new Set<string>();
+
 export default function MainWordListScreen() {
   const theme = useAppTheme();
   const router = useRouter();
@@ -142,7 +146,7 @@ export default function MainWordListScreen() {
   );
 
   const loadDayUnits = useCallback(async () => {
-    setLoading(true);
+    setLoading((prev) => (units.length === 0 ? true : prev));
     try {
       const [books, allProg] = await Promise.all([listWordBooks(), listAllWordProgress()]);
       const activeBook =
@@ -239,10 +243,13 @@ export default function MainWordListScreen() {
     [units, activeUnitId]
   );
 
+  const unitRevealKey = activeUnit ? `${targetDateKey}:${activeUnit.id}` : '';
+
   const loadUnitWords = useCallback(async () => {
     if (!activeUnit || activeUnit.wordIds.length === 0) {
       setWords([]);
       setProgressMap({});
+      setRevealedIds({});
       return;
     }
     const [loadedWords, progMap] = await Promise.all([
@@ -260,8 +267,20 @@ export default function MainWordListScreen() {
     }
     setWords(ordered);
     setProgressMap(progMap);
-    setRevealedIds({});
-  }, [activeUnit]);
+    // 恢复该单元此前已揭开的单词状态（切去其他 Tab 再回来绝不重新盖上）
+    const savedRevealed = unitRevealKey ? persistedRevealedByUnitKey[unitRevealKey] : undefined;
+    setRevealedIds(savedRevealed ? { ...savedRevealed } : {});
+
+    // 静默后台预缓存当天当前 List 的有道发音，点击即播、断网可用
+    const prefetchKey = `${unitRevealKey}:${settings.accent}`;
+    if (ordered.length > 0 && !prefetchedUnitAudioKeys.has(prefetchKey)) {
+      prefetchedUnitAudioKeys.add(prefetchKey);
+      void audioService.prefetchWords(
+        ordered.map((w) => w.spelling),
+        settings.accent
+      );
+    }
+  }, [activeUnit, settings.accent, unitRevealKey]);
 
   useFocusEffect(
     useCallback(() => {
@@ -290,27 +309,42 @@ export default function MainWordListScreen() {
 
   // ---------- 单词行交互 ----------
 
+  /** 点击灰色遮挡区：揭开释义或单词，同时自动播放一遍有道发音，不增加不熟悉度 */
   const handleRevealOnly = useCallback(
     (wordId: string) => {
       closeActiveSwipe();
-      setRevealedIds((prev) => ({ ...prev, [wordId]: true }));
+      setRevealedIds((prev) => {
+        const next = { ...prev, [wordId]: true };
+        if (unitRevealKey) {
+          persistedRevealedByUnitKey[unitRevealKey] = next;
+        }
+        return next;
+      });
       const target = words.find((w) => w.id === wordId);
       if (target) {
         void audioService.speakWord(target.spelling, settings.accent, 1.0);
       }
     },
-    [closeActiveSwipe, settings.accent, words]
+    [closeActiveSwipe, settings.accent, unitRevealKey, words]
   );
 
+  /** 点击单词本体（或遮挡状态下点非遮罩区）：仅播放发音，不揭开遮罩、不增加不熟悉度 */
+  const handlePlayOnly = useCallback(
+    (word: Word) => {
+      closeActiveSwipe();
+      void audioService.speakWord(word.spelling, settings.accent, 1.0);
+    },
+    [closeActiveSwipe, settings.accent]
+  );
+
+  /** 英文与中文同时显现后，点击卡片空白/释义区：播放一遍音频并增加不熟悉度（带防误连点保护） */
   const handleWordTap = useCallback(
     async (word: Word) => {
       closeActiveSwipe();
-      setRevealedIds((prev) => ({ ...prev, [word.id]: true }));
       void audioService.speakWord(word.spelling, settings.accent, 1.0);
-
-      // 点击单词增加不熟度（带 3 秒 / 单次会话上限保护，防误连点）
       const gate = tryConsumeUnfamiliarIncrement(word.id);
       if (gate.allowed) {
+        hapticSelection();
         const updated = await adjustWordUnfamiliarCount(word.id, 1);
         setProgressMap((prev) => ({ ...prev, [word.id]: updated }));
       }
@@ -360,7 +394,7 @@ export default function MainWordListScreen() {
         inVocabNotebook: !curr.inVocabNotebook,
       });
       setProgressMap((prev) => ({ ...prev, [word.id]: updated }));
-      showToast(updated.inVocabNotebook ? `已加入生词本：${word.spelling}` : `已移出生词本：${word.spelling}`);
+      showToast(updated.inVocabNotebook ? `已加入词本：${word.spelling}` : `已移出词本：${word.spelling}`);
     },
     [showToast]
   );
@@ -619,6 +653,7 @@ export default function MainWordListScreen() {
               theme={theme}
               fontScale={settings.fontScale}
               onRevealOnly={handleRevealOnly}
+              onPlayOnly={handlePlayOnly}
               onWordTap={(w) => void handleWordTap(w)}
               onLongPress={handleLongPress}
               onIncrementUnfamiliar={(w) => void handleIncrementUnfamiliar(w)}

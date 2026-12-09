@@ -479,7 +479,7 @@ export function UniversalAiWordCard({
           <Text style={styles.emptyHint}>
             {configured
               ? '生成一次后自动缓存：下次翻到这张卡 0 延迟展示，双机同步也能带走。'
-              : '先到「我的 / 设置 → 🤖 AI 教练」填好 BaseURL、Model 与 API Key，再回来一键生成。'}
+              : '先到「我的 / 设置 → 统一 AI 接口中心」填好 BaseURL、Model 与 API Key，再回来一键生成。'}
           </Text>
           {configured ? (
             <Pressable
@@ -496,7 +496,7 @@ export function UniversalAiWordCard({
               accessibilityRole="button"
               style={styles.secondaryButton}
               onPress={() => {
-                router.push('/profile');
+                router.push('/settings');
               }}
             >
               <Text style={styles.secondaryButtonText}>去设置 API</Text>
@@ -523,6 +523,41 @@ export function UniversalAiWordCard({
 
       {result !== null ? (
         <View style={styles.content}>
+          {/* 详细释义（优先展示 AI 生成的多词性深度释义与引申义，旧缓存自动回退完整词典释义） */}
+          {(() => {
+            const detailList =
+              result.detailedMeanings && result.detailedMeanings.length > 0
+                ? result.detailedMeanings
+                : word.meanings;
+            if (detailList.length === 0) return null;
+            return (
+              <View style={styles.section}>
+                <View style={styles.sectionHead}>
+                  <Text style={styles.sectionTitle}>详细释义</Text>
+                  <Text style={styles.sectionHint}>多词性精解 · 引申与熟词僻义</Text>
+                </View>
+                <View style={styles.sunkenBox}>
+                  {detailList.map((m, idx) => (
+                    <Text
+                      key={`${m.pos}_${idx}`}
+                      style={[
+                        styles.bodyText,
+                        idx > 0 ? { marginTop: 6 } : null,
+                      ]}
+                    >
+                      {m.pos ? (
+                        <Text style={{ color: theme.accent, fontWeight: '700' }}>
+                          {m.pos}{' '}
+                        </Text>
+                      ) : null}
+                      {m.zh}
+                    </Text>
+                  ))}
+                </View>
+              </View>
+            );
+          })()}
+
           <View style={styles.section}>
             <View style={styles.sectionHead}>
               <Text style={styles.sectionIcon}>🎯</Text>
@@ -555,17 +590,30 @@ export function UniversalAiWordCard({
               {result.collocations.length === 0 ? (
                 <Text style={styles.mutedText}>本次未返回搭配，可点 🔄 重新生成。</Text>
               ) : (
-                result.collocations.map((collocation, index) => (
-                  <View
-                    key={collocation.en + '_' + String(index)}
-                    style={[styles.colloRow, index > 0 ? styles.colloRowDivider : null]}
-                  >
-                    <Text style={styles.colloEn}>{collocation.en}</Text>
-                    {collocation.zh.length > 0 ? (
-                      <Text style={styles.colloZh}>{collocation.zh}</Text>
-                    ) : null}
-                  </View>
-                ))
+                result.collocations.map((collocation, index) => {
+                  const stackVertical =
+                    collocation.en.length + collocation.zh.length > 20 ||
+                    collocation.zh.length > 9 ||
+                    collocation.en.length > 16;
+                  return (
+                    <View
+                      key={collocation.en + '_' + String(index)}
+                      style={[
+                        stackVertical ? styles.colloRowStacked : styles.colloRow,
+                        index > 0 ? styles.colloRowDivider : null,
+                      ]}
+                    >
+                      <Text style={stackVertical ? styles.colloEnStacked : styles.colloEn}>
+                        {collocation.en}
+                      </Text>
+                      {collocation.zh.length > 0 ? (
+                        <Text style={stackVertical ? styles.colloZhStacked : styles.colloZh}>
+                          {collocation.zh}
+                        </Text>
+                      ) : null}
+                    </View>
+                  );
+                })
               )}
             </View>
           </View>
@@ -591,9 +639,11 @@ export function UniversalAiWordCard({
                       style={styles.sentenceEn}
                       highlightStyle={styles.sentenceHighlight}
                     />
-                    {sentence.zh.length > 0 ? (
-                      <Text style={styles.sentenceZh}>{sentence.zh}</Text>
-                    ) : null}
+                    <Text style={styles.sentenceZh}>
+                      {sentence.zh.trim().length > 0
+                        ? sentence.zh
+                        : '（暂无中文译文，点击右上角刷新可补全）'}
+                    </Text>
                     {sentence.reusedLearnedWords.length > 0 ? (
                       <View style={styles.reuseRow}>
                         <Text style={styles.reuseLabel}>复现已学</Text>
@@ -988,20 +1038,34 @@ function createStyles(theme: AppTheme) {
     },
     colloRow: {
       flexDirection: 'row',
-      alignItems: 'flex-start',
+      alignItems: 'center',
       justifyContent: 'space-between',
-      paddingVertical: 5,
+      paddingVertical: 6,
+      gap: spacing.sm,
+    },
+    colloRowStacked: {
+      flexDirection: 'column',
+      alignItems: 'flex-start',
+      paddingVertical: 7,
+      gap: 3,
     },
     colloRowDivider: {
       borderTopWidth: StyleSheet.hairlineWidth,
       borderTopColor: theme.divider,
     },
     colloEn: {
-      flex: 1,
+      flexShrink: 0,
       fontSize: fontSize.body,
       fontWeight: '600',
       color: theme.accent,
-      lineHeight: 20,
+      lineHeight: 21,
+    },
+    colloEnStacked: {
+      width: '100%',
+      fontSize: fontSize.body,
+      fontWeight: '600',
+      color: theme.accent,
+      lineHeight: 21,
     },
     colloZh: {
       flexShrink: 1,
@@ -1009,6 +1073,13 @@ function createStyles(theme: AppTheme) {
       fontSize: fontSize.small,
       color: theme.textSecondary,
       textAlign: 'right',
+      lineHeight: 20,
+    },
+    colloZhStacked: {
+      width: '100%',
+      fontSize: fontSize.small,
+      color: theme.textSecondary,
+      textAlign: 'left',
       lineHeight: 20,
     },
     sentenceBlock: {

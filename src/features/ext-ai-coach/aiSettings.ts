@@ -15,6 +15,7 @@ import { Platform } from 'react-native';
 import { create } from 'zustand';
 
 import { PluginKVStore } from '@core/database/PluginKVStore';
+import { syncApiVaultSnapshot } from '@core/database/userCenterRepository';
 
 import { AiClient, AiClientError } from './AiClient';
 import {
@@ -42,7 +43,7 @@ export const AI_PROVIDER_PRESETS: readonly AiProviderPreset[] = [
     sttModel: 'FunAudioLLM/SenseVoiceSmall',
     ttsModel: 'FunAudioLLM/CosyVoice2-0.5B',
     ttsVoice: 'FunAudioLLM/CosyVoice2-0.5B:alex',
-    hint: '强烈推荐：只填 1 个 Key，同时支持 DeepSeek 对话、图片 OCR、免费语音转文字（SenseVoice）与云端语音。',
+    hint: '强烈推荐：只填 1 个 Key，同时支持 DeepSeek 对话、图片 OCR、SenseVoice 语音识别与 CosyVoice2 / MOSS-TTSD / Fish-Speech 朗读。',
   },
   {
     id: 'deepseek',
@@ -112,6 +113,72 @@ export const AI_PROVIDER_PRESETS: readonly AiProviderPreset[] = [
   },
 ];
 
+export interface TtsModelPreset {
+  id: string;
+  label: string;
+  model: string;
+  defaultVoiceSuffix: string;
+}
+
+/** 精选自然人声云端 TTS 模型预设（全部为公开可用模型，403 私有模型会自动跳过回退） */
+export const TTS_MODEL_PRESETS: Record<string, readonly TtsModelPreset[]> = {
+  siliconflow: [
+    { id: 'cosyvoice2', label: 'CosyVoice2（公开稳定·8音色）', model: 'FunAudioLLM/CosyVoice2-0.5B', defaultVoiceSuffix: 'alex' },
+    { id: 'moss_ttsd', label: 'MOSS-TTSD（播客级自然语调）', model: 'fnlp/MOSS-TTSD-v0.5', defaultVoiceSuffix: 'alex' },
+    { id: 'fish_speech', label: 'Fish-Speech 1.5（英文极自然）', model: 'fishaudio/fish-speech-1.5', defaultVoiceSuffix: 'alex' },
+  ],
+  openai: [
+    { id: 'gpt4o_tts', label: 'GPT-4o-mini-TTS（最自然）', model: 'gpt-4o-mini-tts', defaultVoiceSuffix: 'nova' },
+    { id: 'tts1hd', label: 'TTS-1-HD（高清）', model: 'tts-1-hd', defaultVoiceSuffix: 'alloy' },
+  ],
+  qwen: [
+    { id: 'cosyvoice_v1', label: 'CosyVoice-v1', model: 'cosyvoice-v1', defaultVoiceSuffix: 'longxiaochun' },
+  ],
+};
+
+export interface TtsVoicePreset {
+  id: string;
+  label: string;
+  voice: string;
+}
+
+/** 根据当前模型动态拼接硅基流动等平台的音色前缀 */
+export function buildVoiceForModel(providerId: string, model: string, voiceKey: string): string {
+  if (providerId === 'siliconflow' && model.includes('/')) {
+    const bare = voiceKey.includes(':') ? voiceKey.split(':').pop() ?? voiceKey : voiceKey;
+    return `${model}:${bare}`;
+  }
+  return voiceKey;
+}
+
+/** 各服务商常用云端 TTS 音色预设 */
+export const TTS_VOICE_PRESETS: Record<string, readonly TtsVoicePreset[]> = {
+  siliconflow: [
+    { id: 'alex', label: 'Alex · 沉稳男声', voice: 'FunAudioLLM/CosyVoice2-0.5B:alex' },
+    { id: 'anna', label: 'Anna · 温柔女声', voice: 'FunAudioLLM/CosyVoice2-0.5B:anna' },
+    { id: 'bella', label: 'Bella · 甜美女声', voice: 'FunAudioLLM/CosyVoice2-0.5B:bella' },
+    { id: 'benjamin', label: 'Benjamin · 磁性男声', voice: 'FunAudioLLM/CosyVoice2-0.5B:benjamin' },
+    { id: 'charles', label: 'Charles · 清晰男声', voice: 'FunAudioLLM/CosyVoice2-0.5B:charles' },
+    { id: 'claire', label: 'Claire · 知性女声', voice: 'FunAudioLLM/CosyVoice2-0.5B:claire' },
+    { id: 'david', label: 'David · 标准男声', voice: 'FunAudioLLM/CosyVoice2-0.5B:david' },
+    { id: 'diana', label: 'Diana · 活力女声', voice: 'FunAudioLLM/CosyVoice2-0.5B:diana' },
+  ],
+  openai: [
+    { id: 'alloy', label: 'Alloy · 中性均衡', voice: 'alloy' },
+    { id: 'nova', label: 'Nova · 自然女声', voice: 'nova' },
+    { id: 'shimmer', label: 'Shimmer · 清亮女声', voice: 'shimmer' },
+    { id: 'echo', label: 'Echo · 温润男声', voice: 'echo' },
+    { id: 'onyx', label: 'Onyx · 低沉男声', voice: 'onyx' },
+    { id: 'fable', label: 'Fable · 英伦叙事', voice: 'fable' },
+  ],
+  qwen: [
+    { id: 'longxiaochun', label: '龙小淳 · 温和女声', voice: 'longxiaochun' },
+    { id: 'longwan', label: '龙婉 · 清晰女声', voice: 'longwan' },
+    { id: 'longcheng', label: '龙橙 · 自然男声', voice: 'longcheng' },
+    { id: 'longhua', label: '龙华 · 知性女声', voice: 'longhua' },
+  ],
+};
+
 export function findAiProviderPreset(providerId: string): AiProviderPreset | undefined {
   return AI_PROVIDER_PRESETS.find((preset) => preset.id === providerId);
 }
@@ -142,25 +209,41 @@ export function sanitizeAiCoachSettings(raw: Partial<AiCoachSettings> | null): A
     raw.model,
     preset !== undefined ? preset.model : DEFAULT_AI_COACH_SETTINGS.model
   );
+  let ttsModel =
+    typeof raw.ttsModel === 'string'
+      ? raw.ttsModel.trim()
+      : preset?.ttsModel ?? DEFAULT_AI_COACH_SETTINGS.ttsModel;
+  let ttsVoice =
+    typeof raw.ttsVoice === 'string'
+      ? raw.ttsVoice.trim()
+      : preset?.ttsVoice ?? DEFAULT_AI_COACH_SETTINGS.ttsVoice;
+
+  // 自动迁移硅基流动私有不可访问模型 IndexTeam/IndexTTS-2 -> 公开可用模型
+  if (ttsModel === 'IndexTeam/IndexTTS-2') {
+    ttsModel = 'FunAudioLLM/CosyVoice2-0.5B';
+    ttsVoice = buildVoiceForModel('siliconflow', ttsModel, ttsVoice || 'alex');
+  }
+
   return {
     providerId,
     baseUrl,
     model,
-    apiKey: typeof raw.apiKey === 'string' ? raw.apiKey.trim() : '',
+    apiKey:
+      typeof raw.apiKey === 'string'
+        ? raw.apiKey.replace(/[\s\u200B-\u200D\uFEFF]/g, '')
+        : '',
     temperature: clampTemperature(raw.temperature),
     visionModel: readString(raw.visionModel, preset?.visionModel ?? model),
     sttModel:
       typeof raw.sttModel === 'string'
         ? raw.sttModel.trim()
         : preset?.sttModel ?? DEFAULT_AI_COACH_SETTINGS.sttModel,
-    ttsModel:
-      typeof raw.ttsModel === 'string'
-        ? raw.ttsModel.trim()
-        : preset?.ttsModel ?? DEFAULT_AI_COACH_SETTINGS.ttsModel,
-    ttsVoice:
-      typeof raw.ttsVoice === 'string'
-        ? raw.ttsVoice.trim()
-        : preset?.ttsVoice ?? DEFAULT_AI_COACH_SETTINGS.ttsVoice,
+    ttsModel,
+    ttsVoice,
+    ttsStyle:
+      raw.ttsStyle === 'clear_no_liaison' || raw.ttsStyle === 'word_by_word'
+        ? raw.ttsStyle
+        : 'natural',
     remoteTtsEnabled: raw.remoteTtsEnabled === true,
     autoGenerateCard:
       typeof raw.autoGenerateCard === 'boolean'
@@ -247,6 +330,12 @@ export async function loadAiCoachSettings(): Promise<AiCoachSettings> {
 export async function saveAiCoachSettings(next: AiCoachSettings): Promise<AiCoachSettings> {
   const clean = sanitizeAiCoachSettings(next);
   await PluginKVStore.set(AI_COACH_PLUGIN_ID, SETTINGS_KV_KEY, clean);
+  void syncApiVaultSnapshot({
+    providerId: clean.providerId,
+    baseUrl: clean.baseUrl,
+    model: clean.model,
+    apiKey: clean.apiKey,
+  }).catch(() => undefined);
   invalidateAiClientCache();
   useAiCoachSettingsStore.setState({ settings: clean, loaded: true, loadError: null });
   return clean;

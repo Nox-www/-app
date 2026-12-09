@@ -15,7 +15,9 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ActivityIndicator,
   Alert,
+  Platform,
   Pressable,
+  Share,
   StyleSheet,
   Text,
   TextInput,
@@ -31,6 +33,9 @@ import { describeAiError } from './AiClient';
 import {
   AI_PROVIDER_PRESETS,
   DEFAULT_AI_COACH_SETTINGS,
+  TTS_MODEL_PRESETS,
+  TTS_VOICE_PRESETS,
+  buildVoiceForModel,
   createAiClientFromSettings,
   loadAiCoachSettings,
   maskApiKey,
@@ -39,11 +44,24 @@ import {
 } from './aiSettings';
 import {
   AI_SKILL_DIR_NAME,
+  buildRichSkillLearningState,
+  buildSkillMarkdown,
   exportSkillNow,
   getSkillFileUris,
+  importExternalAiBackflowToTomorrow,
   readSkillExportMeta,
 } from './SkillAutoExporter';
-import type { AiCoachSettings, SkillExportMeta } from './types';
+import type { AiCoachSettings, SkillExportMeta, TtsReadingStyle } from './types';
+
+const TTS_STYLE_OPTIONS: ReadonlyArray<{
+  value: TtsReadingStyle;
+  label: string;
+  hint: string;
+}> = [
+  { value: 'natural', label: '自然连读', hint: '标准地道语流，高频时间轴同步高亮' },
+  { value: 'clear_no_liaison', label: '清晰不连读', hint: '词间加入轻停顿与清晰吐字，减少弱读吞音' },
+  { value: 'word_by_word', label: '逐词精听', hint: '逐词独立朗读，100% 绝对精准同步高亮' },
+];
 import {
   clearAllFollowUpHistories,
   clearAllWordCardCaches,
@@ -84,7 +102,14 @@ function formatDateTime(iso: string): string {
   );
 }
 
-export function AiCoachSettingsSection(_props: Record<string, never>) {
+export interface AiCoachSettingsSectionProps {
+  /** 'api_only' = 仅统一 AI 接口与 TTS；'skill_only' = 仅外部 AI Skill 栏目；默认 'all' */
+  mode?: 'all' | 'api_only' | 'skill_only';
+}
+
+export function AiCoachSettingsSection({ mode = 'all' }: AiCoachSettingsSectionProps) {
+  const showApiBlock = mode === 'all' || mode === 'api_only';
+  const showSkillBlock = mode === 'all' || mode === 'skill_only';
   const theme = useAppTheme();
   const styles = useMemo(() => createStyles(theme), [theme]);
 
@@ -93,6 +118,8 @@ export function AiCoachSettingsSection(_props: Record<string, never>) {
 
   const [draft, setDraft] = useState<AiCoachSettings>(settings);
   const [showKey, setShowKey] = useState(false);
+  const [backflowInput, setBackflowInput] = useState('');
+  const [backflowBusy, setBackflowBusy] = useState(false);
   const [showAdvancedModels, setShowAdvancedModels] = useState(false);
   const [busy, setBusy] = useState<BusyKind>(null);
   const [status, setStatus] = useState<StatusMessage | null>(null);
@@ -167,11 +194,55 @@ export function AiCoachSettingsSection(_props: Record<string, never>) {
       setDraft(saved);
       dirtyRef.current = false;
       const client = createAiClientFromSettings(saved);
-      const latency = await client.testConnection();
-      setStatus({
-        kind: 'ok',
-        text: '连接成功 · ' + String(latency) + ' ms · 模型 ' + saved.model,
-      });
+      try {
+        const latency = await client.testConnection();
+        setStatus({
+          kind: 'ok',
+          text: '连接成功 · ' + String(latency) + ' ms · 模型 ' + saved.model,
+        });
+        return;
+      } catch (firstErr: unknown) {
+        // 通义千问（阿里云百炼）智能区域/套餐探活：自动适配北京/新加坡国际站/Coding Plan 及 qwen-turbo 降级
+        const isQwen = saved.providerId === 'qwen' || /dashscope|qwen/i.test(saved.baseUrl + saved.model);
+        if (!isQwen || !saved.apiKey) throw firstErr;
+
+        const candidates: Array<{ baseUrl: string; model: string; tag: string }> = [];
+        if (saved.apiKey.startsWith('sk-sp-')) {
+          candidates.push(
+            { baseUrl: 'https://coding.dashscope.aliyuncs.com/v1', model: 'qwen3.5-plus', tag: '百炼 Coding Plan' },
+            { baseUrl: 'https://coding.dashscope.aliyuncs.com/v1', model: 'qwen-plus', tag: '百炼 Coding Plan' }
+          );
+        }
+        candidates.push(
+          { baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1', model: 'qwen-turbo', tag: '百炼中国站(turbo)' },
+          { baseUrl: 'https://dashscope-intl.aliyuncs.com/compatible-mode/v1', model: saved.model || 'qwen-plus', tag: '百炼国际站' },
+          { baseUrl: 'https://dashscope-intl.aliyuncs.com/compatible-mode/v1', model: 'qwen-turbo', tag: '百炼国际站(turbo)' },
+          { baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1', model: 'qwen-plus', tag: '百炼中国站(plus)' }
+        );
+
+        for (const cand of candidates) {
+          if (cand.baseUrl === saved.baseUrl && cand.model === saved.model) continue;
+          try {
+            const probeSettings: AiCoachSettings = {
+              ...saved,
+              baseUrl: cand.baseUrl,
+              model: cand.model,
+            };
+            const probeClient = createAiClientFromSettings(probeSettings);
+            const latency = await probeClient.testConnection();
+            const persisted = await saveAiCoachSettings(probeSettings);
+            setDraft(persisted);
+            setStatus({
+              kind: 'ok',
+              text: `已自动适配 ${cand.tag} · ${latency} ms · 模型 ${persisted.model}`,
+            });
+            return;
+          } catch {
+            // 继续尝试下一个区域/模型
+          }
+        }
+        throw firstErr;
+      }
     } catch (error: unknown) {
       setStatus({ kind: 'error', text: describeAiError(error) });
     } finally {
@@ -210,7 +281,26 @@ export function AiCoachSettingsSection(_props: Record<string, never>) {
     try {
       const available = await Sharing.isAvailableAsync();
       if (!available) {
-        setStatus({ kind: 'error', text: '当前设备不支持系统分享，请用文件管理器打开输出目录。' });
+        const state = await buildRichSkillLearningState();
+        const md = buildSkillMarkdown(state);
+        if (
+          Platform.OS === 'web' &&
+          typeof navigator !== 'undefined' &&
+          navigator.clipboard &&
+          typeof navigator.clipboard.writeText === 'function'
+        ) {
+          await navigator.clipboard.writeText(md);
+          setStatus({
+            kind: 'ok',
+            text: `已复制完整学习者画像 SKILL.md（${md.length} 字），可直接发给豆包 / ChatGPT / Gemini / Claude。`,
+          });
+        } else {
+          await Share.share({ title: 'SKILL.md', message: md });
+          setStatus({
+            kind: 'ok',
+            text: `已调起分享完整学习者画像（${md.length} 字）。`,
+          });
+        }
         return;
       }
       let current = meta;
@@ -234,6 +324,30 @@ export function AiCoachSettingsSection(_props: Record<string, never>) {
       setStatus({ kind: 'error', text: '分享失败：' + errorText(error) });
     }
   }, [meta]);
+
+  const handleImportBackflow = useCallback(async () => {
+    if (!backflowInput.trim()) return;
+    setBackflowBusy(true);
+    try {
+      const res = await importExternalAiBackflowToTomorrow(backflowInput);
+      if (res.added.length === 0) {
+        setStatus({
+          kind: 'error',
+          text: '未识别到有效英文单词，请粘贴 PARRO_TOMORROW: word1, word2 或英文词表。',
+        });
+      } else {
+        setBackflowInput('');
+        setStatus({
+          kind: 'ok',
+          text: `已加入明日背词计划（${res.targetDate}）共 ${res.added.length} 词：${res.added.join(', ')}`,
+        });
+      }
+    } catch (error: unknown) {
+      setStatus({ kind: 'error', text: '导入失败：' + errorText(error) });
+    } finally {
+      setBackflowBusy(false);
+    }
+  }, [backflowInput]);
 
   const handleClearCache = useCallback(() => {
     Alert.alert(
@@ -302,12 +416,19 @@ export function AiCoachSettingsSection(_props: Record<string, never>) {
       ? activePreset.hint
       : '任何兼容 OpenAI /chat/completions 的地址都可以：OneAPI、Ollama、vLLM、自建中转。';
 
+  const modelPresets =
+    TTS_MODEL_PRESETS[draft.providerId] ?? TTS_MODEL_PRESETS.siliconflow;
+  const voicePresets =
+    TTS_VOICE_PRESETS[draft.providerId] ?? TTS_VOICE_PRESETS.siliconflow;
+
   return (
     <View style={styles.card}>
-      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-        <LineIcon name="cpu" size={18} color={theme.accent} />
-        <Text style={styles.cardTitle}>统一 AI 接口中心（全软件一号通用）</Text>
-      </View>
+      {showApiBlock && (
+        <>
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+            <LineIcon name="cpu" size={18} color={theme.accent} />
+            <Text style={styles.cardTitle}>统一 AI 接口中心（全软件一号通用）</Text>
+          </View>
       <Text style={styles.cardDesc}>
         只需在这里填一次 API Key，全软件所有 AI 功能自动打通：查词解析、AI 妙记、纠音对讲机（语音识别+口语对话）、汉翻英闪卡、Miraa 截图 OCR 与朗读。
       </Text>
@@ -462,7 +583,31 @@ export function AiCoachSettingsSection(_props: Record<string, never>) {
 
           {draft.remoteTtsEnabled && (
             <>
-              <Text style={styles.label}>云端 TTS 模型</Text>
+              <Text style={styles.label}>云端 TTS 模型（公开自然人声，私有模型会自动回退）</Text>
+              <View style={styles.presetsWrap}>
+                {modelPresets.map((mp) => {
+                  const active = draft.ttsModel === mp.model;
+                  return (
+                    <Pressable
+                      key={mp.id}
+                      accessibilityRole="button"
+                      onPress={() => {
+                        const nextVoice = buildVoiceForModel(
+                          draft.providerId,
+                          mp.model,
+                          draft.ttsVoice || mp.defaultVoiceSuffix
+                        );
+                        update({ ttsModel: mp.model, ttsVoice: nextVoice });
+                      }}
+                      style={[styles.presetChip, active ? styles.presetChipActive : null]}
+                    >
+                      <Text style={[styles.presetText, active ? styles.presetTextActive : null]}>
+                        {mp.label}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
               <TextInput
                 value={draft.ttsModel}
                 onChangeText={(value) => update({ ttsModel: value })}
@@ -472,7 +617,29 @@ export function AiCoachSettingsSection(_props: Record<string, never>) {
                 autoCapitalize="none"
                 autoCorrect={false}
               />
-              <Text style={styles.label}>云端 TTS 音色（Voice）</Text>
+              <Text style={styles.label}>云端 TTS 音色（一键切换或下方自定义）</Text>
+              <View style={styles.presetsWrap}>
+                {voicePresets.map((vp) => {
+                  const resolvedVoice = buildVoiceForModel(
+                    draft.providerId,
+                    draft.ttsModel,
+                    vp.voice
+                  );
+                  const active = draft.ttsVoice === resolvedVoice || draft.ttsVoice === vp.voice;
+                  return (
+                    <Pressable
+                      key={vp.id}
+                      accessibilityRole="button"
+                      onPress={() => update({ ttsVoice: resolvedVoice })}
+                      style={[styles.presetChip, active ? styles.presetChipActive : null]}
+                    >
+                      <Text style={[styles.presetText, active ? styles.presetTextActive : null]}>
+                        {vp.label}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
               <TextInput
                 value={draft.ttsVoice}
                 onChangeText={(value) => update({ ttsVoice: value })}
@@ -484,6 +651,27 @@ export function AiCoachSettingsSection(_props: Record<string, never>) {
               />
             </>
           )}
+
+          <Text style={styles.label}>精听朗读风格（连读 / 不连读 / 逐词同步）</Text>
+          <View style={styles.segment}>
+            {TTS_STYLE_OPTIONS.map((opt) => {
+              const active = (draft.ttsStyle ?? 'natural') === opt.value;
+              return (
+                <Pressable
+                  key={opt.value}
+                  style={[styles.segmentItem, active ? styles.segmentItemActive : null]}
+                  onPress={() => update({ ttsStyle: opt.value })}
+                >
+                  <Text style={[styles.segmentText, active ? styles.segmentTextActive : null]}>
+                    {opt.label}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </View>
+          <Text style={styles.hint}>
+            {TTS_STYLE_OPTIONS.find((o) => o.value === (draft.ttsStyle ?? 'natural'))?.hint}
+          </Text>
         </View>
       )}
 
@@ -631,9 +819,13 @@ export function AiCoachSettingsSection(_props: Record<string, never>) {
           )}
         </Pressable>
       </View>
+      </>
+      )}
 
-      <View style={styles.divider} />
+      {mode === 'all' && <View style={styles.divider} />}
 
+      {showSkillBlock && (
+        <>
       <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
         <LineIcon name="package" size={17} color={theme.accent} />
         <Text style={styles.subTitle}>外部 AI Skill（vocab-memory-coach）</Text>
@@ -691,7 +883,7 @@ export function AiCoachSettingsSection(_props: Record<string, never>) {
           {busy === 'export' ? (
             <ActivityIndicator size="small" color={theme.onAccent} />
           ) : (
-            <Text style={styles.primaryButtonText}>立即刷新 SKILL.md</Text>
+            <Text style={styles.primaryButtonText}>立即刷新画像</Text>
           )}
         </Pressable>
         <Pressable
@@ -702,9 +894,47 @@ export function AiCoachSettingsSection(_props: Record<string, never>) {
             void handleShare();
           }}
         >
-          <Text style={styles.secondaryButtonText}>分享 SKILL.md</Text>
+          <Text style={styles.secondaryButtonText}>分享 / 复制画像</Text>
         </Pressable>
       </View>
+
+      <Text style={styles.label}>导入外部 AI 推荐词 → 明日背词计划</Text>
+      <Text style={styles.hint}>
+        和豆包 / ChatGPT / Gemini 聊完后，粘贴它输出的 PARRO_TOMORROW: word1, word2 或任意英文词表，一键加入明天加餐池。
+      </Text>
+      <TextInput
+        value={backflowInput}
+        onChangeText={setBackflowInput}
+        placeholder="粘贴 PARRO_TOMORROW: ubiquitous, mitigate..."
+        placeholderTextColor={theme.textTertiary}
+        style={[styles.input, { minHeight: 56, textAlignVertical: 'top' }]}
+        multiline
+        autoCapitalize="none"
+        autoCorrect={false}
+      />
+      <View style={styles.buttonRow}>
+        <Pressable
+          accessibilityRole="button"
+          disabled={backflowBusy || !backflowInput.trim()}
+          style={[
+            styles.primaryButton,
+            backflowBusy || !backflowInput.trim() ? styles.buttonDisabled : null,
+          ]}
+          onPress={() => {
+            void handleImportBackflow();
+          }}
+        >
+          {backflowBusy ? (
+            <ActivityIndicator size="small" color={theme.onAccent} />
+          ) : (
+            <Text style={styles.primaryButtonText}>一键加入明日计划</Text>
+          )}
+        </Pressable>
+      </View>
+
+      {mode === 'skill_only' && status !== null ? (
+        <Text style={[styles.statusText, { color: statusColor }]}>{status.text}</Text>
+      ) : null}
 
       <View style={styles.divider} />
 
@@ -733,6 +963,8 @@ export function AiCoachSettingsSection(_props: Record<string, never>) {
       <Text style={styles.footnote}>
         输出目录固定为 document/{AI_SKILL_DIR_NAME}/，App 每次背词结束都会覆盖写入，外部 AI 无需重新配置。
       </Text>
+      </>
+      )}
     </View>
   );
 }

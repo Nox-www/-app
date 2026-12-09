@@ -416,28 +416,36 @@ export function ZhToEnFlashcardView({
                   </Text>
                 </View>
 
-                {cardMode === 'en' ? (
-                  <Pressable
-                    accessibilityLabel="放大卡片查看完整解析"
-                    hitSlop={10}
-                    style={[styles.expandPillBtn, { backgroundColor: theme.sunken }]}
-                    onPress={() => setExpandedOpen(true)}
-                  >
-                    <LineIcon name="maximize-2" size={13} color={theme.accent} />
-                    <Text style={{ color: theme.accent, fontSize: 12, fontWeight: '600' }}>
-                      放大详情
-                    </Text>
-                  </Pressable>
-                ) : currentFeedback !== undefined ? (
+                {currentFeedback !== undefined ? (
                   <Text pointerEvents="none" style={[styles.markedTag, { color: theme.textTertiary }]}>
                     已标记
                   </Text>
                 ) : null}
               </View>
 
-              <View style={styles.centerBlock} pointerEvents="none">
+              <View style={styles.centerBlock} pointerEvents={cardMode === 'en' ? 'box-none' : 'none'}>
                 {frontMeanings.length === 0 ? (
                   <Text style={[styles.frontMeaning, { color: theme.textPrimary }]}>暂无释义</Text>
+                ) : cardMode === 'en' ? (
+                  <Pressable
+                    accessibilityLabel="点击黄色释义放大查看详情"
+                    style={[styles.minimalSupplementPill, { backgroundColor: theme.highlightYellow }]}
+                    onPress={() => setExpandedOpen(true)}
+                  >
+                    <Text
+                      style={{
+                        color: theme.highlightYellowText,
+                        fontSize: 15,
+                        fontWeight: '600',
+                        textAlign: 'center',
+                      }}
+                      numberOfLines={2}
+                    >
+                      {frontMeanings
+                        .map((m) => (m.pos.trim() ? `${m.pos.trim()} ${m.zh}` : m.zh))
+                        .join('；')}
+                    </Text>
+                  </Pressable>
                 ) : (
                   frontMeanings.map((meaning, idx) => (
                     <View key={idx} style={styles.frontMeaningBlock}>
@@ -457,26 +465,13 @@ export function ZhToEnFlashcardView({
                 )}
               </View>
 
-              {cardMode === 'en' ? (
-                <Pressable
-                  style={styles.bottomHintRow}
-                  hitSlop={8}
-                  onPress={() => setExpandedOpen(true)}
-                >
-                  <LineIcon name="maximize-2" size={13} color={theme.accent} />
-                  <Text style={[styles.flipHint, { color: theme.accent, fontWeight: '600' }]}>
-                    点击放大卡片查看 AI 妙记与例句
-                  </Text>
-                </Pressable>
-              ) : (
-                <View style={styles.bottomHintRow} pointerEvents="none">
-                  <LineIcon name="rotate-ccw" size={12} color={theme.textTertiary} />
-                  <Text style={[styles.flipHint, { color: theme.textTertiary }]}>
-                    点左逆转 · 点右顺转
-                  </Text>
-                  <LineIcon name="rotate-cw" size={12} color={theme.textTertiary} />
-                </View>
-              )}
+              <View style={styles.bottomHintRow} pointerEvents="none">
+                <LineIcon name="rotate-ccw" size={12} color={theme.textTertiary} />
+                <Text style={[styles.flipHint, { color: theme.textTertiary }]}>
+                  点左逆转 · 点右顺转
+                </Text>
+                <LineIcon name="rotate-cw" size={12} color={theme.textTertiary} />
+              </View>
             </View>
           </Animated.View>
 
@@ -514,19 +509,7 @@ export function ZhToEnFlashcardView({
                   </Text>
                 </View>
 
-                {cardMode === 'zh' ? (
-                  <Pressable
-                    accessibilityLabel="放大卡片查看完整解析"
-                    hitSlop={10}
-                    style={[styles.expandPillBtn, { backgroundColor: theme.sunken }]}
-                    onPress={() => setExpandedOpen(true)}
-                  >
-                    <LineIcon name="maximize-2" size={13} color={theme.accent} />
-                    <Text style={{ color: theme.accent, fontSize: 12, fontWeight: '600' }}>
-                      放大详情
-                    </Text>
-                  </Pressable>
-                ) : currentFeedback !== undefined ? (
+                {currentFeedback !== undefined ? (
                   <Text pointerEvents="none" style={[styles.markedTag, { color: theme.textTertiary }]}>
                     已标记
                   </Text>
@@ -562,10 +545,9 @@ export function ZhToEnFlashcardView({
 
                 {minimalEnSupplement.length > 0 && (
                   <Pressable
+                    accessibilityLabel="点击黄色释义放大查看详情"
                     style={[styles.minimalSupplementPill, { backgroundColor: theme.highlightYellow }]}
-                    onPress={() => {
-                      if (cardMode === 'zh') setExpandedOpen(true);
-                    }}
+                    onPress={() => setExpandedOpen(true)}
                   >
                     <Text
                       style={{
@@ -581,26 +563,13 @@ export function ZhToEnFlashcardView({
                 )}
               </View>
 
-              {cardMode === 'zh' ? (
-                <Pressable
-                  style={styles.bottomHintRow}
-                  hitSlop={8}
-                  onPress={() => setExpandedOpen(true)}
-                >
-                  <LineIcon name="maximize-2" size={13} color={theme.accent} />
-                  <Text style={[styles.flipHint, { color: theme.accent, fontWeight: '600' }]}>
-                    点击放大卡片查看 AI 妙记与例句
-                  </Text>
-                </Pressable>
-              ) : (
-                <View style={styles.bottomHintRow} pointerEvents="none">
-                  <LineIcon name="rotate-ccw" size={12} color={theme.textTertiary} />
-                  <Text style={[styles.flipHint, { color: theme.textTertiary }]}>
-                    点左逆转 · 点右顺转
-                  </Text>
-                  <LineIcon name="rotate-cw" size={12} color={theme.textTertiary} />
-                </View>
-              )}
+              <View style={styles.bottomHintRow} pointerEvents="none">
+                <LineIcon name="rotate-ccw" size={12} color={theme.textTertiary} />
+                <Text style={[styles.flipHint, { color: theme.textTertiary }]}>
+                  点左逆转 · 点右顺转
+                </Text>
+                <LineIcon name="rotate-cw" size={12} color={theme.textTertiary} />
+              </View>
             </View>
           </Animated.View>
         </Animated.View>

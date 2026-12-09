@@ -15,6 +15,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
+  BackHandler,
   PanResponder,
   Pressable,
   ScrollView,
@@ -226,7 +227,35 @@ export function MiraaReaderScreen({ studio, onAttachText }: MiraaReaderScreenPro
   const isPlaying = snapshot.status === 'playing';
   const totalCues = episode?.cues.length ?? 0;
   const activeCueIdx = Math.max(0, Math.min(snapshot.activeCueIndex, Math.max(0, totalCues - 1)));
-  const activeTokenIndex = isPlaying ? snapshot.activeTokenIndex : -1;
+  // 暂停状态下点击句子中的单词时同样保持高亮显示
+  const activeTokenIndex = snapshot.activeTokenIndex;
+
+  // 三级菜单（播放器）返回二级菜单（素材库）：Android 硬件返回键 + 左边缘右滑手势
+  useEffect(() => {
+    const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+      studio.closeEpisode();
+      return true;
+    });
+    return () => sub.remove();
+  }, [studio]);
+
+  const edgeBackResponder = useMemo(
+    () =>
+      PanResponder.create({
+        onStartShouldSetPanResponder: () => false,
+        onMoveShouldSetPanResponder: (evt, gs) =>
+          evt.nativeEvent.pageX < 42 &&
+          gs.dx > 14 &&
+          Math.abs(gs.dx) > Math.abs(gs.dy) * 1.5,
+        onPanResponderRelease: (_evt, gs) => {
+          if (gs.dx > 56 && Math.abs(gs.dx) > Math.abs(gs.dy) * 1.4) {
+            hapticSelection();
+            studio.closeEpisode();
+          }
+        },
+      }),
+    [studio]
+  );
 
   // 加载今日待背/生词表，以 lemon 底标出
   useEffect(() => {
@@ -338,8 +367,29 @@ export function MiraaReaderScreen({ studio, onAttachText }: MiraaReaderScreenPro
     [episode]
   );
 
-  // 点句中单词：暂停并打开全 App 唯一「统一查词卡 Sheet」（§5.5）
+  // 单击单词：
+  //   - 非当前高亮句：仅选中/切换到该句子
+  //   - 当前高亮句：直接高亮该单词并跳到该词音频位置（播放中则从该词续播；暂停则仅高亮不播放）
   const handleTapWord = useCallback(
+    (cue: SubtitleCue, cueIndex: number, tokenIndex: number) => {
+      setActionCueId(null);
+      hapticSelection();
+      if (captionMode === 'blind') {
+        setBlindPeekCueId((curr) => (curr === cue.id ? null : cue.id));
+      }
+      if (cueIndex !== activeCueIdx) {
+        studio.setMode('listen');
+        studio.seekToCue(cueIndex);
+        return;
+      }
+      studio.setMode('listen');
+      studio.seekToWord(cueIndex, tokenIndex, isPlaying);
+    },
+    [activeCueIdx, captionMode, isPlaying, studio]
+  );
+
+  // 长按单词：弹出全 App 唯一「统一查词卡 Sheet」（释义卡片）
+  const handleLongPressWord = useCallback(
     (cue: SubtitleCue, cueIndex: number, token: WordTimingToken) => {
       const word = token.normalizedWord ?? normalizeTokenWord(token.text);
       if (!word) return;
@@ -405,7 +455,7 @@ export function MiraaReaderScreen({ studio, onAttachText }: MiraaReaderScreenPro
         content: cue.enText,
         translation: cue.zhText,
       });
-      studio.showToast('已收藏到「我的 → 生词本 → 收藏句」');
+      studio.showToast('已收藏到「我的 → 词本 → 收藏句」');
     },
     [addFavorite, episode?.title, studio]
   );
@@ -422,18 +472,27 @@ export function MiraaReaderScreen({ studio, onAttachText }: MiraaReaderScreenPro
     [captionMode, handleSelectCaptionMode]
   );
 
-  // 胶囊选项：播放坞 ⟲ 向上弹出
+  // 胶囊选项：播放坞 循环（关 / 单句 / 全文），真正驱动底层引擎循环模式
   const loopOptions = useMemo<CapsuleExpandOption[]>(
     () => [
-      { id: 'off', label: '关', active: loopMode === 'off', onPress: () => setLoopMode('off') },
+      {
+        id: 'off',
+        label: '顺序',
+        active: loopMode === 'off',
+        onPress: () => {
+          setLoopMode('off');
+          studio.setLoopMode('off');
+          studio.showToast('顺序播放');
+        },
+      },
       {
         id: 'single',
         label: '单句',
         active: loopMode === 'single',
         onPress: () => {
           setLoopMode('single');
-          studio.seekToCue(activeCueIdx);
-          studio.showToast('单句循环');
+          studio.setLoopMode('single');
+          studio.showToast('已开启单句循环');
         },
       },
       {
@@ -442,25 +501,29 @@ export function MiraaReaderScreen({ studio, onAttachText }: MiraaReaderScreenPro
         active: loopMode === 'all',
         onPress: () => {
           setLoopMode('all');
-          studio.showToast('全文顺序播放');
+          studio.setLoopMode('all');
+          studio.showToast('已开启全文循环');
         },
       },
     ],
-    [activeCueIdx, loopMode, studio]
+    [loopMode, studio]
   );
 
-  // 胶囊选项：播放坞 1.0x 向上弹出
+  // 胶囊选项：播放坞 倍速（全部统一三位数 x.xx x，胶囊尺寸完全一致）
   const rateOptions = useMemo<CapsuleExpandOption[]>(
     () =>
-      RATE_OPTIONS.map((r) => ({
-        id: String(r),
-        label: `${r}x`,
-        active: Math.abs(prefs.rate - r) < 0.01,
-        onPress: () => {
-          studio.setRate(r);
-          studio.showToast(`播放倍速：${r}x`);
-        },
-      })),
+      RATE_OPTIONS.map((r) => {
+        const label = `${r.toFixed(2)}x`;
+        return {
+          id: String(r),
+          label,
+          active: Math.abs(prefs.rate - r) < 0.01,
+          onPress: () => {
+            studio.setRate(r);
+            studio.showToast(`播放倍速：${label}`);
+          },
+        };
+      }),
     [prefs.rate, studio]
   );
 
@@ -478,9 +541,21 @@ export function MiraaReaderScreen({ studio, onAttachText }: MiraaReaderScreenPro
 
   const echoActive = studio.echo.cueId !== null;
   const isRecordingEcho = studio.echo.isRecording || studio.recorderState.isRecording;
+  const isLocalTrackAligned =
+    episode.localUriOrUrl.length === 0 &&
+    episode.cues.length > 0 &&
+    episode.cues.every(
+      (c) =>
+        Array.isArray(c.wordTokens) &&
+        c.wordTokens.some((t) => typeof t.endMs === 'number' && t.endMs > (t.startMs ?? 0))
+    );
 
   return (
-    <SafeAreaView style={[styles.safe, { backgroundColor: theme.bg }]} edges={['top']}>
+    <SafeAreaView
+      {...edgeBackResponder.panHandlers}
+      style={[styles.safe, { backgroundColor: theme.bg }]}
+      edges={['top']}
+    >
       {/* ================= 顶栏固定高 48px：← | 标题 | [英+中 ⌄] ================= */}
       <View style={styles.topBar}>
         <Pressable hitSlop={8} style={styles.topBackBtn} onPress={studio.closeEpisode}>
@@ -531,6 +606,49 @@ export function MiraaReaderScreen({ studio, onAttachText }: MiraaReaderScreenPro
           )}
         />
       </View>
+
+      {/* 无自带音视频文件时：一键生成永久本地音轨并校准词级同步条 */}
+      {episode.localUriOrUrl.length === 0 && totalCues > 0 && prefs.ai.remoteTtsEnabled && (
+        <View style={styles.trackSyncBannerWrap}>
+          <Pressable
+            disabled={studio.preparingTrack !== null}
+            onPress={() => {
+              hapticSelection();
+              void studio.prepareLocalAudioTrack();
+            }}
+            style={[
+              styles.trackSyncBanner,
+              {
+                backgroundColor: isLocalTrackAligned ? theme.semantic.mintGreen.bg : theme.accentSoft,
+                borderColor: isLocalTrackAligned ? theme.semantic.mintGreen.border : theme.cardBorder,
+              },
+            ]}
+          >
+            {studio.preparingTrack !== null ? (
+              <ActivityIndicator size="small" color={theme.accent} />
+            ) : (
+              <LineIcon
+                name={isLocalTrackAligned ? 'check-circle' : 'download-cloud'}
+                size={14}
+                color={isLocalTrackAligned ? theme.semantic.mintGreen.fg : theme.accent}
+              />
+            )}
+            <Text
+              style={{
+                color: isLocalTrackAligned ? theme.semantic.mintGreen.fg : theme.accent,
+                fontSize: 12,
+                fontWeight: '600',
+              }}
+              numberOfLines={1}
+            >
+              {studio.preparingTrack ??
+                (isLocalTrackAligned
+                  ? '本地音轨已永久缓存并完成词级对齐 · 重开秒播'
+                  : '一键生成永久本地音轨并自动校准音画同步')}
+            </Text>
+          </Pressable>
+        </View>
+      )}
 
       {/* 可折叠视频画面（仅视频素材） */}
       {episode.mediaType === 'video' && studio.videoPlayer !== null && (
@@ -702,8 +820,9 @@ export function MiraaReaderScreen({ studio, onAttachText }: MiraaReaderScreenPro
                             <Pressable
                               key={String(tokenIndex)}
                               hitSlop={2}
-                              disabled={!norm && !rubyParts}
-                              onPress={() => handleTapWord(cue, cueIndex, token)}
+                              onPress={() => handleTapWord(cue, cueIndex, tokenIndex)}
+                              onLongPress={() => handleLongPressWord(cue, cueIndex, token)}
+                              delayLongPress={260}
                               style={[
                                 styles.tokenPill,
                                 { backgroundColor: bg },
@@ -870,25 +989,38 @@ export function MiraaReaderScreen({ studio, onAttachText }: MiraaReaderScreenPro
           ]}
         >
           <View style={styles.controlsRow}>
-            {/* 1. 循环（向上浮层弹出 关 / 单句 / 全文） */}
+            {/* 1. 循环（与倍速完全等大的 64×34 胶囊，向上弹出统一尺寸选项） */}
             <CapsuleExpand
               direction="up"
-              capsuleHeight={36}
+              capsuleHeight={34}
+              uniformOptionWidth={64}
               options={loopOptions}
               renderTrigger={({ open, toggle }) => (
                 <Pressable
                   hitSlop={6}
                   onPress={toggle}
                   style={[
-                    styles.dockBtn,
-                    (open || loopMode !== 'off') && { backgroundColor: theme.accentSoft },
+                    styles.uniformDockPill,
+                    {
+                      backgroundColor:
+                        open || loopMode !== 'off' ? theme.mint : theme.sunken,
+                    },
                   ]}
                 >
                   <LineIcon
                     name="repeat"
-                    size={18}
-                    color={loopMode !== 'off' || open ? theme.accent : theme.textSecondary}
+                    size={14}
+                    color={loopMode !== 'off' || open ? theme.onMint : theme.textSecondary}
                   />
+                  <Text
+                    style={{
+                      color: loopMode !== 'off' || open ? theme.onMint : theme.textSecondary,
+                      fontSize: 11,
+                      fontWeight: '700',
+                    }}
+                  >
+                    {loopMode === 'single' ? '单句' : loopMode === 'all' ? '全文' : '顺序'}
+                  </Text>
                 </Pressable>
               )}
             />
@@ -940,17 +1072,18 @@ export function MiraaReaderScreen({ studio, onAttachText }: MiraaReaderScreenPro
               <LineIcon name="skip-forward" size={19} color={theme.textPrimary} />
             </Pressable>
 
-            {/* 5. 倍速（向上浮层弹出 0.75 / 1.0 / 1.25 / 1.5） */}
+            {/* 5. 倍速（与循环完全等大的 64×34 胶囊，三位数 x.xx x，向上弹出统一尺寸选项） */}
             <CapsuleExpand
               direction="up"
-              capsuleHeight={36}
+              capsuleHeight={34}
+              uniformOptionWidth={64}
               options={rateOptions}
               renderTrigger={({ open, toggle }) => (
                 <Pressable
                   hitSlop={6}
                   onPress={toggle}
                   style={[
-                    styles.ratePill,
+                    styles.uniformDockPill,
                     { backgroundColor: open ? theme.mint : theme.sunken },
                   ]}
                 >
@@ -961,7 +1094,7 @@ export function MiraaReaderScreen({ studio, onAttachText }: MiraaReaderScreenPro
                       fontWeight: '700',
                     }}
                   >
-                    {prefs.rate}x
+                    {prefs.rate.toFixed(2)}x
                   </Text>
                 </Pressable>
               )}
@@ -1019,6 +1152,20 @@ const styles = StyleSheet.create({
   captionPillText: {
     fontSize: 13,
     fontWeight: '600',
+  },
+  trackSyncBannerWrap: {
+    paddingHorizontal: 18,
+    paddingBottom: 6,
+  },
+  trackSyncBanner: {
+    height: 32,
+    borderRadius: radius.pill,
+    borderWidth: StyleSheet.hairlineWidth,
+    paddingHorizontal: 12,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
   },
   videoSection: {
     paddingHorizontal: 20,
@@ -1212,10 +1359,18 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
+  uniformDockPill: {
+    width: 64,
+    height: 34,
+    borderRadius: radius.pill,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 3,
+  },
   ratePill: {
-    height: 32,
-    minWidth: 46,
-    paddingHorizontal: 10,
+    height: 34,
+    width: 64,
     borderRadius: radius.pill,
     alignItems: 'center',
     justifyContent: 'center',

@@ -54,6 +54,8 @@ export interface CapsuleExpandProps {
   /** direction="down" 时的下拉面板宽度（默认 168）与最大高度（默认 248） */
   dropdownWidth?: number;
   dropdownMaxHeight?: number;
+  /** 可选统一胶囊宽度（用于倍速 / 循环等需要所有选项等宽对齐的浮层） */
+  uniformOptionWidth?: number;
   options: readonly CapsuleExpandOption[];
   renderTrigger: (args: { open: boolean; toggle: () => void }) => React.ReactNode;
   onOpenChange?: (open: boolean) => void;
@@ -125,6 +127,7 @@ export function CapsuleExpand({
   capsuleHeight = 36,
   dropdownWidth = 172,
   dropdownMaxHeight = 256,
+  uniformOptionWidth,
   options,
   renderTrigger,
   onOpenChange,
@@ -223,6 +226,13 @@ export function CapsuleExpand({
             shadow,
             {
               height: capsuleHeight,
+              ...(uniformOptionWidth
+                ? {
+                    width: uniformOptionWidth,
+                    justifyContent: 'center' as const,
+                    paddingHorizontal: 4,
+                  }
+                : {}),
               backgroundColor: bgColor,
               borderColor,
               opacity: pressed ? 0.85 : 1,

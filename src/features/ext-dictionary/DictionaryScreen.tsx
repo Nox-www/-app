@@ -730,6 +730,7 @@ export function DictionaryScreen() {
                   <LineIcon
                     name="star"
                     size={21}
+                    filled={inNotebook}
                     color={inNotebook ? theme.swipeStar : theme.textTertiary}
                   />
                 </Pressable>
@@ -901,6 +902,7 @@ export function DictionaryScreen() {
                                   <LineIcon
                                     name="star"
                                     size={15}
+                                    filled={isFavorited(currentWordId, def.example)}
                                     color={isFavorited(currentWordId, def.example) ? theme.swipeStar : theme.textTertiary}
                                   />
                                 </Pressable>
@@ -933,6 +935,7 @@ export function DictionaryScreen() {
                                 <LineIcon
                                   name="star"
                                   size={15}
+                                  filled={isFavorited(currentWordId, ex.en)}
                                   color={isFavorited(currentWordId, ex.en) ? theme.swipeStar : theme.textTertiary}
                                 />
                               </Pressable>

@@ -9,7 +9,7 @@
  *   - 学习设置 / AI 与 Skill / 同步配置 / 关于 Parro V3
  */
 
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert,
   Dimensions,
@@ -22,10 +22,17 @@ import {
   TextInput,
   View,
 } from 'react-native';
-import { useRouter } from 'expo-router';
+import { useLocalSearchParams, useRouter } from 'expo-router';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
+import { audioService } from '@core/audio/AudioService';
 import { LineIcon } from '@core/components/LineIcon';
+import { UserCenterSection } from '@core/components/UserCenterSection';
+import {
+  getWordBookById,
+  getWordsByIds,
+  listStudyListsByBook,
+} from '@core/database/repositories';
 import { useAppStore, useAppTheme } from '@core/state/appStore';
 import { useUserContentStore } from '@core/state/userContentStore';
 import {
@@ -138,6 +145,7 @@ function HueSliderCapsule({
 export default function ParroSettingsScreen() {
   const theme = useAppTheme();
   const router = useRouter();
+  const routeParams = useLocalSearchParams<{ expand?: string }>();
   const portal = usePortal();
 
   const settings = useAppStore((s) => s.settings);
@@ -154,10 +162,109 @@ export default function ParroSettingsScreen() {
   const [pickerOpen, setPickerOpen] = useState(false);
   const [hexDraft, setHexDraft] = useState(settings.themeSeed.hex);
   const [aiExpanded, setAiExpanded] = useState(false);
-  const [syncExpanded, setSyncExpanded] = useState(false);
+  const [skillExpanded, setSkillExpanded] = useState(false);
+  const [syncExpanded, setSyncExpanded] = useState(routeParams.expand === 'sync');
+  const [userCenterExpanded, setUserCenterExpanded] = useState(false);
+
+  useEffect(() => {
+    if (routeParams.expand === 'sync') {
+      setSyncExpanded(true);
+    }
+  }, [routeParams.expand]);
   const [editingTimeIdx, setEditingTimeIdx] = useState<number | null>(null);
   const [editHour, setEditHour] = useState(21);
   const [editMinute, setEditMinute] = useState(0);
+
+  // 当前词书有道发音离线缓存状态
+  const [activeBookTitle, setActiveBookTitle] = useState('');
+  const [activeBookSpellings, setActiveBookSpellings] = useState<string[]>([]);
+  const [cachedPronCount, setCachedPronCount] = useState(0);
+  const [prefetchRunning, setPrefetchRunning] = useState(false);
+  const [prefetchDone, setPrefetchDone] = useState(0);
+  const [prefetchTotal, setPrefetchTotal] = useState(0);
+  const prefetchSignalRef = useRef<{ cancelled: boolean }>({ cancelled: false });
+
+  useEffect(() => {
+    let alive = true;
+    void (async () => {
+      if (!settings.activeBookId) {
+        if (alive) {
+          setActiveBookTitle('');
+          setActiveBookSpellings([]);
+          setCachedPronCount(0);
+        }
+        return;
+      }
+      try {
+        const [book, lists] = await Promise.all([
+          getWordBookById(settings.activeBookId),
+          listStudyListsByBook(settings.activeBookId),
+        ]);
+        const wordIdSet = new Set<string>();
+        for (const l of lists) {
+          for (const id of l.wordIds) wordIdSet.add(id);
+        }
+        const ids = Array.from(wordIdSet);
+        const words = ids.length > 0 ? await getWordsByIds(ids) : [];
+        const spellings = words.map((w) => w.spelling);
+        const cached = await audioService.countCachedWords(spellings, settings.accent);
+        if (alive) {
+          setActiveBookTitle(book?.title ?? '当前词书');
+          setActiveBookSpellings(spellings);
+          setCachedPronCount(cached);
+        }
+      } catch {
+        // 忽略统计异常
+      }
+    })();
+    return () => {
+      alive = false;
+    };
+  }, [settings.accent, settings.activeBookId]);
+
+  useEffect(() => {
+    return () => {
+      prefetchSignalRef.current.cancelled = true;
+    };
+  }, []);
+
+  const handleToggleOfflinePronDownload = async () => {
+    hapticSelection();
+    if (prefetchRunning) {
+      prefetchSignalRef.current.cancelled = true;
+      setPrefetchRunning(false);
+      return;
+    }
+    if (activeBookSpellings.length === 0) {
+      Alert.alert('暂无可缓存词书', '请先在「词书计划」中选择一本在学词书。');
+      return;
+    }
+    const signal = { cancelled: false };
+    prefetchSignalRef.current = signal;
+    setPrefetchRunning(true);
+    setPrefetchDone(0);
+    setPrefetchTotal(activeBookSpellings.length);
+    try {
+      const res = await audioService.prefetchWordsWithProgress(
+        activeBookSpellings,
+        settings.accent,
+        {
+          concurrency: 3,
+          signal,
+          onProgress: (done, total, cached) => {
+            setPrefetchDone(done);
+            setPrefetchTotal(total);
+            setCachedPronCount(cached);
+          },
+        }
+      );
+      if (!signal.cancelled) {
+        setCachedPronCount(res.cachedCount);
+      }
+    } finally {
+      setPrefetchRunning(false);
+    }
+  };
 
   const swatchRowRef = useRef<any>(null);
   const [anchorY, setAnchorY] = useState(140);
@@ -472,6 +579,82 @@ export default function ParroSettingsScreen() {
             </Text>
           </Pressable>
 
+          {/* 一键离线缓存当前词书有道发音（支持进度条与暂停/继续，永久落盘） */}
+          <View
+            style={[
+              styles.row,
+              {
+                borderBottomColor: theme.divider,
+                flexDirection: 'column',
+                alignItems: 'stretch',
+                gap: 8,
+              },
+            ]}
+          >
+            <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+              <View style={{ flex: 1 }}>
+                <Text style={[styles.rowTitle, { color: theme.textPrimary }]}>
+                  离线缓存有道发音（{settings.accent === 'us' ? '美音' : '英音'}）
+                </Text>
+                <Text style={{ color: theme.textTertiary, fontSize: 12, marginTop: 2 }}>
+                  {activeBookSpellings.length > 0
+                    ? `${activeBookTitle} · ${
+                        prefetchRunning
+                          ? `正在缓存 ${prefetchDone} / ${prefetchTotal} 词`
+                          : `已缓存 ${cachedPronCount} / ${activeBookSpellings.length} 词（进入今日背词也会自动缓存当天 List）`
+                      }`
+                    : '选择在学词书后可一键下载离线发音'}
+                </Text>
+              </View>
+              <Pressable
+                hitSlop={6}
+                onPress={() => void handleToggleOfflinePronDownload()}
+                style={{
+                  paddingHorizontal: 12,
+                  paddingVertical: 6,
+                  borderRadius: 999,
+                  backgroundColor: prefetchRunning ? theme.semantic.peach.bg : theme.mint,
+                }}
+              >
+                <Text
+                  style={{
+                    color: prefetchRunning ? theme.semantic.peach.fg : theme.onMint,
+                    fontSize: 12,
+                    fontWeight: '700',
+                  }}
+                >
+                  {prefetchRunning ? '暂停' : cachedPronCount > 0 ? '继续缓存' : '一键缓存'}
+                </Text>
+              </Pressable>
+            </View>
+            {(prefetchRunning || (activeBookSpellings.length > 0 && cachedPronCount > 0)) && (
+              <View
+                style={{
+                  height: 5,
+                  borderRadius: 999,
+                  backgroundColor: theme.sunken,
+                  overflow: 'hidden',
+                }}
+              >
+                <View
+                  style={{
+                    height: '100%',
+                    borderRadius: 999,
+                    backgroundColor: theme.accent,
+                    width: `${Math.min(
+                      100,
+                      Math.round(
+                        ((prefetchRunning ? prefetchDone : cachedPronCount) /
+                          Math.max(1, prefetchRunning ? prefetchTotal : activeBookSpellings.length)) *
+                          100
+                      )
+                    )}%`,
+                  }}
+                />
+              </View>
+            )}
+          </View>
+
           <Pressable
             style={[styles.row, { borderBottomColor: theme.divider }]}
             onPress={() => {
@@ -710,7 +893,39 @@ export default function ParroSettingsScreen() {
                 { borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.divider },
               ]}
             >
-              <AiCoachSettingsSection />
+              <AiCoachSettingsSection mode="api_only" />
+            </View>
+          )}
+
+          {/* 外部 AI Skill（置于统一 AI 接口中心与导出外部 AI Skill 中间） */}
+          <Pressable
+            style={[styles.row, { borderBottomColor: theme.divider }]}
+            onPress={() => {
+              hapticSelection();
+              setSkillExpanded((v) => !v);
+            }}
+          >
+            <View style={{ flex: 1 }}>
+              <Text style={[styles.rowTitle, { color: theme.textPrimary }]}>外部 AI Skill</Text>
+              <Text style={{ color: theme.textTertiary, fontSize: 12, marginTop: 2 }}>
+                自动生成 SKILL.md · 今日状态同步 · 词卡缓存管理
+              </Text>
+            </View>
+            <LineIcon
+              name={skillExpanded ? 'chevron-up' : 'chevron-down'}
+              size={18}
+              color={theme.accent}
+            />
+          </Pressable>
+
+          {skillExpanded && (
+            <View
+              style={[
+                styles.expandedWrap,
+                { borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.divider },
+              ]}
+            >
+              <AiCoachSettingsSection mode="skill_only" />
             </View>
           )}
 
@@ -745,7 +960,7 @@ export default function ParroSettingsScreen() {
           )}
         </View>
 
-        {/* ================= 词库总词数量（置于设置最下方，点击 A-Z 浏览全词库） ================= */}
+        {/* ================= 词库总词数量 ================= */}
         <Text style={[styles.sectionLabel, { color: theme.textTertiary }]}>词库数据</Text>
         <View style={[styles.groupCard, { backgroundColor: theme.card, borderColor: theme.cardBorder }]}>
           <Pressable
@@ -770,8 +985,44 @@ export default function ParroSettingsScreen() {
           </Pressable>
         </View>
 
+        {/* ================= 个人中心（设置最下一行：统一用户数据仓库 / API Key / Skill 云同步 / 清除数据） ================= */}
+        <Text style={[styles.sectionLabel, { color: theme.textTertiary }]}>个人中心</Text>
+        <View style={[styles.groupCard, { backgroundColor: theme.card, borderColor: theme.cardBorder }]}>
+          <Pressable
+            style={[
+              styles.row,
+              {
+                borderBottomWidth: userCenterExpanded ? StyleSheet.hairlineWidth : 0,
+                borderBottomColor: theme.divider,
+              },
+            ]}
+            onPress={() => {
+              hapticSelection();
+              setUserCenterExpanded((v) => !v);
+            }}
+          >
+            <View style={{ flex: 1 }}>
+              <Text style={[styles.rowTitle, { color: theme.textPrimary }]}>个人中心</Text>
+              <Text style={{ color: theme.textTertiary, fontSize: 12, marginTop: 2 }}>
+                个人数据仓库 · API Key · Skill 云端自动同步 · 清除数据
+              </Text>
+            </View>
+            <LineIcon
+              name={userCenterExpanded ? 'chevron-up' : 'chevron-down'}
+              size={18}
+              color={theme.accent}
+            />
+          </Pressable>
+
+          {userCenterExpanded && (
+            <View style={styles.expandedWrap}>
+              <UserCenterSection />
+            </View>
+          )}
+        </View>
+
         <Text style={[styles.versionFoot, { color: theme.textTertiary }]}>
-          Parro · 版本 v3.02 (3.0.2)
+          Parro · 版本 v3.03 (3.0.3)
         </Text>
       </ScrollView>
     </SafeAreaView>

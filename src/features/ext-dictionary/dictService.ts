@@ -10,6 +10,8 @@
  * 任何网络异常都不会让面板崩掉：拿不到在线数据就退回本地结果。
  */
 
+import { Platform } from 'react-native';
+
 import type { Word } from '@core/contracts/types';
 import { getWordBySpelling, normalizeSpellingKey, wordIdForSpelling } from '@core/database/repositories';
 import { conciseWordMeanings } from '@core/utils/conciseMeaning';
@@ -30,7 +32,7 @@ import { parseYoudaoJson } from './youdaoParser';
 
 const YOUDAO_JSON_URL = 'https://dict.youdao.com/jsonapi?q=';
 const DICTIONARY_API_URL = 'https://api.dictionaryapi.dev/api/v2/entries/en/';
-const ONLINE_TIMEOUT_MS = 8000;
+const ONLINE_TIMEOUT_MS = 6000;
 
 // ==========================================================
 // 1. 本地来源 -> DictEntry
@@ -121,16 +123,18 @@ async function fetchJson(url: string, timeoutMs: number): Promise<unknown> {
 }
 
 async function fetchOnlineEntry(word: string, key: string): Promise<DictEntry | null> {
-  // ① 有道公开 JSON 接口（柯林斯 / 例句 / 短语 / 词态 / 同根词 / AI 释义）
-  try {
-    const raw = await fetchJson(YOUDAO_JSON_URL + encodeURIComponent(word), ONLINE_TIMEOUT_MS);
-    const parsed = parseYoudaoJson(raw, word, key);
-    if (parsed !== null) return parsed;
-  } catch (error: unknown) {
-    console.warn('[ext-dictionary] 有道接口不可用：', word, error);
+  // ① 原生端优先查有道公开 JSON 接口（Web 端浏览器会因 CORS 拦截有道 JSON，直接跳过省去超时等待）
+  if (Platform.OS !== 'web') {
+    try {
+      const raw = await fetchJson(YOUDAO_JSON_URL + encodeURIComponent(word), ONLINE_TIMEOUT_MS);
+      const parsed = parseYoudaoJson(raw, word, key);
+      if (parsed !== null) return parsed;
+    } catch (error: unknown) {
+      console.warn('[ext-dictionary] 有道接口不可用：', word, error);
+    }
   }
 
-  // ② 兜底：dictionaryapi.dev（英英释义 + 英文例句）
+  // ② dictionaryapi.dev（全端无 CORS，响应快，含英英释义 + 英文例句）
   try {
     const raw = await fetchJson(DICTIONARY_API_URL + encodeURIComponent(word), ONLINE_TIMEOUT_MS);
     const parsed = parseDictionaryApiJson(raw, word, key);
@@ -140,6 +144,40 @@ async function fetchOnlineEntry(word: string, key: string): Promise<DictEntry | 
   }
 
   return null;
+}
+
+/** 极速纯本地查词（仅读 SQLite words + 离线 ECDICT + 本地缓存，<5ms 瞬开零等待） */
+export async function lookupDictionaryEntryFastLocal(word: string): Promise<DictEntry> {
+  const trimmed = word.trim();
+  const key = normalizeSpellingKey(trimmed);
+  let merged = createEmptyEntry(trimmed, key);
+  if (key.length === 0) return merged;
+
+  const [localWord, packRecord, cached] = await Promise.all([
+    getWordBySpelling(trimmed).catch(() => null),
+    lookupEcdictRecord(key).catch(() => null),
+    readCachedEntry(key).catch(() => null),
+  ]);
+
+  if (localWord !== null) merged = mergeEntries(merged, entryFromLocalWord(localWord, key));
+  if (packRecord !== null) merged = mergeEntries(merged, entryFromEcdict(packRecord));
+  if (cached !== null) merged = mergeEntries(merged, cached);
+
+  const dedup: DictMeaning[] = [];
+  const seen = new Set<string>();
+  for (const m of merged.meanings) {
+    const pos = m.pos.trim();
+    const zh = m.zh.trim();
+    if (!zh) continue;
+    const sig = `${pos.toLowerCase()}|${zh}`;
+    if (seen.has(sig)) continue;
+    seen.add(sig);
+    dedup.push({ pos, zh });
+    if (dedup.length >= 8) break;
+  }
+  merged.meanings = dedup.length > 0 ? dedup : conciseWordMeanings(merged.meanings, 4, 3);
+  merged.stars = deriveStars(merged);
+  return merged;
 }
 
 // ==========================================================
@@ -161,14 +199,12 @@ export async function lookupDictionaryEntry(
     throw new Error('请输入要查询的单词');
   }
 
-  // ---------- ① 本地：words 表 + 离线包（本地内置精简高频释义优先级最高） ----------
+  // ---------- ① 本地：words 表 + 离线包（保留完整词典多词性释义，不再强行截断为单行） ----------
   let merged = createEmptyEntry(trimmed, key);
-  let localConciseMeanings: DictMeaning[] | null = null;
 
   try {
     const localWord = await getWordBySpelling(trimmed);
     if (localWord !== null) {
-      localConciseMeanings = conciseWordMeanings(localWord.meanings, 3, 2);
       merged = mergeEntries(merged, entryFromLocalWord(localWord, key));
     }
   } catch (error: unknown) {
@@ -185,11 +221,20 @@ export async function lookupDictionaryEntry(
   }
 
   const finalizeMeanings = (target: DictEntry): DictEntry => {
-    if (localConciseMeanings && localConciseMeanings.length > 0) {
-      target.meanings = localConciseMeanings;
-    } else if (target.meanings.length > 0) {
-      target.meanings = conciseWordMeanings(target.meanings, 3, 2);
+    // 合并去重完整词典释义（优先保留有道 / ECDICT 完整多词性释义，最多保留 8 条词性）
+    const dedup: DictMeaning[] = [];
+    const seen = new Set<string>();
+    for (const m of target.meanings) {
+      const pos = m.pos.trim();
+      const zh = m.zh.trim();
+      if (!zh) continue;
+      const sig = `${pos.toLowerCase()}|${zh}`;
+      if (seen.has(sig)) continue;
+      seen.add(sig);
+      dedup.push({ pos, zh });
+      if (dedup.length >= 8) break;
     }
+    target.meanings = dedup.length > 0 ? dedup : conciseWordMeanings(target.meanings, 4, 3);
     target.stars = deriveStars(target);
     return target;
   };
@@ -198,7 +243,12 @@ export async function lookupDictionaryEntry(
   const cached = options.forceRefresh === true ? null : await readCachedEntry(key);
   if (cached !== null) {
     merged = mergeEntries(merged, cached);
-    if (isRichEntry(cached)) {
+    // 若旧缓存仅保留了单行简版释义或缺少例句，允许联网补全一次
+    const hasFullMeanings =
+      merged.meanings.length >= 2 ||
+      (merged.meanings.length === 1 && merged.meanings[0].zh.length >= 16);
+    const hasExamples = merged.examples.length > 0;
+    if (isRichEntry(cached) && hasFullMeanings && hasExamples) {
       return {
         entry: finalizeMeanings(merged),
         fromCache: true,

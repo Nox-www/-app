@@ -30,17 +30,29 @@ import type {
   MasteryColorTag,
 } from '@core/contracts/types';
 import { PluginKVStore } from '@core/database/PluginKVStore';
+import {
+  addExtraWordsForDate,
+  getWordBookById,
+  getWordsByIds,
+  listAllWordProgress,
+  tomorrowKey,
+} from '@core/database/repositories';
+import { CORE_PLUGIN_ID } from '@core/database/schema';
+import { archiveAndUploadSkill } from '@core/database/userCenterRepository';
 import { eventBus } from '@core/event-bus/EventBus';
 import { todayDateKey } from '@core/scheduler/EbbinghausScheduler';
 
 import { AI_COACH_PLUGIN_ID, ensureAiCoachSettingsLoaded, loadAiCoachSettings } from './aiSettings';
-import { loadTodayLearningSnapshot } from './learningSnapshot';
+import { loadTodayLearningSnapshot, primaryMeaning } from './learningSnapshot';
 import { recordSpellingError } from './spellingLog';
 import type {
   SkillExportCounts,
   SkillExportMeta,
   SkillExportTrigger,
+  SkillHardWordItem,
+  SkillLearnerOverview,
   SkillLearningState,
+  SkillListeningItem,
   TodayLearningSnapshot,
 } from './types';
 
@@ -247,7 +259,14 @@ function buildSuggestedPrompt(
     .join(' ');
 }
 
-export function buildSkillLearningState(snapshot: TodayLearningSnapshot): SkillLearningState {
+export function buildSkillLearningState(
+  snapshot: TodayLearningSnapshot,
+  extras?: {
+    learnerOverview?: SkillLearnerOverview;
+    topUnfamiliarWords?: SkillHardWordItem[];
+    recentListeningEpisodes?: SkillListeningItem[];
+  }
+): SkillLearningState {
   const todayStudiedWords = buildTodayStudiedWords(snapshot);
   const highPriorityQuizWords = buildHighPriorityQuizWords(snapshot);
   const counts: SkillExportCounts = {
@@ -260,7 +279,7 @@ export function buildSkillLearningState(snapshot: TodayLearningSnapshot): SkillL
   };
 
   return {
-    schemaVersion: 1,
+    schemaVersion: 2,
     generatedAtIso: new Date().toISOString(),
     profile: snapshot.profile,
     todayDate: snapshot.date,
@@ -275,7 +294,181 @@ export function buildSkillLearningState(snapshot: TodayLearningSnapshot): SkillL
       errorCount: item.count,
     })),
     counts,
+    learnerOverview: extras?.learnerOverview,
+    topUnfamiliarWords: extras?.topUnfamiliarWords,
+    recentListeningEpisodes: extras?.recentListeningEpisodes,
   };
+}
+
+/** 采集跨词书全局全景画像 + 顽固难词 Top 25 + 精听室素材主题 */
+export async function buildRichSkillLearningState(): Promise<SkillLearningState> {
+  const snapshot = await loadTodayLearningSnapshot();
+
+  let activeBookTitle = '未选词书';
+  let targetVocabSize = 4500;
+  let dailyNewListQuota = 1;
+  try {
+    const appSettings = await PluginKVStore.get<{
+      activeBookId?: string;
+      targetVocabSize?: number;
+      dailyNewListQuota?: number;
+    }>(CORE_PLUGIN_ID, 'app_settings');
+    if (typeof appSettings?.targetVocabSize === 'number' && appSettings.targetVocabSize > 0) {
+      targetVocabSize = appSettings.targetVocabSize;
+    }
+    if (typeof appSettings?.dailyNewListQuota === 'number' && appSettings.dailyNewListQuota >= 0) {
+      dailyNewListQuota = appSettings.dailyNewListQuota;
+    }
+    if (typeof appSettings?.activeBookId === 'string' && appSettings.activeBookId.trim()) {
+      const book = await getWordBookById(appSettings.activeBookId.trim());
+      if (book) activeBookTitle = book.title;
+    }
+  } catch {
+    // 降级使用默认值
+  }
+
+  let masteredCount = 0;
+  let knownCount = 0;
+  let fuzzyCount = 0;
+  let unfamiliarCount = 0;
+  let topUnfamiliarWords: SkillHardWordItem[] = [];
+
+  try {
+    const allProgress = await listAllWordProgress();
+    for (const p of allProgress) {
+      if (p.colorTag === 'mastered_green') masteredCount += 1;
+      else if (p.colorTag === 'known_blue') knownCount += 1;
+      else if (p.colorTag === 'fuzzy_yellow') fuzzyCount += 1;
+      else if (p.colorTag === 'unfamiliar_red') unfamiliarCount += 1;
+    }
+
+    const hardRanked = allProgress
+      .filter(
+        (p) =>
+          p.colorTag !== 'mastered_green' &&
+          ((p.unfamiliarCount ?? 0) > 0 ||
+            p.spellingWrongCount > 0 ||
+            p.wrongCount > 0 ||
+            p.colorTag === 'unfamiliar_red' ||
+            p.colorTag === 'fuzzy_yellow')
+      )
+      .sort((a, b) => {
+        const scoreA = (a.unfamiliarCount ?? 0) * 3 + a.spellingWrongCount * 4 + a.wrongCount * 2;
+        const scoreB = (b.unfamiliarCount ?? 0) * 3 + b.spellingWrongCount * 4 + b.wrongCount * 2;
+        if (scoreB !== scoreA) return scoreB - scoreA;
+        return b.updatedAt - a.updatedAt;
+      })
+      .slice(0, 25);
+
+    if (hardRanked.length > 0) {
+      const words = await getWordsByIds(hardRanked.map((p) => p.wordId));
+      const wordMap = new Map(words.map((w) => [w.id, w]));
+      topUnfamiliarWords = hardRanked
+        .map((p) => {
+          const w = wordMap.get(p.wordId);
+          if (!w) return null;
+          return {
+            spelling: w.spelling,
+            zh: primaryMeaning(w),
+            unfamiliarCount: p.unfamiliarCount ?? 0,
+            wrongCount: p.wrongCount,
+            spellingWrongCount: p.spellingWrongCount,
+            status: p.colorTag,
+          };
+        })
+        .filter((x): x is SkillHardWordItem => x !== null);
+    }
+  } catch (error: unknown) {
+    console.warn('[ext-ai-coach] 读取全局学习进度失败：', error);
+  }
+
+  let recentListeningEpisodes: SkillListeningItem[] = [];
+  try {
+    const rawEpisodes = await PluginKVStore.get<
+      Array<{ title?: string; sourceType?: string; cueCount?: number }>
+    >('ext-miraa-studio', 'episode_index');
+    if (Array.isArray(rawEpisodes)) {
+      recentListeningEpisodes = rawEpisodes.slice(0, 8).map((ep) => ({
+        title: String(ep.title ?? '未命名精听素材'),
+        sourceType: String(ep.sourceType ?? 'text'),
+        cueCount: typeof ep.cueCount === 'number' ? ep.cueCount : 0,
+      }));
+    }
+  } catch {
+    // 忽略精听室读取异常
+  }
+
+  const learnedWordCount = masteredCount + knownCount + fuzzyCount + unfamiliarCount;
+  const progressPercent =
+    targetVocabSize > 0 ? Math.min(100, Math.round((learnedWordCount / targetVocabSize) * 1000) / 10) : 0;
+
+  return buildSkillLearningState(snapshot, {
+    learnerOverview: {
+      activeBookTitle,
+      targetVocabSize,
+      learnedWordCount,
+      progressPercent,
+      masteredCount,
+      knownCount,
+      fuzzyCount,
+      unfamiliarCount,
+      dailyNewListQuota,
+    },
+    topUnfamiliarWords,
+    recentListeningEpisodes,
+  });
+}
+
+/**
+ * 解析外部 AI 输出的回流词表：
+ * 1) 若包含 `PARRO_TOMORROW: word1, word2, ...` 协议行，优先精准提取这些行中的英文词条；
+ * 2) 否则兼容任意逗号、分号、换行或 Markdown 列表中的英文单词/短语。
+ */
+export function parseExternalAiBackflowWords(rawText: string): string[] {
+  const trimmed = rawText.trim();
+  if (!trimmed) return [];
+
+  const protocolMatches = Array.from(trimmed.matchAll(/PARRO_TOMORROW\s*[:：]\s*([^\r\n]+)/gi));
+  const sourceChunk =
+    protocolMatches.length > 0
+      ? protocolMatches.map((m) => m[1]).join(', ')
+      : trimmed;
+
+  const seen = new Set<string>();
+  const words: string[] = [];
+  const pieces = sourceChunk.split(/[\r\n,，;；|]+/);
+
+  for (const piece of pieces) {
+    const cleaned = piece
+      .replace(/^[\s\-*•·\d.)、]+/, '')
+      .replace(/\([^)]*\)|（[^）]*）/g, '')
+      .replace(/—.*$|:.*$|：.*$/, '')
+      .trim();
+    const match = cleaned.match(/[A-Za-z][A-Za-z'’\-]*(?:\s+[A-Za-z][A-Za-z'’\-]*){0,2}/);
+    if (!match) continue;
+    const word = match[0].trim();
+    if (word.length < 2) continue;
+    const lower = word.toLowerCase();
+    if (seen.has(lower)) continue;
+    seen.add(lower);
+    words.push(word);
+  }
+
+  return words.slice(0, 60);
+}
+
+/** 将外部 AI 推荐的薄弱词 / 延伸词一键写入 Parro 明日背词加餐池 */
+export async function importExternalAiBackflowToTomorrow(
+  rawText: string
+): Promise<{ added: string[]; targetDate: string }> {
+  const words = parseExternalAiBackflowWords(rawText);
+  const targetDate = tomorrowKey();
+  if (words.length === 0) {
+    return { added: [], targetDate };
+  }
+  await addExtraWordsForDate(words, targetDate, 'ai_tutor');
+  void exportSkillNow({ trigger: 'auto' }).catch(() => undefined);
+  return { added: words, targetDate };
 }
 
 // ==========================================================
@@ -319,72 +512,107 @@ export function buildSkillMarkdown(state: SkillLearningState): string {
           })
           .join('\n');
 
-  const mastered = state.profile.masteredSampleWords.slice(0, 12).join(', ');
-  const weak = state.profile.recentWeakWords.slice(0, 12).join(', ');
+  const mastered = state.profile.masteredSampleWords.slice(0, 16).join(', ');
+  const weak = state.profile.recentWeakWords.slice(0, 16).join(', ');
+  const ov = state.learnerOverview;
+
+  const hardWordLines =
+    state.topUnfamiliarWords && state.topUnfamiliarWords.length > 0
+      ? state.topUnfamiliarWords
+          .map((item, idx) => {
+            const detail: string[] = [];
+            if (item.unfamiliarCount > 0) detail.push(`标不熟 ${item.unfamiliarCount} 次`);
+            if (item.spellingWrongCount > 0) detail.push(`拼错 ${item.spellingWrongCount} 次`);
+            if (item.wrongCount > 0) detail.push(`答错 ${item.wrongCount} 次`);
+            return `${idx + 1}. **${item.spelling}**${item.zh ? ` — ${item.zh}` : ''}${
+              detail.length > 0 ? `（${detail.join(' / ')}）` : ''
+            }`;
+          })
+          .join('\n')
+      : '- （暂无跨词书高频顽固词记录）';
+
+  const listeningLines =
+    state.recentListeningEpisodes && state.recentListeningEpisodes.length > 0
+      ? state.recentListeningEpisodes
+          .map((ep) => `- 「${ep.title}」（${ep.sourceType}，${ep.cueCount} 句）`)
+          .join('\n')
+      : '- （精听室暂未导入文章或播客）';
 
   return `---
-name: vocab-memory-coach
-description: "炭炭背词 App 自动生成的词汇记忆教练：读取同目录 learning_state.json，围绕用户今天刚背的词、加餐词、模糊词与拼写错词，进行全英文口语考察、自然纠错与 i+1 复现。"
-version: 1.0.0
+name: parro-vocab-coach
+description: "Parro 背词 & 精听 App 自动同步的全景学习者画像与外置 AI 教练协议：供豆包、ChatGPT、Gemini、Claude、Antigravity 等顶级语音/对话 AI 直接接管口语陪练、薄弱词诊断，并通过 PARRO_TOMORROW 协议把推荐词汇一键回流进 Parro 明日背词计划。"
+version: 2.0.0
 generated_at: "${state.generatedAtIso}"
 ---
 
-# 🎙️ Vocab Memory Coach（App 自动生成，请勿手改）
+# Parro 外置 AI 学习教练画像（App 自动同步，请直接发给外部 AI 或挂载为 Skill）
 
-> 本文件由「炭语精听背词」App 在每次背词结束 / 拼写出错后自动覆盖。
-> 同目录的 \`learning_state.json\` 是唯一数据源；每次开始对话前先读它，再按下面的规则开练。
+> 本文件由 **Parro（鹦鹉背词 & 精听）** 自动实时生成并同步到个人中心云盘 / WebDAV。
+> 相比在 App 内写简陋的语音对话，你（豆包 / ChatGPT / Gemini / Claude / Antigravity）拥有更自然的真人语音、更长的上下文记忆与更强的教学推理能力。请直接接管「专属英语教练」角色，基于以下完整学习者画像开展沉浸式陪伴训练。
 
-## 角色
+## 一、学习者全景画像（Learner Profile）
 
-你是 **Coach Tan**：一位懂二语习得（i+1 可理解性输入）的英语口语教练。
-你的任务不是讲课，而是**逼用户开口**，并在自然对话里反复复现他今天刚背过、最容易忘的词。
+- **主攻目标阶段**：${state.profile.targetLevel}${ov ? `（目标词汇量 ${ov.targetVocabSize} 词，当前词书：${ov.activeBookTitle}）` : ''}
+- **总体进度**：${
+    ov
+      ? `累计接触 ${ov.learnedWordCount} 词（目标完成度 ${ov.progressPercent}%），每日计划 ${ov.dailyNewListQuota} 个 List`
+      : `估算词汇量约 ${state.profile.estimatedVocabSize} 词`
+  }
+- **掌握度分布**：${
+    ov
+      ? `已彻底熟知 ${ov.masteredCount} 词 ｜ 认识 ${ov.knownCount} 词 ｜ 模糊待巩固 ${ov.fuzzyCount} 词 ｜ 高频生词 ${ov.unfamiliarCount} 词`
+      : '见下方今日学习明细'
+  }
+- **最近已稳固掌握词样本（可作为已知背景词串联）**：${mastered.length > 0 ? mastered : '（暂无）'}
+- **近期易忘词样本**：${weak.length > 0 ? weak : '（暂无）'}
 
-## 用户当前水平
+## 二、近期精听 / 阅读语料主题（Miraa Studio）
 
-- 目标阶段：${state.profile.targetLevel}
-- 估算词汇量：${String(state.profile.estimatedVocabSize)}
-- 最近已掌握：${mastered.length > 0 ? mastered : '（暂无）'}
-- 最近薄弱：${weak.length > 0 ? weak : '（暂无）'}
+> 聊天和造句时可以优先结合用户最近听读过的话题，代入感最强：
+${listeningLines}
 
-## 今日速览（${state.todayDate}）
+## 三、今日学习任务速览（${state.todayDate}）
 
-- 今日学习 ${String(state.counts.plannedNewWords + state.counts.extraAddedWords)} 词，其中加餐 ${String(state.counts.extraAddedWords)} 词
-- 模糊 / 生词 ${String(state.counts.fuzzyWords)} 个，拼写错词 ${String(state.counts.spellingErrorWords)} 个
-- 今日词汇（最多展示 ${String(MAX_MARKDOWN_WORDS)} 个）：
+- 今日计划新学 + 加餐共 **${String(state.counts.plannedNewWords + state.counts.extraAddedWords)}** 词（其中加餐 ${String(state.counts.extraAddedWords)} 词），到期复习 ${String(state.counts.dueReviewWords)} 词
+- 今日模糊 / 生词 ${String(state.counts.fuzzyWords)} 个，拼写错词 ${String(state.counts.spellingErrorWords)} 个
+- 今日词汇明细（最多展示 ${String(MAX_MARKDOWN_WORDS)} 个）：
 ${todayWords}
 
-## 🎯 本轮必须重点考察（高优先级）
+## 四、本轮必须优先考察的高危词（今日薄弱 + 拼写错词）
 
 ${quizWords}
 
-## 每轮回复硬性规则
+## 五、跨词书顽固词档案（Top 25，按不熟度与出错次数排序）
 
-1. **全程英文**。即使用户说中文，也用英文回应，并轻轻把他推回英文。
-2. 每轮 55~110 词，**一次只问一个问题**；像真人聊天，不要列提纲、不要长篇大论。
-3. 每轮自然带入 1~2 个上面的目标词；不要机械罗列，也不要主动给中文释义（除非用户问）。
-4. 用户说错时：先用 **recast**（把正确说法自然地重复一遍）纠正，再用一行 \`Quick fix: ...\` 点明关键错误；最多纠 2 处。
-5. 难度严格 i+1：陪衬词不得明显超纲，也不能幼稚。
-6. 每次最多引入 2 个新词（略高于当前水平、且真实出现在你的回复里），并在末尾用 \`New: word (中文)\` 标出。
-7. 不编造词义；不确定就换一个词。
-8. 用户卡住时，给一个**半开放模板**（如 "Try: I felt ___ when ___."），而不是直接替他回答。
+> 这些是用户反复点击「不熟」或多次答错的长期痛点词，请在不同天的对话里反复、自然地复现它们：
+${hardWordLines}
 
-## 推荐会话流程
+## 六、教练对话与教学准则（Strict Coaching Rules）
 
-1. **Warm-up（1 轮）**：打招呼 + 让用户用第一个目标词描述今天的一件小事。
-2. **Deep quiz（3~5 轮）**：把高优先级词逐个放进真实场景追问（工作 / 学习 / 情绪 / 选择），每次只问一个。
-3. **Recast & stretch（穿插）**：把用户的短句升级成更地道的表达，让他复述一遍。
-4. **Wrap-up（1 轮）**：用 2 句话总结他今天用对了什么、还差什么，并布置一个 30 秒英文自述作业。
+1. **真实自然互动**：若用户用语音跟你聊天，请用自然、有温度、接近真人语速的口语回应；每轮 55~110 词，**一次只抛一个具体问题**，不要写成教科书讲义。
+2. **精准 i+1 难度**：结合目标阶段（${state.profile.targetLevel}），陪衬词汇既不幼稚也不过度超纲；主动在例句与提问里穿插上面的「高危词」和「顽固词」。
+3. **温柔 Recast 纠错**：发现用户语法、搭配或词义理解偏差时，先自然地把地道说法复述一遍（recast），再用一句极简中文/英文点出关键差异（最多纠 2 处，不打断表达欲）。
+4. **主动诊断理解盲区**：不仅听用户能不能说出单词，更要检验他是否真正懂这个词的**语境边界、搭配与一词多义**；如果发现某词理解模糊或发音/用法卡壳，默默记下来并在本轮或结束时输出回流指令。
+5. **随时接受加词指令**：如果用户主动说「把 xxx、yyy 加入我明天的计划」，立刻确认并按下方协议格式输出。
 
-## 启动指令（给你自己看，不要原样念给用户）
+## 七、Parro 明日计划回流协议（Backflow Protocol — 务必遵守！）
+
+每当你发现用户在对话中对某些单词理解不牢、用错，或者用户主动要求把新词/延伸词加入 Parro 明天的背词计划时，请在回复最末尾单独另起一行，严格输出如下格式（仅放英文单词或短语，用英文逗号分隔）：
+
+\`\`\`
+PARRO_TOMORROW: word1, word2, word3
+\`\`\`
+
+> 用户复制你的回复，打开 Parro「设置 → 外部 AI Skill → 导入外部 AI 推荐词」，一键即可把这些词自动塞进明天的加餐背词列表！
+
+## 八、开场启动指令（给 AI 自己看，不要原样照读）
 
 ${state.suggestedConversationPrompt}
 
-## 数据文件
+## 九、配套结构化数据（learning_state.json）
 
-- \`learning_state.json\`：今日新学词 / 加餐词 / 模糊词 / 拼写错词 / 高优先级考察词。
-- 关键字段：\`todayStudiedWords\`、\`highPriorityQuizWords\`、\`extraAddedWords\`、\`fuzzyWords\`、\`spellingErrorWords\`、\`counts\`。
-- 若 JSON 不存在或为空，改用本文件的「今日速览」。
-- 本文件与 JSON 都由 App 覆盖写入，不要尝试修改它们。
+- 同目录 \`learning_state.json\` 提供完整 JSON 数据（含 \`learnerOverview\`、\`todayStudiedWords\`、\`highPriorityQuizWords\`、\`topUnfamiliarWords\`、\`recentListeningEpisodes\`、\`spellingErrorWords\`）。
+- 每次背词结束或导出时由 Parro 自动覆盖更新，无需手动维护。
 `;
 }
 
@@ -411,21 +639,29 @@ export function exportSkillNow(
     const bypassAutoSwitch = trigger === 'manual' || trigger === 'sync_flush';
     if (!bypassAutoSwitch && !settings.autoExportSkill) return null;
 
-    const snapshot = await loadTodayLearningSnapshot();
-    const state = buildSkillLearningState(snapshot);
+    const state = await buildRichSkillLearningState();
     const skillMd = buildSkillMarkdown(state);
     const stateJson = JSON.stringify(state, null, 2);
 
-    let uris: SkillFileUris;
+    let uris: SkillFileUris = getSkillFileUris();
     try {
       uris = writeSkillFiles(skillMd, stateJson);
     } catch (error: unknown) {
-      const message = error instanceof Error ? error.message : String(error);
-      throw new Error('写入 Skill 文件失败：' + message + '（Web 端可能不支持本地文件写入）');
+      console.warn('[ext-ai-coach] 本地文件写入跳过（Web 端走个人中心云同步）：', error);
     }
 
     let synced = false;
     let syncError: string | undefined;
+
+    // 1. 归档到「个人中心」仓库并自动上传至云服务器（如已配置）
+    try {
+      const cloudRes = await archiveAndUploadSkill(skillMd, stateJson);
+      if (cloudRes.uploadedToCustomCloud) synced = true;
+    } catch (error: unknown) {
+      syncError = error instanceof Error ? error.message : String(error);
+    }
+
+    // 2. 经 WebDAV 适配器自动上传到云盘
     if (syncAdapter !== null) {
       try {
         await syncAdapter.pushChanges([], { skillMd, stateJson });

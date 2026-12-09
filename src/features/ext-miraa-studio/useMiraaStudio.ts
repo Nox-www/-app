@@ -44,6 +44,7 @@ import {
   MiraaStudioEngine,
   loadStudioPrefs,
   saveStudioPrefs,
+  type StudioLoopMode,
 } from './engine';
 import {
   attachTextToEpisode,
@@ -144,6 +145,7 @@ export function useMiraaStudio() {
   const [echo, setEcho] = useState<EchoState>(INITIAL_ECHO_STATE);
   const [allEchoRecords, setAllEchoRecords] = useState<EchoPracticeRecord[]>([]);
   const [importing, setImporting] = useState<string | null>(null);
+  const [preparingTrack, setPreparingTrack] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const [wordSheet, setWordSheet] = useState<WordSheetState | null>(null);
   const [videoPlayer, setVideoPlayer] = useState<VideoPlayer | null>(null);
@@ -260,6 +262,7 @@ export function useMiraaStudio() {
           ocrModel: globalAi.visionModel.trim() || globalAi.model.trim() || stored.ai.ocrModel,
           ttsModel: globalAi.ttsModel.trim() || stored.ai.ttsModel,
           ttsVoice: globalAi.ttsVoice.trim() || stored.ai.ttsVoice,
+          ttsStyle: globalAi.ttsStyle ?? stored.ai.ttsStyle ?? 'natural',
           remoteTtsEnabled: globalAi.remoteTtsEnabled,
         },
       };
@@ -288,6 +291,7 @@ export function useMiraaStudio() {
       ocrModel: unifiedAiSettings.visionModel.trim() || unifiedAiSettings.model.trim(),
       ttsModel: unifiedAiSettings.ttsModel.trim(),
       ttsVoice: unifiedAiSettings.ttsVoice.trim(),
+      ttsStyle: unifiedAiSettings.ttsStyle ?? 'natural',
       remoteTtsEnabled: unifiedAiSettings.remoteTtsEnabled,
     };
     setPrefs((previous) => {
@@ -368,7 +372,7 @@ export function useMiraaStudio() {
   }, [runImport]);
 
   const importDocument = useCallback(() => {
-    void runImport((onProgress) => importDocumentFlow(onProgress));
+    void runImport((onProgress) => importDocumentFlow(onProgress, prefsRef.current.ai));
   }, [runImport]);
 
   const importImageOcr = useCallback(() => {
@@ -411,6 +415,29 @@ export function useMiraaStudio() {
     [engine]
   );
 
+  /** 一次性生成并永久保存本篇全部本地音轨 + 波形/ASR 词级校准（保存后不再重复生成） */
+  const prepareLocalAudioTrack = useCallback(async () => {
+    const ep = episodeRef.current;
+    if (ep === null || ep.cues.length === 0 || preparingTrack !== null) return;
+    setPreparingTrack('正在生成本地音轨并校准词级时间轴…');
+    try {
+      const alignedCues = await engine.prepareAndAlignAllCues((cur, total) => {
+        setPreparingTrack(`生成并校准本地音轨 ${cur}/${total} 句…`);
+      });
+      if (alignedCues && alignedCues.length > 0) {
+        const updated = await saveEpisode({ ...ep, cues: alignedCues });
+        episodeRef.current = updated;
+        setEpisode(updated);
+        engine.updateEpisode(updated);
+        showToast('本地音轨已永久保存并完成同步校准！');
+      }
+    } catch (error: unknown) {
+      showToast(error instanceof Error ? error.message : String(error));
+    } finally {
+      setPreparingTrack(null);
+    }
+  }, [engine, preparingTrack, showToast]);
+
   const removeEpisode = useCallback(
     (id: string) => {
       Alert.alert('删除本篇？', '媒体文件、正文与跟读记录都会移除（不影响已加入的生词）。', [
@@ -441,9 +468,11 @@ export function useMiraaStudio() {
 
   const seekToCue = useCallback((index: number) => engine.seekToCue(index), [engine]);
   const seekToWord = useCallback(
-    (cueIndex: number, tokenIndex: number) => engine.seekToWord(cueIndex, tokenIndex),
+    (cueIndex: number, tokenIndex: number, autoPlay?: boolean) =>
+      engine.seekToWord(cueIndex, tokenIndex, autoPlay),
     [engine]
   );
+  const setLoopMode = useCallback((mode: StudioLoopMode) => engine.setLoopMode(mode), [engine]);
   const nextCue = useCallback(() => engine.nextCue(), [engine]);
   const prevCue = useCallback(() => engine.prevCue(), [engine]);
 
@@ -666,6 +695,7 @@ export function useMiraaStudio() {
     echo,
     allEchoRecords,
     importing,
+    preparingTrack,
     toast,
     wordSheet,
     videoPlayer,
@@ -683,6 +713,7 @@ export function useMiraaStudio() {
     importText,
     attachText,
     updateEpisodeCues,
+    prepareLocalAudioTrack,
     openEpisode,
     closeEpisode,
     removeEpisode,
@@ -691,6 +722,7 @@ export function useMiraaStudio() {
     togglePlay,
     seekToCue,
     seekToWord,
+    setLoopMode,
     nextCue,
     prevCue,
     // 查词

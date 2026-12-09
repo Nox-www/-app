@@ -10,6 +10,7 @@
  * 媒体文件拷贝到应用持久目录，元数据全部经 PluginKVStore 落 plugin_kv。
  */
 
+import { Platform } from 'react-native';
 import { createAudioPlayer } from 'expo-audio';
 import * as DocumentPicker from 'expo-document-picker';
 import { Directory, File, Paths } from 'expo-file-system';
@@ -43,7 +44,9 @@ let echoDir: Directory | null = null;
 let ttsCacheDir: Directory | null = null;
 
 function ensureDir(dir: Directory): Directory {
-  if (!dir.exists) dir.create({ intermediates: true });
+  if (Platform.OS !== 'web' && typeof dir.create === 'function' && !dir.exists) {
+    dir.create({ intermediates: true });
+  }
   return dir;
 }
 
@@ -352,14 +355,51 @@ export async function importMediaFlow(options: {
   return { episode, warning };
 }
 
-/** 📄 PDF / Word(.docx) / TXT 导入（纯本地解析，无需网络） */
-export async function importDocumentFlow(onProgress: ImportProgress): Promise<ImportOutcome | null> {
+/** 📄 PDF / Word(.docx) / TXT / 图片(.jpg/.png) 导入 */
+export async function importDocumentFlow(
+  onProgress: ImportProgress,
+  aiCfg?: AiApiConfig
+): Promise<ImportOutcome | null> {
   const asset = await pickOne([
     'application/pdf',
     'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
     'text/plain',
+    'image/jpeg',
+    'image/png',
+    'image/webp',
   ]);
   if (asset === null) return null;
+
+  const ext = extensionOf(asset.name);
+  const isImage =
+    (asset.mimeType ?? '').startsWith('image/') ||
+    ext === '.jpg' ||
+    ext === '.jpeg' ||
+    ext === '.png' ||
+    ext === '.webp';
+
+  if (isImage) {
+    if (!aiCfg || !aiCfg.apiKey.trim()) {
+      throw new Error('已选择图片（.jpg/.png），请先在「设置 → 统一 AI 接口中心」配置支持识图的 API Key。');
+    }
+    onProgress('调用视觉模型 OCR 识别图片中的英文正文…');
+    const rawText = await ocrExtractEnglish(asset.uri, aiCfg);
+    const cues = cuesFromArticle(cleanArticleText(rawText));
+    if (cues.length === 0) {
+      throw new Error('[导入] 图片 OCR 结果里没有可用英文句子，请换更清晰的图片');
+    }
+    const episode = await saveEpisode(
+      buildEpisode({
+        title: titleOf(asset.name),
+        mediaType: 'audio',
+        sourceType: 'image_ocr',
+        localUriOrUrl: '',
+        durationMs: 0,
+        cues,
+      })
+    );
+    return { episode, warning: null };
+  }
 
   onProgress('解析文档正文…');
   const extracted = await extractDocumentText(asset.uri, asset.name, asset.mimeType);

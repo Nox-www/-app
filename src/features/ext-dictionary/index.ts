@@ -51,6 +51,7 @@ export { DictionaryScreen } from './DictionaryScreen';
 export { DICTIONARY_PLUGIN_ID } from './dictCache';
 export {
   lookupDictionaryEntry,
+  lookupDictionaryEntryFastLocal,
   entryToWordObject,
   type DictLookupOptions,
 } from './dictService';

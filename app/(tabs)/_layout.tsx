@@ -6,8 +6,8 @@
  *   - 切换 Tab 调用 navigateToTab(route.key)，并兼容 router.navigate 兜底，确保四页 100% 可点击切换
  */
 
-import React from 'react';
-import { Pressable, StyleSheet, Text, View } from 'react-native';
+import React, { useEffect, useState } from 'react';
+import { Keyboard, Platform, Pressable, StyleSheet, Text, View } from 'react-native';
 import { Tabs, useRouter } from 'expo-router';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
@@ -39,7 +39,6 @@ interface Sdk58TabBarProps {
 const TAB_META: Record<string, { label: string; icon: LineIconName }> = {
   index: { label: '背词', icon: 'layers' },
   listen: { label: '精听', icon: 'headphones' },
-  coach: { label: 'AI 教练', icon: 'message-circle' },
   profile: { label: '我的', icon: 'user' },
 };
 
@@ -53,6 +52,21 @@ function ParroFloatingTabBar({
   const insets = useSafeAreaInsets();
   const portal = usePortal();
   const router = useRouter();
+  const [keyboardVisible, setKeyboardVisible] = useState(false);
+
+  useEffect(() => {
+    if (Platform.OS === 'web') return;
+    const showEv = Platform.OS === 'ios' ? 'keyboardWillShow' : 'keyboardDidShow';
+    const hideEv = Platform.OS === 'ios' ? 'keyboardWillHide' : 'keyboardDidHide';
+    const subShow = Keyboard.addListener(showEv, () => setKeyboardVisible(true));
+    const subHide = Keyboard.addListener(hideEv, () => setKeyboardVisible(false));
+    return () => {
+      subShow.remove();
+      subHide.remove();
+    };
+  }, []);
+
+  if (keyboardVisible) return null;
 
   return (
     <View
@@ -142,7 +156,7 @@ export default function TabsLayout() {
     >
       <Tabs.Screen name="index" options={{ title: '背词' }} />
       <Tabs.Screen name="listen" options={{ title: '精听' }} />
-      <Tabs.Screen name="coach" options={{ title: 'AI 教练' }} />
+      <Tabs.Screen name="coach" options={{ href: null }} />
       <Tabs.Screen name="profile" options={{ title: '我的' }} />
     </Tabs>
   );

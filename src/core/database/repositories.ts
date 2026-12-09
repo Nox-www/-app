@@ -2155,6 +2155,7 @@ export async function seedBuiltinWordBooks(rawBooks: readonly unknown[]): Promis
         valueTuples.join(', ') +
         ' ON CONFLICT(id) DO UPDATE SET ' +
         'phonetic_us = COALESCE(excluded.phonetic_us, words.phonetic_us), ' +
+        'phonetic_uk = COALESCE(excluded.phonetic_uk, words.phonetic_uk), ' +
         'meanings = excluded.meanings, ' +
         'tags = COALESCE(excluded.tags, words.tags), ' +
         'updated_at = excluded.updated_at;';
@@ -2185,8 +2186,8 @@ export async function seedBuiltinWordBooks(rawBooks: readonly unknown[]): Promis
         title: parsed.title,
         category: parsed.category,
         totalWords: bookWordIds.length,
-        wordsPerList: parsed.wordsPerList,
-        isShuffle: parsed.isShuffle,
+        wordsPerList: existingBook ? existingBook.words_per_list : parsed.wordsPerList,
+        isShuffle: existingBook ? existingBook.is_shuffle === 1 : parsed.isShuffle,
         createdAt: existingBook ? existingBook.created_at : stamp,
         updatedAt: stamp,
       };
@@ -2195,8 +2196,8 @@ export async function seedBuiltinWordBooks(rawBooks: readonly unknown[]): Promis
       const desiredLists = buildStudyLists(
         book,
         bookWordIds,
-        parsed.wordsPerList,
-        parsed.isShuffle,
+        book.wordsPerList,
+        book.isShuffle,
         stamp
       );
       const prevLists = await txn.getAllAsync<StudyListRow>(

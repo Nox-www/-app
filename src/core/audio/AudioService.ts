@@ -14,11 +14,21 @@
  * 全部播放走 expo-audio createAudioPlayer；播放器即用即管，杜绝泄漏。
  */
 
+import { Platform } from 'react-native';
 import { createAudioPlayer, setAudioModeAsync, type AudioPlayer } from 'expo-audio';
 import { Directory, File, Paths } from 'expo-file-system';
 import * as Speech from 'expo-speech';
 
 export type PronunciationAccent = 'us' | 'uk';
+
+/**
+ * 可选自定义云端 TTS 解析器（由 ext-ai-coach 插件注册）：
+ * 若用户启用了云端 TTS，返回永久缓存或实时合成的可播放音频 URI；返回 null 时回退有道/本地朗读。
+ */
+export type CustomWordTtsResolver = (
+  word: string,
+  accent: PronunciationAccent
+) => Promise<string | null>;
 
 const YOUDAO_DICTVOICE_URL = 'https://dict.youdao.com/dictvoice';
 const DOWNLOAD_TIMEOUT_MS = 6000;
@@ -151,9 +161,16 @@ class AudioService {
   private pronDir: Directory | null = null;
   private sfxDir: Directory | null = null;
   private wordPlayer: AudioPlayer | null = null;
+  private webAudio: HTMLAudioElement | null = null;
   private wordPlayerToken = 0;
   private sfxPlayers = new Map<string, AudioPlayer>();
   private sfxFiles = new Map<string, File>();
+  private customWordTtsResolver: CustomWordTtsResolver | null = null;
+
+  /** 注册全局单词云端 TTS 音频解析器（供背单词 / 闪卡 / 词卡统一复用用户所选 TTS 音色） */
+  public setCustomWordTtsResolver(resolver: CustomWordTtsResolver | null): void {
+    this.customWordTtsResolver = resolver;
+  }
 
   /** 幂等初始化：音频会话模式 + 缓存目录 + 预合成对错提示音 */
   public init(): Promise<void> {
@@ -169,8 +186,10 @@ class AudioService {
           console.warn('[AudioService] setAudioModeAsync 失败（不影响播放兜底）：', error);
         }
         this.ensureDirectories();
-        await this.ensureSfxFile('correct', CORRECT_TONES);
-        await this.ensureSfxFile('wrong', WRONG_TONES);
+        if (Platform.OS !== 'web') {
+          await this.ensureSfxFile('correct', CORRECT_TONES);
+          await this.ensureSfxFile('wrong', WRONG_TONES);
+        }
       })().catch((error: unknown) => {
         this.initPromise = null;
         console.warn('[AudioService] 初始化失败，将在下次调用时重试：', error);
@@ -180,16 +199,18 @@ class AudioService {
   }
 
   private ensureDirectories(): void {
+    if (Platform.OS === 'web') return;
     if (this.pronDir === null) {
-      const dir = new Directory(Paths.cache, 'tantan_pron');
-      if (!dir.exists) {
+      // 持久化存储在 Paths.document/parro_pron，避免系统清缓存导致已下载的有道离线发音丢失
+      const dir = new Directory(Paths.document, 'parro_pron');
+      if (typeof dir.create === 'function' && !dir.exists) {
         dir.create({ intermediates: true });
       }
       this.pronDir = dir;
     }
     if (this.sfxDir === null) {
       const dir = new Directory(Paths.cache, 'tantan_sfx');
-      if (!dir.exists) {
+      if (typeof dir.create === 'function' && !dir.exists) {
         dir.create({ intermediates: true });
       }
       this.sfxDir = dir;
@@ -221,6 +242,7 @@ class AudioService {
   }
 
   private async playSfx(name: string, tones: readonly ToneSegment[]): Promise<void> {
+    if (Platform.OS === 'web') return;
     try {
       await this.init();
       const file = await this.ensureSfxFile(name, tones);
@@ -251,6 +273,16 @@ class AudioService {
   }
 
   private releaseWordPlayer(): void {
+    const webEl = this.webAudio;
+    this.webAudio = null;
+    if (webEl !== null) {
+      try {
+        webEl.pause();
+        webEl.src = '';
+      } catch {
+        // 忽略
+      }
+    }
     const player = this.wordPlayer;
     this.wordPlayer = null;
     if (player === null) return;
@@ -259,6 +291,57 @@ class AudioService {
       player.remove();
     } catch {
       // 播放器可能已被native侧回收，忽略
+    }
+  }
+
+  /** 跨端播放本地或 Blob/HTTP 音频 URI */
+  private async playWordUri(uri: string, safeRate: number, token: number): Promise<boolean> {
+    if (token !== this.wordPlayerToken) return true;
+    try {
+      Speech.stop();
+      this.releaseWordPlayer();
+
+      if (Platform.OS === 'web' && typeof Audio !== 'undefined') {
+        const audio = new Audio(uri);
+        audio.playbackRate = safeRate;
+        audio.volume = 1.0;
+        this.webAudio = audio;
+        audio.onended = () => {
+          if (this.webAudio === audio) this.webAudio = null;
+        };
+        await audio.play();
+        return true;
+      }
+
+      const player = createAudioPlayer({ uri });
+      this.wordPlayer = player;
+      this.applyPlayerRateAndVolume(player, safeRate);
+      let rateAppliedOnLoad = false;
+      const subscription = player.addListener('playbackStatusUpdate', (status) => {
+        if (!rateAppliedOnLoad && status.isLoaded) {
+          rateAppliedOnLoad = true;
+          this.applyPlayerRateAndVolume(player, safeRate);
+        }
+        if (!status.didJustFinish) return;
+        subscription.remove();
+        setTimeout(() => {
+          if (this.wordPlayer === player) {
+            this.releaseWordPlayer();
+          } else {
+            try {
+              player.remove();
+            } catch {
+              // 已回收
+            }
+          }
+        }, 0);
+      });
+      player.play();
+      this.applyPlayerRateAndVolume(player, safeRate);
+      return true;
+    } catch (error: unknown) {
+      console.warn('[AudioService] 音频 URI 播放失败：', error);
+      return false;
     }
   }
 
@@ -311,8 +394,10 @@ class AudioService {
   }
 
   /**
-   * 发音主入口：本地缓存 -> 有道下载 -> 离线 TTS 三级兜底。
-   * 任何网络异常都不会抛给调用方（背词流程永不因发音中断）。
+   * 单词发音主入口（统一使用有道真人发音 + 永久本地离线缓存 -> 断网兜底 expo-speech）：
+   *   1. 优先复用本地已缓存的有道 MP3（Paths.document/parro_pron，0 延迟离线可播）
+   *   2. 未缓存时即时拉取有道美音/英音并落盘
+   *   3. 离线且未缓存时无感降级 expo-speech，绝不哑火
    */
   public async speakWord(
     word: string,
@@ -325,6 +410,23 @@ class AudioService {
     await this.init();
 
     const token = ++this.wordPlayerToken;
+
+    // 1. Web 端：直接播放有道音频直链 -> 失败降级离线 TTS
+    if (Platform.OS === 'web') {
+      const url =
+        YOUDAO_DICTVOICE_URL +
+        '?audio=' +
+        encodeURIComponent(trimmed) +
+        '&type=' +
+        String(youdaoTypeOf(accent));
+      const ok = await this.playWordUri(url, safeRate, token);
+      if (!ok && token === this.wordPlayerToken) {
+        this.speakViaTts(trimmed, accent, safeRate);
+      }
+      return;
+    }
+
+    // 2. 原生端：永久本地有道缓存 -> 下载有道 -> 失败降级离线 TTS
     let file: File;
     try {
       file = this.pronunciationFile(trimmed, accent);
@@ -369,67 +471,118 @@ class AudioService {
       return;
     }
 
-    try {
-      Speech.stop();
-      this.releaseWordPlayer();
-      const player = createAudioPlayer({ uri: file.uri });
-      this.wordPlayer = player;
-      this.applyPlayerRateAndVolume(player, safeRate);
-      let rateAppliedOnLoad = false;
-      const subscription = player.addListener('playbackStatusUpdate', (status) => {
-        if (!rateAppliedOnLoad && status.isLoaded) {
-          rateAppliedOnLoad = true;
-          this.applyPlayerRateAndVolume(player, safeRate);
-        }
-        if (!status.didJustFinish) return;
-        subscription.remove();
-        setTimeout(() => {
-          if (this.wordPlayer === player) {
-            this.releaseWordPlayer();
-          } else {
-            try {
-              player.remove();
-            } catch {
-              // 已回收
-            }
-          }
-        }, 0);
-      });
-      player.play();
-      this.applyPlayerRateAndVolume(player, safeRate);
-    } catch (error: unknown) {
-      console.warn('[AudioService] 本地发音播放失败，降级离线 TTS：', error);
+    const ok = await this.playWordUri(file.uri, safeRate, token);
+    if (!ok && token === this.wordPlayerToken) {
       this.speakViaTts(trimmed, accent, safeRate);
     }
   }
 
-  /** 静默预缓存一批单词发音（随身听 / List 预加载用），失败 silently 跳过 */
+  /** 统计给定单词列表中已有本地离线缓存的有道发音数（仅原生端精确统计） */
+  public async countCachedWords(
+    words: readonly string[],
+    accent: PronunciationAccent = 'us'
+  ): Promise<number> {
+    if (Platform.OS === 'web') return 0;
+    await this.init();
+    let count = 0;
+    for (const word of words) {
+      const trimmed = word.trim();
+      if (!trimmed) continue;
+      try {
+        const file = this.pronunciationFile(trimmed, accent);
+        if (file.exists && file.size > 0) count += 1;
+      } catch {
+        // 忽略单条异常
+      }
+    }
+    return count;
+  }
+
+  /** 带实时进度与取消控制的批量离线缓存有道发音（礼貌并发限速，防风控） */
+  public async prefetchWordsWithProgress(
+    words: readonly string[],
+    accent: PronunciationAccent = 'us',
+    options: {
+      concurrency?: number;
+      signal?: { cancelled: boolean };
+      onProgress?: (done: number, total: number, cachedCount: number) => void;
+    } = {}
+  ): Promise<{ done: number; total: number; cachedCount: number }> {
+    await this.init();
+    const seen = new Set<string>();
+    const unique: string[] = [];
+    for (const w of words) {
+      const t = w.trim();
+      const k = t.toLowerCase();
+      if (!t || seen.has(k)) continue;
+      seen.add(k);
+      unique.push(t);
+    }
+
+    const total = unique.length;
+    if (total === 0) {
+      options.onProgress?.(0, 0, 0);
+      return { done: 0, total: 0, cachedCount: 0 };
+    }
+
+    const concurrency = Math.max(1, Math.min(4, options.concurrency ?? 3));
+    let cursor = 0;
+    let done = 0;
+    let cachedCount = 0;
+
+    const worker = async () => {
+      while (cursor < total) {
+        if (options.signal?.cancelled) return;
+        const word = unique[cursor++];
+        const url =
+          YOUDAO_DICTVOICE_URL +
+          '?audio=' +
+          encodeURIComponent(word) +
+          '&type=' +
+          String(youdaoTypeOf(accent));
+
+        try {
+          if (Platform.OS === 'web') {
+            await fetch(url, { mode: 'no-cors' });
+            cachedCount += 1;
+          } else {
+            const file = this.pronunciationFile(word, accent);
+            if (file.exists && file.size > 0) {
+              cachedCount += 1;
+            } else {
+              await withTimeout(
+                File.downloadFileAsync(url, file, { idempotent: true }),
+                DOWNLOAD_TIMEOUT_MS,
+                '离线缓存有道发音'
+              );
+              if (file.exists && file.size > 0) cachedCount += 1;
+              // 礼貌限速 65ms，避免高频请求触发限流
+              await new Promise((r) => setTimeout(r, 65));
+            }
+          }
+        } catch {
+          // 单条失败跳过，继续下一词
+        } finally {
+          done += 1;
+          options.onProgress?.(done, total, cachedCount);
+        }
+      }
+    };
+
+    const workers: Promise<void>[] = [];
+    for (let i = 0; i < Math.min(concurrency, total); i += 1) {
+      workers.push(worker());
+    }
+    await Promise.all(workers);
+    return { done, total, cachedCount };
+  }
+
+  /** 静默预缓存一批单词发音（进入今日背词 List / 随身听后台预加载用），失败 silently 跳过 */
   public async prefetchWords(
     words: readonly string[],
     accent: PronunciationAccent = 'us'
   ): Promise<void> {
-    await this.init();
-    for (const word of words) {
-      const trimmed = word.trim();
-      if (trimmed.length === 0) continue;
-      try {
-        const file = this.pronunciationFile(trimmed, accent);
-        if (file.exists && file.size > 0) continue;
-        const url =
-          YOUDAO_DICTVOICE_URL +
-          '?audio=' +
-          encodeURIComponent(trimmed) +
-          '&type=' +
-          String(youdaoTypeOf(accent));
-        await withTimeout(
-          File.downloadFileAsync(url, file, { idempotent: true }),
-          DOWNLOAD_TIMEOUT_MS,
-          '预缓存发音'
-        );
-      } catch {
-        // 无网时跳过，正式发音时还有 TTS 兜底
-      }
-    }
+    await this.prefetchWordsWithProgress(words, accent, { concurrency: 2 });
   }
 
   /** 停止一切发声（离开背词页 / 会话结束时调用） */
