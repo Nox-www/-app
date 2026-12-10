@@ -56,6 +56,8 @@ import {
 } from '@features/core-study';
 
 const ALL_LEARNED_ID = '__all_learned__';
+const NOTEBOOK_UNIT_ID = '__notebook__';
+const MASTERED_UNIT_ID = '__mastered__';
 
 function formatShortListLabel(list: StudyList, idx: number): string {
   const m = list.title.match(/\d+/);
@@ -76,20 +78,24 @@ function fisherYatesShuffle<T>(arr: readonly T[]): T[] {
 export default function StudySessionScreen() {
   const theme = useAppTheme();
   const router = useRouter();
-  const params = useLocalSearchParams<{ listId?: string; unitLabel?: string }>();
+  const params = useLocalSearchParams<{ listId?: string; unitLabel?: string; source?: string }>();
   const settings = useAppStore((state) => state.settings);
   const planRevision = useAppStore((state) => state.planRevision);
   const hydratePrefs = useStudyPrefsStore((state) => state.hydrate);
   const openWordSheet = useWordSheetStore((s) => s.openWordSheet);
 
-  const initialListId =
-    typeof params.listId === 'string' && params.listId.trim().length > 0
-      ? params.listId.trim()
-      : null;
+  const initialUnitId =
+    params.source === 'notebook'
+      ? NOTEBOOK_UNIT_ID
+      : params.source === 'mastered'
+        ? MASTERED_UNIT_ID
+        : typeof params.listId === 'string' && params.listId.trim().length > 0
+          ? params.listId.trim()
+          : '';
 
   const [bookLists, setBookLists] = useState<StudyList[]>([]);
   const [learnedListIds, setLearnedListIds] = useState<Set<string>>(() => new Set());
-  const [selectedUnitId, setSelectedUnitId] = useState<string>(initialListId ?? '');
+  const [selectedUnitId, setSelectedUnitId] = useState<string>(initialUnitId);
   const [deckItems, setDeckItems] = useState<SessionWordItem[]>([]);
   const [feedbackById, setFeedbackById] = useState<FeedbackMap>({});
   const [loading, setLoading] = useState(true);
@@ -158,7 +164,9 @@ export default function StudySessionScreen() {
       setBookLists(lists);
       setLearnedListIds(studiedIds);
       setSelectedUnitId((prev) => {
-        if (prev === ALL_LEARNED_ID) return prev;
+        if (prev === ALL_LEARNED_ID || prev === NOTEBOOK_UNIT_ID || prev === MASTERED_UNIT_ID) {
+          return prev;
+        }
         if (prev && lists.some((l) => l.id === prev)) return prev;
         return lists[0]?.id ?? ALL_LEARNED_ID;
       });
@@ -179,7 +187,18 @@ export default function StudySessionScreen() {
       let source: SessionWordItem['source'] = 'new_list';
       let resolvedListId: string | null = null;
 
-      if (unitId === ALL_LEARNED_ID) {
+      if (unitId === NOTEBOOK_UNIT_ID || unitId === MASTERED_UNIT_ID) {
+        source = 'review_word';
+        const allProg = await listAllWordProgress();
+        const ids = allProg
+          .filter((p) =>
+            unitId === NOTEBOOK_UNIT_ID ? p.inVocabNotebook : p.colorTag === 'mastered_green'
+          )
+          .map((p) => p.wordId);
+        if (ids.length > 0) {
+          words = await getWordsByIds(ids);
+        }
+      } else if (unitId === ALL_LEARNED_ID) {
         source = 'review_word';
         const allProg = await listAllWordProgress();
         const learnedIds = allProg
@@ -223,7 +242,11 @@ export default function StudySessionScreen() {
   }, []);
 
   useEffect(() => {
-    if (selectedUnitId && (bookLists.length > 0 || selectedUnitId === ALL_LEARNED_ID)) {
+    const isSpecialUnit =
+      selectedUnitId === ALL_LEARNED_ID ||
+      selectedUnitId === NOTEBOOK_UNIT_ID ||
+      selectedUnitId === MASTERED_UNIT_ID;
+    if (selectedUnitId && (bookLists.length > 0 || isSpecialUnit)) {
       void loadSelectedDeck(selectedUnitId, bookLists);
     }
   }, [bookLists, loadSelectedDeck, selectedUnitId]);
@@ -234,6 +257,8 @@ export default function StudySessionScreen() {
   );
 
   const selectedUnitLabel = useMemo(() => {
+    if (selectedUnitId === NOTEBOOK_UNIT_ID) return '生词本';
+    if (selectedUnitId === MASTERED_UNIT_ID) return '熟知词';
     if (selectedUnitId === ALL_LEARNED_ID) return '全部已学';
     if (currentListIndex >= 0) {
       return formatShortListLabel(bookLists[currentListIndex], currentListIndex);

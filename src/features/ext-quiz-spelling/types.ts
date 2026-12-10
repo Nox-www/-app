@@ -111,8 +111,8 @@ export interface QuizChoiceOption {
 // 4. 会话装载结果
 // ==========================================================
 
-/** 本轮题目来源：指定 List（列表顶部工具栏进入） / 今日任务（首页快捷入口进入） */
-export type QuizSourceKind = 'list' | 'today';
+/** 本轮题目来源：指定 List / 今日任务 / 生词本 / 熟知词 */
+export type QuizSourceKind = 'list' | 'today' | 'notebook' | 'mastered';
 
 export interface QuizRequest {
   source: QuizSourceKind;

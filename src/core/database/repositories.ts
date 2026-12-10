@@ -2355,16 +2355,51 @@ export async function seedBuiltinWordBooks(rawBooks: readonly unknown[]): Promis
       };
       await writeBookRow(txn, book);
 
+      const prevLists = await txn.getAllAsync<StudyListRow>(
+        'SELECT * FROM study_lists WHERE book_id = ? ORDER BY list_index ASC;',
+        [bookId]
+      );
+
+      // 升级防覆盖保护：若用户本地已有该词书的单元划分（尤其是已自定义每单元词量、开启随机序或已有打卡进度），
+      // 绝不重写已有 study_lists.word_ids，仅把词库新增词汇追加到末尾新 List，确保跨版本升级零覆盖。
+      if (existingBook && prevLists.length > 0) {
+        const coveredWordIds = new Set<string>();
+        let maxListIndex = 0;
+        for (const r of prevLists) {
+          if (r.list_index > maxListIndex) maxListIndex = r.list_index;
+          let ids: string[] = [];
+          try {
+            const parsedIds = JSON.parse(r.word_ids);
+            if (Array.isArray(parsedIds)) ids = parsedIds.filter((x): x is string => typeof x === 'string');
+          } catch {
+            ids = [];
+          }
+          for (const wid of ids) coveredWordIds.add(wid);
+        }
+        const addedWordIds = bookWordIds.filter((wid) => !coveredWordIds.has(wid));
+        if (addedWordIds.length > 0) {
+          const perList = Math.max(1, existingBook.words_per_list || 50);
+          const extraChunks = chunkArray(addedWordIds, perList);
+          for (let ci = 0; ci < extraChunks.length; ci += 1) {
+            const nextIdx = maxListIndex + ci + 1;
+            const listId = `${bookId}_list_${String(nextIdx).padStart(3, '0')}`;
+            await txn.runAsync(
+              `INSERT OR IGNORE INTO study_lists
+                (id, book_id, list_index, title, word_ids, first_studied_date, completed_review_stages, updated_at)
+               VALUES (?, ?, ?, ?, ?, NULL, '[]', ?);`,
+              [listId, bookId, nextIdx, `List ${nextIdx}`, toJsonString(extraChunks[ci]), stamp]
+            );
+          }
+        }
+        continue;
+      }
+
       const desiredLists = buildStudyLists(
         book,
         bookWordIds,
         book.wordsPerList,
         book.isShuffle,
         stamp
-      );
-      const prevLists = await txn.getAllAsync<StudyListRow>(
-        'SELECT * FROM study_lists WHERE book_id = ?;',
-        [bookId]
       );
       const prevMap = new Map(prevLists.map((r) => [r.id, r]));
 

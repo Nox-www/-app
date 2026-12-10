@@ -23,6 +23,9 @@ import {
   TextInput,
   View,
 } from 'react-native';
+import * as DocumentPicker from 'expo-document-picker';
+import { File, Paths } from 'expo-file-system';
+import * as Sharing from 'expo-sharing';
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
@@ -34,8 +37,13 @@ import {
   getWordsByIds,
   listStudyListsByBook,
 } from '@core/database/repositories';
-import { useAppStore, useAppTheme } from '@core/state/appStore';
+import {
+  exportFullPersonalBackupJson,
+  importFullPersonalBackupJson,
+} from '@core/database/userCenterRepository';
+import { TARGET_VOCAB_PRESETS, useAppStore, useAppTheme } from '@core/state/appStore';
 import { useUserContentStore } from '@core/state/userContentStore';
+import { useAppUpdateStore } from '@core/update/UpdateService';
 import {
   THEME_PRESETS,
   floatingShadow,
@@ -155,6 +163,7 @@ export default function ParroSettingsScreen() {
   const setThemeSeed = useAppStore((s) => s.setThemeSeed);
   const setFontScale = useAppStore((s) => s.setFontScale);
   const setAccent = useAppStore((s) => s.setAccent);
+  const setTargetVocabGoal = useAppStore((s) => s.setTargetVocabGoal);
   const setReminder = useAppStore((s) => s.setReminder);
   const setReminderTimes = useAppStore((s) => s.setReminderTimes);
   const resetAllCustomMeanings = useUserContentStore((s) => s.resetAllCustomMeanings);
@@ -228,6 +237,105 @@ export default function ParroSettingsScreen() {
       prefetchSignalRef.current.cancelled = true;
     };
   }, []);
+
+  const currentAppVersion = useAppUpdateStore((s) => s.currentVersion);
+  const hasAppUpdate = useAppUpdateStore((s) => s.hasUpdate);
+  const latestRelease = useAppUpdateStore((s) => s.latestRelease);
+  const checkingUpdate = useAppUpdateStore((s) => s.checking);
+  const updateStatusMsg = useAppUpdateStore((s) => s.statusMessage);
+  const checkForUpdates = useAppUpdateStore((s) => s.checkForUpdates);
+  const openUpdateModal = useAppUpdateStore((s) => s.openModal);
+
+  const [backupBusy, setBackupBusy] = useState<'export' | 'import' | null>(null);
+  const [backupHint, setBackupHint] = useState<string | null>(null);
+
+  const handleExportLocalBackup = async () => {
+    hapticSelection();
+    setBackupBusy('export');
+    setBackupHint(null);
+    try {
+      const { json, counts } = await exportFullPersonalBackupJson();
+      const dateStr = new Date().toISOString().slice(0, 10);
+      const fileName = `parro-backup-${dateStr}.parro.json`;
+      if (Platform.OS === 'web' && typeof document !== 'undefined') {
+        const blob = new Blob([json], { type: 'application/json;charset=utf-8' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = fileName;
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        URL.revokeObjectURL(url);
+      } else {
+        const file = new File(Paths.cache, fileName);
+        if (file.exists) file.delete();
+        await file.write(json);
+        if (await Sharing.isAvailableAsync()) {
+          await Sharing.shareAsync(file.uri, {
+            mimeType: 'application/json',
+            dialogTitle: '保存 Parro 全量个人备份',
+          });
+        }
+      }
+      setBackupHint(
+        `已导出全量备份（${counts.progress} 条学习进度 · ${counts.books} 本词书 · ${counts.kv} 项配置）`
+      );
+    } catch (err: unknown) {
+      setBackupHint(`导出失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setBackupBusy(null);
+    }
+  };
+
+  const handleImportLocalBackup = async () => {
+    hapticSelection();
+    setBackupBusy('import');
+    setBackupHint(null);
+    try {
+      let rawText: string | null = null;
+      if (Platform.OS === 'web' && typeof document !== 'undefined') {
+        rawText = await new Promise<string | null>((resolve) => {
+          const input = document.createElement('input');
+          input.type = 'file';
+          input.accept = '.json,.parro.json,application/json';
+          input.onchange = async () => {
+            const f = input.files?.[0];
+            if (!f) {
+              resolve(null);
+              return;
+            }
+            resolve(await f.text());
+          };
+          input.click();
+        });
+      } else {
+        const picked = await DocumentPicker.getDocumentAsync({
+          type: ['application/json', '*/*'],
+          multiple: false,
+          copyToCacheDirectory: true,
+        });
+        if (!picked.canceled && picked.assets[0]) {
+          rawText = await new File(picked.assets[0].uri).text();
+        }
+      }
+      if (!rawText) {
+        setBackupBusy(null);
+        return;
+      }
+      const counts = await importFullPersonalBackupJson(rawText);
+      await useUserContentStore.getState().hydrate();
+      useAppStore.getState().bumpPlanRevision();
+      await useAppStore.getState().refreshToday();
+      setBackupHint(
+        `已无损恢复备份（${counts.progress} 条学习进度 · ${counts.books} 本词书 · ${counts.kv} 项配置）`
+      );
+    } catch (err: unknown) {
+      setBackupHint(`恢复失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setBackupBusy(null);
+    }
+  };
 
   const handleToggleOfflinePronDownload = async () => {
     hapticSelection();
@@ -567,6 +675,61 @@ export default function ParroSettingsScreen() {
         {/* ================= 学习设置 ================= */}
         <Text style={[styles.sectionLabel, { color: theme.textTertiary }]}>学习</Text>
         <View style={[styles.groupCard, { backgroundColor: theme.card, borderColor: theme.cardBorder }]}>
+          <View
+            style={[
+              styles.row,
+              {
+                borderBottomColor: theme.divider,
+                flexDirection: 'column',
+                alignItems: 'stretch',
+                gap: 10,
+              },
+            ]}
+          >
+            <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
+              <Text style={[styles.rowTitle, { color: theme.textPrimary }]}>大目标词汇量</Text>
+              <Text style={{ color: theme.accent, fontSize: 13, fontWeight: '700' }}>
+                {settings.targetVocabGoal.label} · {settings.targetVocabGoal.count} 词
+              </Text>
+            </View>
+            <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
+              {TARGET_VOCAB_PRESETS.map((preset) => {
+                const active =
+                  preset.label === settings.targetVocabGoal.label &&
+                  preset.count === settings.targetVocabGoal.count;
+                return (
+                  <Pressable
+                    key={preset.label}
+                    onPress={() => {
+                      hapticSelection();
+                      setTargetVocabGoal(preset);
+                    }}
+                    style={[
+                      {
+                        paddingHorizontal: 12,
+                        paddingVertical: 6,
+                        borderRadius: radius.pill,
+                        backgroundColor: active ? theme.mint : theme.sunken,
+                        borderWidth: StyleSheet.hairlineWidth,
+                        borderColor: active ? theme.accent : theme.cardBorder,
+                      },
+                    ]}
+                  >
+                    <Text
+                      style={{
+                        color: active ? theme.onMint : theme.textSecondary,
+                        fontSize: 12,
+                        fontWeight: active ? '700' : '600',
+                      }}
+                    >
+                      {preset.label} {preset.count}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+          </View>
+
           <Pressable
             style={[styles.row, { borderBottomColor: theme.divider }]}
             onPress={() => {
@@ -1024,8 +1187,130 @@ export default function ParroSettingsScreen() {
           )}
         </View>
 
+        {/* ================= 本地备份与版本更新 ================= */}
+        <Text style={[styles.sectionLabel, { color: theme.textTertiary }]}>版本更新与本地备份</Text>
+        <View style={[styles.groupCard, { backgroundColor: theme.card, borderColor: theme.cardBorder }]}>
+          <Pressable
+            style={[styles.row, { borderBottomColor: theme.divider }]}
+            disabled={checkingUpdate}
+            onPress={() => {
+              hapticSelection();
+              if (hasAppUpdate && latestRelease) {
+                openUpdateModal();
+              } else {
+                void checkForUpdates({ silent: false });
+              }
+            }}
+          >
+            <View style={{ flex: 1 }}>
+              <Text style={[styles.rowTitle, { color: theme.textPrimary }]}>
+                检查版本更新（当前 v{currentAppVersion}）
+              </Text>
+              <Text style={{ color: theme.textTertiary, fontSize: 12, marginTop: 2 }}>
+                {updateStatusMsg ?? '直连 GitHub Releases，支持覆盖安装且 100% 保留数据'}
+              </Text>
+            </View>
+            <View
+              style={{
+                paddingHorizontal: 10,
+                paddingVertical: 5,
+                borderRadius: 999,
+                backgroundColor: hasAppUpdate ? theme.semantic.pink.bg : theme.mint,
+              }}
+            >
+              <Text
+                style={{
+                  color: hasAppUpdate ? theme.semantic.pink.fg : theme.onMint,
+                  fontSize: 12,
+                  fontWeight: '700',
+                }}
+              >
+                {checkingUpdate
+                  ? '检查中…'
+                  : hasAppUpdate
+                    ? `更新 ${latestRelease?.tagName ?? ''}`
+                    : '检查更新'}
+              </Text>
+            </View>
+          </Pressable>
+
+          <View
+            style={[
+              styles.row,
+              {
+                borderBottomWidth: 0,
+                flexDirection: 'column',
+                alignItems: 'stretch',
+                gap: 10,
+              },
+            ]}
+          >
+            <View>
+              <Text style={[styles.rowTitle, { color: theme.textPrimary }]}>
+                全量个人数据本地备份（.parro.json）
+              </Text>
+              <Text style={{ color: theme.textTertiary, fontSize: 12, marginTop: 2 }}>
+                一键打包学习进度、生词本、词书排版、API Key 与精听素材，换机或跨版本升级零丢失
+              </Text>
+            </View>
+            <View style={{ flexDirection: 'row', gap: 10 }}>
+              <Pressable
+                disabled={backupBusy !== null}
+                onPress={() => void handleExportLocalBackup()}
+                style={({ pressed }) => [
+                  {
+                    flex: 1,
+                    height: 36,
+                    borderRadius: radius.pill,
+                    backgroundColor: theme.mint,
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    gap: 6,
+                    opacity: pressed || backupBusy !== null ? 0.78 : 1,
+                  },
+                ]}
+              >
+                <LineIcon name="download-cloud" size={14} color={theme.onMint} />
+                <Text style={{ color: theme.onMint, fontSize: 13, fontWeight: '700' }}>
+                  {backupBusy === 'export' ? '导出中…' : '导出备份'}
+                </Text>
+              </Pressable>
+              <Pressable
+                disabled={backupBusy !== null}
+                onPress={() => void handleImportLocalBackup()}
+                style={({ pressed }) => [
+                  {
+                    flex: 1,
+                    height: 36,
+                    borderRadius: radius.pill,
+                    backgroundColor: theme.sunken,
+                    borderWidth: StyleSheet.hairlineWidth,
+                    borderColor: theme.cardBorder,
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    gap: 6,
+                    opacity: pressed || backupBusy !== null ? 0.78 : 1,
+                  },
+                ]}
+              >
+                <LineIcon name="upload-cloud" size={14} color={theme.accent} />
+                <Text style={{ color: theme.textPrimary, fontSize: 13, fontWeight: '700' }}>
+                  {backupBusy === 'import' ? '恢复中…' : '导入恢复'}
+                </Text>
+              </Pressable>
+            </View>
+            {backupHint ? (
+              <Text style={{ color: theme.accent, fontSize: 12, lineHeight: 18 }}>
+                {backupHint}
+              </Text>
+            ) : null}
+          </View>
+        </View>
+
         <Text style={[styles.versionFoot, { color: theme.textTertiary }]}>
-          Parro · 版本 v3.03 (3.0.3)
+          Parro · 版本 v{currentAppVersion}
         </Text>
       </ScrollView>
     </SafeAreaView>

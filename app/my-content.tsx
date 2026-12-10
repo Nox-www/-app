@@ -367,26 +367,6 @@ export default function MyContentScreen() {
       </View>
 
       <ScrollView contentContainerStyle={styles.body}>
-        {/* 顶栏下方「完成度：XX%」进度条 */}
-        <View style={[styles.progressCard, { backgroundColor: theme.card, borderColor: theme.cardBorder }]}>
-          <View style={styles.progressHeader}>
-            <Text style={[styles.progressBook, { color: theme.textSecondary }]} numberOfLines={1}>
-              {bookTitle}
-            </Text>
-            <Text style={[styles.progressPct, { color: theme.accent }]}>
-              完成度：{completionPct}%
-            </Text>
-          </View>
-          <View style={[styles.progressTrack, { backgroundColor: theme.sunken }]}>
-            <View
-              style={[
-                styles.progressFill,
-                { backgroundColor: theme.accent, width: `${completionPct}%` },
-              ]}
-            />
-          </View>
-        </View>
-
         {/* 第一组（三项合一）：本书已学 / 本书待学 / 明日额外单词 */}
         <View style={[styles.groupCard, { backgroundColor: theme.card, borderColor: theme.cardBorder }]}>
           <Pressable
@@ -688,9 +668,84 @@ export default function MyContentScreen() {
               contentContainerStyle={styles.drawerList}
               ListHeaderComponent={
                 drawerKind === 'notebook' || drawerKind === 'mastered' ? (
-                  <Text style={{ color: theme.textTertiary, fontSize: 12, marginBottom: 10 }}>
-                    向左滑动单词可移出并恢复为普通词（保留原不熟度）
-                  </Text>
+                  <View style={{ marginBottom: 12, gap: 10 }}>
+                    {drawerWords.length > 0 && (
+                      <View style={{ flexDirection: 'row', gap: 10 }}>
+                        <Pressable
+                          style={({ pressed }) => [
+                            {
+                              flex: 1,
+                              flexDirection: 'row',
+                              alignItems: 'center',
+                              justifyContent: 'center',
+                              gap: 6,
+                              height: 40,
+                              borderRadius: radius.pill,
+                              backgroundColor: theme.card,
+                              borderWidth: 1,
+                              borderColor: theme.cardBorder,
+                              opacity: pressed ? 0.85 : 1,
+                            },
+                          ]}
+                          onPress={() => {
+                            hapticSelection();
+                            const src = drawerKind;
+                            setDrawerKind(null);
+                            router.push({
+                              pathname: '/study/session',
+                              params: {
+                                mode: 'zh_to_en_flashcard',
+                                source: src,
+                                unitLabel: src === 'notebook' ? '生词本' : '熟知词',
+                              },
+                            });
+                          }}
+                        >
+                          <LineIcon name="layers" size={16} color={theme.accent} />
+                          <Text style={{ color: theme.textPrimary, fontSize: 14, fontWeight: '700' }}>
+                            闪卡复习 ({drawerWords.length})
+                          </Text>
+                        </Pressable>
+
+                        <Pressable
+                          style={({ pressed }) => [
+                            {
+                              flex: 1,
+                              flexDirection: 'row',
+                              alignItems: 'center',
+                              justifyContent: 'center',
+                              gap: 6,
+                              height: 40,
+                              borderRadius: radius.pill,
+                              backgroundColor: theme.card,
+                              borderWidth: 1,
+                              borderColor: theme.cardBorder,
+                              opacity: pressed ? 0.85 : 1,
+                            },
+                          ]}
+                          onPress={() => {
+                            hapticSelection();
+                            const src = drawerKind;
+                            setDrawerKind(null);
+                            router.push({
+                              pathname: '/study/quiz',
+                              params: {
+                                source: src,
+                              },
+                            });
+                          }}
+                        >
+                          <LineIcon name="edit-3" size={16} color={theme.accent} />
+                          <Text style={{ color: theme.textPrimary, fontSize: 14, fontWeight: '700' }}>
+                            拼写 / 选择测试
+                          </Text>
+                        </Pressable>
+                      </View>
+                    )}
+                    <Text style={{ color: theme.textTertiary, fontSize: 12 }}>
+                      向左滑动单词可移出并恢复为普通词（保留原不熟度）
+                    </Text>
+                  </View>
                 ) : undefined
               }
               renderItem={({ item }) => (

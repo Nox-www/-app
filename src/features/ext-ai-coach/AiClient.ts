@@ -287,8 +287,11 @@ export class AiClient {
       messages,
       stream: false,
     };
-    // 通义千问 Qwen3 / QwQ 思考模型在非流式调用下需显式关闭 enable_thinking，避免 DashScope 返回 400
-    if (/dashscope/i.test(baseUrl) && /^(qwen3|qwq)/i.test(model)) {
+    // 混合思考模型（Qwen3 / QwQ / GLM-4.5 / DeepSeek-V3.1+ 等）默认开启长思考链会导致查词耗时 15~35 秒，
+    // 在硅基流动与 DashScope 上显式关闭 enable_thinking，可将响应压至 1.5~3 秒
+    const isHybridThinkingProvider = /dashscope|siliconflow/i.test(baseUrl);
+    const isHybridThinkingModel = /(qwen3|qwq|glm-4\.[56]|deepseek-v3\.[12]|hunyuan)/i.test(model);
+    if (isHybridThinkingProvider && isHybridThinkingModel) {
       body.enable_thinking = false;
     }
     const temperature = options.temperature ?? this.config.temperature;
@@ -300,7 +303,7 @@ export class AiClient {
     }
 
     try {
-      const response = await fetch(url, {
+      let response = await fetch(url, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -311,7 +314,24 @@ export class AiClient {
         signal: controller.signal,
       });
 
-      const rawBody = await response.text();
+      let rawBody = await response.text();
+
+      // 若个别模型不支持 enable_thinking 字段返回 400，自动移除该字段透明重试一次
+      if (!response.ok && response.status === 400 && 'enable_thinking' in body) {
+        const retryBody = { ...body };
+        delete retryBody.enable_thinking;
+        response = await fetch(url, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+            Authorization: 'Bearer ' + apiKey,
+          },
+          body: JSON.stringify(retryBody),
+          signal: controller.signal,
+        });
+        rawBody = await response.text();
+      }
 
       if (!response.ok) {
         throw new AiClientError('http', friendlyHttpMessage(response.status, compactSnippet(rawBody)), {

@@ -14,7 +14,7 @@ import { File } from 'expo-file-system';
 import { DEFAULT_AI_CONFIG, type AiApiConfig } from './types';
 
 const OCR_TIMEOUT_MS = 90000;
-const TTS_TIMEOUT_MS = 45000;
+const TTS_TIMEOUT_MS = 12000;
 
 // ==========================================================
 // 0. 配置清洗
@@ -284,10 +284,6 @@ export async function synthesizeSentenceAudioBuffer(
         input: shapedInput,
         response_format: 'mp3',
       };
-      if (isSiliconFlow) {
-        // 32kHz 采样率能显著减少机械音，提升人声自然度
-        body.sample_rate = 32000;
-      }
       const response = await postWithTimeout(
         joinUrl(cfg.baseUrl, '/audio/speech'),
         cfg.apiKey,
@@ -306,12 +302,14 @@ export async function synthesizeSentenceAudioBuffer(
     } catch (err: unknown) {
       lastError = err;
       const msg = err instanceof Error ? err.message : String(err);
-      const isModelAccessError =
-        /403|404|30004|private|not exist|does not exist|unsupported|invalid.*model/i.test(msg);
-      if (!isSiliconFlow || !isModelAccessError) {
+      const isRetryableError =
+        /400|403|404|429|500|502|503|504|30004|超时|private|not exist|does not exist|unsupported|invalid/i.test(
+          msg
+        );
+      if (!isSiliconFlow || !isRetryableError) {
         throw err;
       }
-      console.warn('[TTS] 模型不可访问，自动回退下一个公开模型：', candidate.model, msg);
+      console.warn('[TTS] 模型不可用或响应超时，自动回退下一个公开模型：', candidate.model, msg);
     }
   }
 

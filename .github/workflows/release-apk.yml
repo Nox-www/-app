@@ -66,6 +66,43 @@ jobs:
           EXPO_NO_TELEMETRY: '1'
         run: npx expo prebuild --platform android --clean --non-interactive
 
+      - name: Configure persistent Android Release Keystore (when Secrets are set)
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ] && [ -n "$ANDROID_KEYSTORE_PASSWORD" ] && [ -n "$ANDROID_KEY_ALIAS" ]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > android/app/parro-release.keystore
+            KEY_PASS="${ANDROID_KEY_PASSWORD:-$ANDROID_KEYSTORE_PASSWORD}"
+            cat <<EOF >> android/gradle.properties
+          PARRO_RELEASE_STORE_FILE=parro-release.keystore
+          PARRO_RELEASE_STORE_PASSWORD=$ANDROID_KEYSTORE_PASSWORD
+          PARRO_RELEASE_KEY_ALIAS=$ANDROID_KEY_ALIAS
+          PARRO_RELEASE_KEY_PASSWORD=$KEY_PASS
+          EOF
+            node -e '
+              const fs = require("fs");
+              const p = "android/app/build.gradle";
+              let src = fs.readFileSync(p, "utf8");
+              if (!src.includes("PARRO_RELEASE_STORE_FILE")) {
+                src = src.replace(
+                  /signingConfigs\s*\{/,
+                  `signingConfigs {\n        release {\n            storeFile file(PARRO_RELEASE_STORE_FILE)\n            storePassword PARRO_RELEASE_STORE_PASSWORD\n            keyAlias PARRO_RELEASE_KEY_ALIAS\n            keyPassword PARRO_RELEASE_KEY_PASSWORD\n        }`
+                );
+                src = src.replace(
+                  /(release\s*\{[\s\S]*?)signingConfig\s+signingConfigs\.debug/,
+                  "$1signingConfig signingConfigs.release"
+                );
+                fs.writeFileSync(p, src, "utf8");
+              }
+            '
+            echo "✅ Applied persistent Release Keystore signing"
+          else
+            echo "ℹ️ Using Expo SDK 58 default keystore (configure ANDROID_KEYSTORE_* Secrets to pin a permanent custom keystore)"
+          fi
+
       - name: Build Android Release APK
         working-directory: android
         env:
@@ -104,11 +141,11 @@ jobs:
 
             > 像云朵一样轻的学习台 — 全面按 v3.2「冰川奶蓝马卡龙」设计规范重塑
 
-            ### V3.04 核心更新
-            - **高精度 SVG 几何矢量图标 & 滑动胶囊底栏**：全局升级 `react-native-svg` 24×24 几何矢量图标引擎，彻底消除字体图标偏移、毛刺与重影；底部三栏（「背词 / 精听 / 我的」）支持点击滑块平滑切换与按住左右拖拽跟手切换
-            - **词书排版自定义 & 全模块实时联动**：长按词书或点击「排版」可自定义每单元词量（`1~500`）与排序（`原书序 / 随机序`）；复习节奏、词量与排序修改后自动全端联动首页、计划日历、闪卡、测验、随身听与 AI Skill
-            - **我的主页 & 通知提醒完善**：新增四色记忆分布进度条（同色圆点图例一一对应，与累计已学严格对齐）；接入 `expo-notifications` 支持每日学习定时系统推送；增强 WebDAV 同步状态反馈与错误提示
-            - **全量词库联网查词 & 交互精简**：搜索全量词库无结果时支持一键联网查词；首页 `[»]` 菜单新增「随身听」直达及顶部搜词入口；闪卡弹窗移除冗余词典入口并在右上角新增收藏星标；修复精听页横向溢出与词不熟高亮
+            ### V3.05 核心更新
+            - **精听云端播放修复 & AI 查词提速 5~10 倍**：修复 Web/移动端云端 TTS 异步拉取后静默卡顿问题，缩短超时至 12s 并并发预取后 2 句、支持超时无感降级本地极速朗读；自动关闭硅基流动/百炼混合思考模型长思考链（`enable_thinking: false`）并收紧 Token 预算，AI 查词显著提速
+            - **「我的」主页焕新 & 大目标迁入设置**：顶部大卡片升级为「当前词书进度」（含圆环百分比、当前单元、换词书快捷入口、本书四色掌握度分布条及底部总目标条）；移除词本页重复进度条；大目标词汇量选择移至「设置 → 学习」
+            - **首页随机排序 & 词本闪卡/测试闭环**：首页 `[»]` 展开胶囊新增「随机」按钮一键打乱本组单词；词本内「生词」与「熟知词」均新增「闪卡复习」与「拼写/选择测试」入口
+            - **版本自动推送 & 跨版本数据防覆盖**：接入 GitHub Releases 启动自动检测更新弹窗与通知推送（更新前自动触发网盘同步，提供官方直链与国内镜像双通道）；内置词库升级不再覆写用户已自定义的随机序与单元词量；设置页新增 `.parro.json` 全量本地备份导出/无损恢复；工作流支持永久 Release Keystore 签名配置
           files: ${{ steps.meta.outputs.apk_name }}
           make_latest: true
         env:

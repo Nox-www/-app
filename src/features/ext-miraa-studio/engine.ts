@@ -119,8 +119,36 @@ export class MiraaStudioEngine {
 
   private ttsDriver: TtsDriverKind = 'system';
   private ttsPlayer: AudioPlayer | null = null;
+  private webAudioEl: HTMLAudioElement | null = null;
   private ttsInflight = new Map<string, Promise<string>>();
   private calibratedTimelines = new Map<string, Array<{ startMs: number; endMs: number }>>();
+
+  /** Web 端在用户点击手势内同步解锁 HTML5 Audio，避免异步 fetch 云端 TTS 后被浏览器 Autoplay 静默拦截 */
+  private unlockWebAudio(): void {
+    if (Platform.OS !== 'web' || typeof window === 'undefined' || typeof window.Audio === 'undefined') {
+      return;
+    }
+    if (this.webAudioEl === null) {
+      this.webAudioEl = new window.Audio();
+      this.webAudioEl.preload = 'auto';
+    }
+    try {
+      this.webAudioEl.muted = true;
+      const p = this.webAudioEl.play();
+      if (p && typeof p.then === 'function') {
+        p.then(() => {
+          if (this.webAudioEl && this.webAudioEl.muted) {
+            this.webAudioEl.pause();
+            this.webAudioEl.muted = false;
+          }
+        }).catch(() => {
+          if (this.webAudioEl) this.webAudioEl.muted = false;
+        });
+      }
+    } catch {
+      // ignore
+    }
+  }
 
   private estimateTimer: ReturnType<typeof setInterval> | null = null;
   private boundaryReceived = false;
@@ -215,6 +243,13 @@ export class MiraaStudioEngine {
         // 播放器未就绪
       }
     }
+    if (this.webAudioEl !== null) {
+      try {
+        this.webAudioEl.playbackRate = normalized;
+      } catch {
+        // ignore
+      }
+    }
     this.emit({ rate: normalized });
   }
 
@@ -238,6 +273,7 @@ export class MiraaStudioEngine {
       this.emit({ status: 'error', error: '本篇还没有正文，请先粘贴英文正文' });
       return;
     }
+    this.unlockWebAudio();
     this.cancelSession();
     const token = ++this.sessionToken;
     this.emit({ status: 'playing', error: null });
@@ -320,6 +356,7 @@ export class MiraaStudioEngine {
       return;
     }
 
+    this.unlockWebAudio();
     const session = ++this.sessionToken;
     this.emit({ activeCueIndex: cueIndex, activeTokenIndex: tokenIndex, status: 'playing', error: null });
     if (this.ttsDriver === 'remote') {
@@ -687,20 +724,24 @@ export class MiraaStudioEngine {
       const persistedUri = await getPersistedAudioUri(key);
       if (persistedUri !== null) return persistedUri;
 
-      // 2. 首次生成：请求云端自然 TTS -> 永久保存到本地 -> 波形 VAD 真实词级校准
+      // 2. 首次生成：请求云端自然 TTS -> 永久保存到本地 -> 波形 VAD 校准（最多等 450ms，不阻塞起播）
       const buf = await synthesizeSentenceAudioBuffer(text, this.prefs.ai);
       const uri = await persistAudioBuffer(key, buf);
       const spans = tokenizeWithSpans(text);
-      const calibrated = await calibrateWordTimingsForBuffer(buf, spans, this.prefs.ai);
-      if (calibrated && calibrated.wordTokens.length === spans.length) {
-        this.calibratedTimelines.set(
-          key,
-          calibrated.wordTokens.map((t) => ({
-            startMs: t.startMs ?? 0,
-            endMs: t.endMs ?? 0,
-          }))
-        );
-      }
+      const calibTask = calibrateWordTimingsForBuffer(buf, spans, this.prefs.ai)
+        .then((calibrated) => {
+          if (calibrated && calibrated.wordTokens.length === spans.length) {
+            this.calibratedTimelines.set(
+              key,
+              calibrated.wordTokens.map((t) => ({
+                startMs: t.startMs ?? 0,
+                endMs: t.endMs ?? 0,
+              }))
+            );
+          }
+        })
+        .catch(() => undefined);
+      await Promise.race([calibTask, sleep(450)]);
       return uri;
     })().finally(() => {
       this.ttsInflight.delete(key);
@@ -983,6 +1024,112 @@ export class MiraaStudioEngine {
         }
       };
 
+      // Web 端使用原生 HTML5 Audio 播放 Blob MP3，彻底解决异步云端拉取后 expo-audio 静默不发声/不触发 didJustFinish 问题
+      if (Platform.OS === 'web' && typeof window !== 'undefined' && typeof window.Audio !== 'undefined') {
+        const audio = this.webAudioEl ?? new window.Audio();
+        this.webAudioEl = audio;
+        let started = false;
+        const startWatchdog = setTimeout(() => {
+          if (!started && !settled) {
+            cleanupWeb();
+            finish(false);
+          }
+        }, 5000);
+
+        const cleanupWeb = () => {
+          clearTimeout(startWatchdog);
+          audio.onloadedmetadata = null;
+          audio.onended = null;
+          audio.onerror = null;
+          audio.ontimeupdate = null;
+          if (syncTicker !== null) {
+            clearInterval(syncTicker);
+            syncTicker = null;
+          }
+        };
+
+        const originalFinishWeb = finish;
+        const finishWeb = (ok: boolean) => {
+          cleanupWeb();
+          originalFinishWeb(ok);
+        };
+
+        audio.pause();
+        audio.muted = false;
+        audio.src = audioUri;
+        audio.playbackRate = effectiveRate;
+
+        audio.onloadedmetadata = () => {
+          if (settled || token !== this.sessionToken) return;
+          if (Number.isFinite(audio.duration) && audio.duration > 0) {
+            durationMs = audio.duration * 1000;
+            if (!preCalibrated) {
+              timeline = this.buildWeightedWordTimeline(spans, durationMs);
+            }
+            if (!seekDone) {
+              seekDone = true;
+              const targetSec = Math.min(Math.max(0, audio.duration - 0.08), startRatio * audio.duration);
+              try {
+                audio.currentTime = targetSec;
+              } catch {
+                // ignore
+              }
+            }
+          }
+        };
+
+        audio.ontimeupdate = () => {
+          if (settled || token !== this.sessionToken) return;
+          if (audio.currentTime > 0) started = true;
+          anchorAudioMs = audio.currentTime * 1000;
+          anchorWallMs = Date.now();
+          if (durationMs <= 0 && Number.isFinite(audio.duration) && audio.duration > 0) {
+            durationMs = audio.duration * 1000;
+            if (!preCalibrated) {
+              timeline = this.buildWeightedWordTimeline(spans, durationMs);
+            }
+          }
+          if (durationMs > 0) {
+            updateHighlightAt(anchorAudioMs);
+          }
+        };
+
+        audio.onended = () => finishWeb(true);
+        audio.onerror = () => finishWeb(false);
+
+        syncTicker = setInterval(() => {
+          if (settled || token !== this.sessionToken) {
+            cleanupWeb();
+            return;
+          }
+          if (audio.currentTime > 0) started = true;
+          if (durationMs > 0 && !audio.paused) {
+            const liveMs = audio.currentTime * 1000;
+            if (Math.abs(liveMs - anchorAudioMs) > 25) {
+              anchorAudioMs = liveMs;
+              anchorWallMs = Date.now();
+            }
+            const interpolatedMs =
+              anchorAudioMs + Math.min(200, (Date.now() - anchorWallMs) * effectiveRate);
+            updateHighlightAt(Math.min(durationMs, interpolatedMs));
+          }
+        }, 35);
+
+        const playPromise = audio.play();
+        if (playPromise && typeof playPromise.then === 'function') {
+          playPromise
+            .then(() => {
+              started = true;
+            })
+            .catch(() => {
+              finishWeb(false);
+            });
+        } else {
+          started = true;
+        }
+        return;
+      }
+
       try {
         if (this.ttsPlayer === null) {
           this.ttsPlayer = createAudioPlayer({ uri: audioUri });
@@ -1103,10 +1250,14 @@ export class MiraaStudioEngine {
     let nextRatio = startRatio;
     while (token === this.sessionToken && i < ep.cues.length) {
       const cue = ep.cues[i];
-      // 流水线：播当前句的同时预取下一句，句间零等待
-      const next = ep.cues[i + 1];
-      if (next !== undefined && this.ttsDriver === 'remote' && this.loopMode !== 'single') {
-        void this.ensureSentenceAudioUri(next.enText).catch(() => undefined);
+      // 流水线：播当前句的同时并发预取后 2 句，句间零等待
+      if (this.ttsDriver === 'remote' && this.loopMode !== 'single') {
+        for (const offset of [1, 2]) {
+          const upcoming = ep.cues[i + offset];
+          if (upcoming !== undefined) {
+            void this.ensureSentenceAudioUri(upcoming.enText).catch(() => undefined);
+          }
+        }
       }
       const ok = await this.playRemoteCue(token, i, nextRatio);
       nextRatio = 0;
@@ -1151,6 +1302,16 @@ export class MiraaStudioEngine {
         this.ttsPlayer.pause();
       } catch {
         // 已回收
+      }
+    }
+    if (this.webAudioEl !== null) {
+      try {
+        this.webAudioEl.pause();
+        this.webAudioEl.onended = null;
+        this.webAudioEl.onerror = null;
+        this.webAudioEl.ontimeupdate = null;
+      } catch {
+        // ignore
       }
     }
     this.emit({ ttsPreparing: false });

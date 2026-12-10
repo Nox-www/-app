@@ -519,6 +519,23 @@ export default function MainWordListScreen() {
     });
   }, []);
 
+  const shuffleHomeWords = useCallback(() => {
+    closeActiveSwipe();
+    hapticSelection();
+    setWords((prev) => {
+      if (prev.length <= 1) return prev;
+      const copy = prev.slice();
+      for (let i = copy.length - 1; i > 0; i -= 1) {
+        const j = Math.floor(Math.random() * (i + 1));
+        const tmp = copy[i];
+        copy[i] = copy[j];
+        copy[j] = tmp;
+      }
+      return copy;
+    });
+    showToast('已随机打乱当前单词排序');
+  }, [closeActiveSwipe, showToast]);
+
   const toolActionOptions = useMemo<CapsuleExpandOption[]>(
     () => [
       {
@@ -568,8 +585,23 @@ export default function MainWordListScreen() {
         keepOpen: true,
         onPress: cycleDisplayMode,
       },
+      {
+        id: 'shuffle_home',
+        label: '随机',
+        icon: 'shuffle',
+        keepOpen: true,
+        onPress: shuffleHomeWords,
+      },
     ],
-    [activeUnit?.list?.id, activeUnit?.shortLabel, cycleDisplayMode, displayMode, nextMaskLabel, router]
+    [
+      activeUnit?.list?.id,
+      activeUnit?.shortLabel,
+      cycleDisplayMode,
+      displayMode,
+      nextMaskLabel,
+      router,
+      shuffleHomeWords,
+    ]
   );
 
   // ---------- 3. 底部左侧 [List 1] 从左向右滑出：仅放当天的单词列表 ----------

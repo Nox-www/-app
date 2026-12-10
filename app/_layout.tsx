@@ -17,6 +17,8 @@ import { SafeAreaProvider } from 'react-native-safe-area-context';
 import { useAppStore, useAppTheme } from '@core/state/appStore';
 import { fontSize, radius, spacing } from '@core/theme/theme';
 import { PortalProvider, UnifiedWordSheetHost } from '@core/ui';
+import { UpdateModal } from '@core/update/UpdateModal';
+import { useAppUpdateStore } from '@core/update/UpdateService';
 
 export default function RootLayout() {
   const theme = useAppTheme();
@@ -27,6 +29,15 @@ export default function RootLayout() {
   useEffect(() => {
     void initialize();
   }, [initialize]);
+
+  // 启动就绪后延迟 2.5 秒后台静默检查 GitHub Release 新版本（不阻塞首屏）
+  useEffect(() => {
+    if (bootstrapStatus !== 'ready') return;
+    const timer = setTimeout(() => {
+      void useAppUpdateStore.getState().checkForUpdates({ silent: true });
+    }, 2500);
+    return () => clearTimeout(timer);
+  }, [bootstrapStatus]);
 
   return (
     <GestureHandlerRootView style={styles.root}>
@@ -56,6 +67,7 @@ export default function RootLayout() {
                 <Stack.Screen name="+not-found" />
               </Stack>
               <UnifiedWordSheetHost />
+              <UpdateModal />
             </>
           ) : (
             <View style={[styles.splash, { backgroundColor: theme.bg }]}>

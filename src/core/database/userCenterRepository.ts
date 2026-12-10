@@ -286,3 +286,232 @@ export async function clearUserCenterData(options: { clearApiKey: boolean }): Pr
     }
   });
 }
+
+// ==========================================================
+// 全量个人数据本地快照备份 / 无损恢复（.parro.json）
+// ==========================================================
+
+export interface ParroFullBackupPayload {
+  format: 'parro_full_backup_v1';
+  exportedAt: number;
+  word_books: Record<string, unknown>[];
+  study_lists: Record<string, unknown>[];
+  word_progress: Record<string, unknown>[];
+  extra_scheduled_words: Record<string, unknown>[];
+  plugin_kv: Record<string, unknown>[];
+  custom_words: Record<string, unknown>[];
+}
+
+/** 导出全部个人数据（学习进度、词书排版、生词本、API Key、网盘设置、精听素材、Skill 档案等）为 JSON 字符串 */
+export async function exportFullPersonalBackupJson(): Promise<{
+  json: string;
+  counts: { progress: number; books: number; kv: number; extras: number };
+}> {
+  const db = await initDatabase();
+  const [wordBooks, studyLists, wordProgress, extraWords, pluginKv] = await Promise.all([
+    db.getAllAsync<Record<string, unknown>>('SELECT * FROM word_books;'),
+    db.getAllAsync<Record<string, unknown>>('SELECT * FROM study_lists;'),
+    db.getAllAsync<Record<string, unknown>>('SELECT * FROM word_progress;'),
+    db.getAllAsync<Record<string, unknown>>('SELECT * FROM extra_scheduled_words;'),
+    db.getAllAsync<Record<string, unknown>>('SELECT * FROM plugin_kv;'),
+  ]);
+
+  // 仅打包自定义词书涉及的词条（内置 10,963 词启动时会自动还原，避免备份文件过大）
+  const customBookIds = new Set(
+    wordBooks
+      .map((b) => String(b.id ?? ''))
+      .filter((id) => id.length > 0 && !BUILTIN_BOOK_IDS.has(id))
+  );
+  const customWordIdSet = new Set<string>();
+  for (const list of studyLists) {
+    if (!customBookIds.has(String(list.book_id ?? ''))) continue;
+    try {
+      const ids = JSON.parse(String(list.word_ids ?? '[]'));
+      if (Array.isArray(ids)) {
+        for (const wid of ids) {
+          if (typeof wid === 'string' && wid) customWordIdSet.add(wid);
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  const customWords: Record<string, unknown>[] = [];
+  const customIds = Array.from(customWordIdSet);
+  for (let i = 0; i < customIds.length; i += 200) {
+    const chunk = customIds.slice(i, i + 200);
+    const placeholders = chunk.map(() => '?').join(', ');
+    const rows = await db.getAllAsync<Record<string, unknown>>(
+      `SELECT * FROM words WHERE id IN (${placeholders});`,
+      chunk
+    );
+    customWords.push(...rows);
+  }
+
+  const payload: ParroFullBackupPayload = {
+    format: 'parro_full_backup_v1',
+    exportedAt: Date.now(),
+    word_books: wordBooks,
+    study_lists: studyLists,
+    word_progress: wordProgress,
+    extra_scheduled_words: extraWords,
+    plugin_kv: pluginKv,
+    custom_words: customWords,
+  };
+
+  return {
+    json: JSON.stringify(payload),
+    counts: {
+      progress: wordProgress.length,
+      books: wordBooks.length,
+      kv: pluginKv.length,
+      extras: extraWords.length,
+    },
+  };
+}
+
+/** 从 .parro.json 备份文件无损恢复全部个人数据（单事务原子写入） */
+export async function importFullPersonalBackupJson(rawJson: string): Promise<{
+  progress: number;
+  books: number;
+  kv: number;
+  extras: number;
+}> {
+  let parsed: Partial<ParroFullBackupPayload>;
+  try {
+    parsed = JSON.parse(rawJson) as Partial<ParroFullBackupPayload>;
+  } catch {
+    throw new Error('备份文件不是有效的 JSON 格式');
+  }
+  if (parsed.format !== 'parro_full_backup_v1') {
+    throw new Error('不支持的备份文件格式（请使用 Parro 导出的 .parro.json 文件）');
+  }
+
+  const wordBooks = Array.isArray(parsed.word_books) ? parsed.word_books : [];
+  const studyLists = Array.isArray(parsed.study_lists) ? parsed.study_lists : [];
+  const wordProgress = Array.isArray(parsed.word_progress) ? parsed.word_progress : [];
+  const extraWords = Array.isArray(parsed.extra_scheduled_words) ? parsed.extra_scheduled_words : [];
+  const pluginKv = Array.isArray(parsed.plugin_kv) ? parsed.plugin_kv : [];
+  const customWords = Array.isArray(parsed.custom_words) ? parsed.custom_words : [];
+
+  await withExclusiveTransaction<void>(async (txn) => {
+    for (const w of customWords) {
+      await txn.runAsync(
+        `INSERT OR REPLACE INTO words
+          (id, spelling, spelling_key, phonetic_us, phonetic_uk, meanings, syllables, root_affix, tags, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`,
+        [
+          String(w.id ?? ''),
+          String(w.spelling ?? ''),
+          String(w.spelling_key ?? ''),
+          (w.phonetic_us as string | null) ?? null,
+          (w.phonetic_uk as string | null) ?? null,
+          String(w.meanings ?? '[]'),
+          (w.syllables as string | null) ?? null,
+          (w.root_affix as string | null) ?? null,
+          (w.tags as string | null) ?? null,
+          Number(w.updated_at ?? Date.now()),
+        ]
+      );
+    }
+
+    for (const b of wordBooks) {
+      await txn.runAsync(
+        `INSERT OR REPLACE INTO word_books
+          (id, title, category, total_words, words_per_list, is_shuffle, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?);`,
+        [
+          String(b.id ?? ''),
+          String(b.title ?? ''),
+          String(b.category ?? 'custom'),
+          Number(b.total_words ?? 0),
+          Number(b.words_per_list ?? 50),
+          Number(b.is_shuffle ?? 0),
+          Number(b.created_at ?? Date.now()),
+          Number(b.updated_at ?? Date.now()),
+        ]
+      );
+    }
+
+    for (const l of studyLists) {
+      await txn.runAsync(
+        `INSERT OR REPLACE INTO study_lists
+          (id, book_id, list_index, title, word_ids, first_studied_date, completed_review_stages, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?);`,
+        [
+          String(l.id ?? ''),
+          String(l.book_id ?? ''),
+          Number(l.list_index ?? 1),
+          String(l.title ?? 'List 1'),
+          String(l.word_ids ?? '[]'),
+          (l.first_studied_date as string | null) ?? null,
+          String(l.completed_review_stages ?? '[]'),
+          Number(l.updated_at ?? Date.now()),
+        ]
+      );
+    }
+
+    for (const p of wordProgress) {
+      await txn.runAsync(
+        `INSERT OR REPLACE INTO word_progress
+          (word_id, color_tag, in_vocab_notebook, ebbinghaus_stage, next_review_date, total_review_count, wrong_count, spelling_wrong_count, unfamiliar_count, last_studied_at, last_practice_mode, device_id, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`,
+        [
+          String(p.word_id ?? ''),
+          String(p.color_tag ?? 'unlearned'),
+          Number(p.in_vocab_notebook ?? 0),
+          Number(p.ebbinghaus_stage ?? 0),
+          (p.next_review_date as string | null) ?? null,
+          Number(p.total_review_count ?? 0),
+          Number(p.wrong_count ?? 0),
+          Number(p.spelling_wrong_count ?? 0),
+          Number(p.unfamiliar_count ?? 0),
+          Number(p.last_studied_at ?? 0),
+          (p.last_practice_mode as string | null) ?? null,
+          String(p.device_id ?? 'backup_restore'),
+          Number(p.updated_at ?? Date.now()),
+        ]
+      );
+    }
+
+    for (const e of extraWords) {
+      await txn.runAsync(
+        `INSERT OR REPLACE INTO extra_scheduled_words
+          (id, word_id, target_date, source, context_sentence, context_translation, is_consumed, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);`,
+        [
+          String(e.id ?? ''),
+          String(e.word_id ?? ''),
+          String(e.target_date ?? ''),
+          String(e.source ?? 'manual'),
+          (e.context_sentence as string | null) ?? null,
+          (e.context_translation as string | null) ?? null,
+          Number(e.is_consumed ?? 0),
+          Number(e.created_at ?? Date.now()),
+          Number(e.updated_at ?? Date.now()),
+        ]
+      );
+    }
+
+    for (const kv of pluginKv) {
+      await txn.runAsync(
+        `INSERT OR REPLACE INTO plugin_kv (plugin_id, key, json_value, updated_at)
+         VALUES (?, ?, ?, ?);`,
+        [
+          String(kv.plugin_id ?? ''),
+          String(kv.key ?? ''),
+          String(kv.json_value ?? 'null'),
+          Number(kv.updated_at ?? Date.now()),
+        ]
+      );
+    }
+  });
+
+  return {
+    progress: wordProgress.length,
+    books: wordBooks.length,
+    kv: pluginKv.length,
+    extras: extraWords.length,
+  };
+}

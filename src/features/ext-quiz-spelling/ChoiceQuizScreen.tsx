@@ -39,7 +39,7 @@ import type { ChoiceQuizKind, QuizChoiceOption, QuizWordItem } from './types';
 export function ChoiceQuizScreen() {
   const theme = useAppTheme();
   const router = useRouter();
-  const params = useLocalSearchParams<{ listId?: string; direction?: string }>();
+  const params = useLocalSearchParams<{ listId?: string; direction?: string; source?: string }>();
   const settings = useAppStore((s) => s.settings);
   const planRevision = useAppStore((s) => s.planRevision);
   const accent = settings.accent;
@@ -68,9 +68,15 @@ export function ChoiceQuizScreen() {
     (async () => {
       setLoading(true);
       try {
+        const resolvedSource =
+          params.source === 'notebook' || params.source === 'mastered'
+            ? params.source
+            : params.listId
+              ? 'list'
+              : 'today';
         const res = await loadQuizData(
           {
-            source: params.listId ? 'list' : 'today',
+            source: resolvedSource,
             listId: params.listId || null,
             limit: null,
           },
@@ -78,7 +84,7 @@ export function ChoiceQuizScreen() {
             dateKey: todayDateKey(),
             bookId: settings.activeBookId,
             dailyNewListQuota: settings.dailyNewListQuota,
-            shuffle: false,
+            shuffle: resolvedSource === 'notebook' || resolvedSource === 'mastered',
           }
         );
         if (!alive) return;
@@ -94,7 +100,7 @@ export function ChoiceQuizScreen() {
     return () => {
       alive = false;
     };
-  }, [params.listId, planRevision, settings.activeBookId, settings.dailyNewListQuota]);
+  }, [params.listId, params.source, planRevision, settings.activeBookId, settings.dailyNewListQuota]);
 
   const words = useMemo(() => items.map((item) => item.word), [items]);
   const poolById = useMemo(() => {

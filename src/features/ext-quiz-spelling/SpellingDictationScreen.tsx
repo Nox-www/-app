@@ -42,7 +42,7 @@ import { compareSpelling, normalizeSpellingInput } from './spellingUtils';
 export function SpellingDictationScreen() {
   const theme = useAppTheme();
   const router = useRouter();
-  const params = useLocalSearchParams<{ listId?: string }>();
+  const params = useLocalSearchParams<{ listId?: string; source?: string }>();
   const settings = useAppStore((s) => s.settings);
   const planRevision = useAppStore((s) => s.planRevision);
   const accent = settings.accent;
@@ -69,9 +69,15 @@ export function SpellingDictationScreen() {
     (async () => {
       setLoading(true);
       try {
+        const resolvedSource =
+          params.source === 'notebook' || params.source === 'mastered'
+            ? params.source
+            : params.listId
+              ? 'list'
+              : 'today';
         const res = await loadQuizData(
           {
-            source: params.listId ? 'list' : 'today',
+            source: resolvedSource,
             listId: params.listId || null,
             limit: null,
           },
@@ -79,7 +85,7 @@ export function SpellingDictationScreen() {
             dateKey: todayDateKey(),
             bookId: settings.activeBookId,
             dailyNewListQuota: settings.dailyNewListQuota,
-            shuffle: false,
+            shuffle: resolvedSource === 'notebook' || resolvedSource === 'mastered',
           }
         );
         if (!alive) return;
@@ -94,7 +100,7 @@ export function SpellingDictationScreen() {
     return () => {
       alive = false;
     };
-  }, [hydratePrefs, params.listId, planRevision, settings.activeBookId, settings.dailyNewListQuota]);
+  }, [hydratePrefs, params.listId, params.source, planRevision, settings.activeBookId, settings.dailyNewListQuota]);
 
   const currentWord = words[index] ?? null;
   const currentProgress = currentWord ? progressMap[currentWord.id] : undefined;

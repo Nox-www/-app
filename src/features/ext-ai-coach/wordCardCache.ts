@@ -443,7 +443,7 @@ export async function generateWordCard(
         { role: 'system', content: systemPrompt },
         { role: 'user', content: userPrompt },
       ],
-      { maxTokens: 1500, timeoutMs: 60000 }
+      { maxTokens: 900, timeoutMs: 28000 }
     );
     const result = normalizeWordLookupResult(raw, word, profile);
     await writeCachedWordCard(result);

@@ -19,6 +19,7 @@ import {
   countWords,
   getStudyListById,
   getWordsByIds,
+  listAllWordProgress,
   listStudyListsByBook,
   listWords,
 } from '@core/database/repositories';
@@ -331,6 +332,37 @@ async function loadFromToday(
   };
 }
 
+async function loadFromCollection(
+  kind: 'notebook' | 'mastered',
+  request: QuizRequest,
+  options: QuizLoadOptions
+): Promise<QuizLoadResult> {
+  const allProg = await listAllWordProgress();
+  const ids = allProg
+    .filter((p) => (kind === 'notebook' ? p.inVocabNotebook : p.colorTag === 'mastered_green'))
+    .map((p) => p.wordId);
+  const words = ids.length > 0 ? await getWordsByIds(ids) : [];
+  const targets = applyLimit(words, request.limit, MAX_LIST_ITEMS, true);
+
+  let pool: Word[] = [];
+  if (options.bookId) {
+    pool = await loadBookPool(options.bookId);
+  }
+  if (pool.length < MIN_POOL_SIZE) {
+    const extra = await loadRandomWordsFromDb(FALLBACK_POOL_SIZE);
+    pool = mergeWords(pool, extra);
+  }
+  pool = mergeWords(pool, words);
+
+  const label = kind === 'notebook' ? '生词本' : '熟知词';
+  return {
+    title: label,
+    subtitle: `${label} ${words.length} 词 · 本轮 ${targets.length} 题`,
+    items: targets.map(toItem),
+    distractorPool: capPool(pool),
+  };
+}
+
 /**
  * 装载一轮题目。
  * 抛错仅代表数据层真出问题（如 listId 不存在），页面负责展示错误态。
@@ -339,6 +371,9 @@ export async function loadQuizData(
   request: QuizRequest,
   options: QuizLoadOptions
 ): Promise<QuizLoadResult> {
+  if (request.source === 'notebook' || request.source === 'mastered') {
+    return loadFromCollection(request.source, request, options);
+  }
   if (request.source === 'list' && request.listId !== null && request.listId.trim().length > 0) {
     return loadFromList(request.listId.trim(), request, options);
   }
