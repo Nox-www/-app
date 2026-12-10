@@ -63,7 +63,9 @@ export default function RootLayout() {
               {bootstrapStatus === 'error' ? (
                 <>
                   <Text style={[styles.splashError, { color: theme.danger }]}>
-                    启动失败：{bootstrapError ?? '未知错误'}
+                    {bootstrapError && /createSyncAccessHandle|Access Handles/i.test(bootstrapError)
+                      ? '已在另一个浏览器标签页打开 Parro（本地数据库不支持双标签页同时读写），请关闭多余的预览标签页后点击「重试」。'
+                      : `启动失败：${bootstrapError ?? '未知错误'}`}
                   </Text>
                   <Pressable
                     style={[styles.retryButton, { backgroundColor: theme.mint }]}
@@ -91,7 +93,7 @@ export default function RootLayout() {
 }
 
 const styles = StyleSheet.create({
-  root: { flex: 1 },
+  root: { flex: 1, width: '100%', overflow: 'hidden' },
   splash: { flex: 1, alignItems: 'center', justifyContent: 'center', padding: spacing.xl },
   splashTitle: { fontSize: 36, fontWeight: '800', letterSpacing: -0.8 },
   splashSpinner: { marginTop: spacing.xl },

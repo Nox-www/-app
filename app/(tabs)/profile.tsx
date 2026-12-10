@@ -313,6 +313,12 @@ export default function ParroProfileScreen() {
   const [learnedCount, setLearnedCount] = useState(0);
   const [notebookCount, setNotebookCount] = useState(0);
   const [activeDaysCount, setActiveDaysCount] = useState(1);
+  const [masteryDist, setMasteryDist] = useState({
+    mastered: 0,
+    known: 0,
+    fuzzy: 0,
+    unfamiliar: 0,
+  });
   const [goalModalOpen, setGoalModalOpen] = useState(false);
 
   useEffect(() => {
@@ -323,20 +329,35 @@ export default function ParroProfileScreen() {
     useCallback(() => {
       void listAllWordProgress()
         .then((all) => {
-          let learned = 0;
           let nb = 0;
+          let mastered = 0;
+          let known = 0;
+          let fuzzy = 0;
+          let unfamiliar = 0;
           const days = new Set<string>();
           for (const p of all) {
-            if (p.colorTag !== 'unlearned' || p.totalReviewCount > 0) learned += 1;
             if (p.inVocabNotebook) nb += 1;
+            if (p.colorTag === 'mastered_green') {
+              mastered += 1;
+            } else if (p.colorTag === 'known_blue') {
+              known += 1;
+            } else if (p.colorTag === 'fuzzy_yellow') {
+              fuzzy += 1;
+            } else if (p.colorTag === 'unfamiliar_red' || (p.unfamiliarCount ?? 0) > 0) {
+              unfamiliar += 1;
+            } else if (p.totalReviewCount > 0) {
+              known += 1;
+            }
             if (p.lastStudiedAt > 0) {
               const d = new Date(p.lastStudiedAt);
               days.add(`${d.getFullYear()}-${d.getMonth() + 1}-${d.getDate()}`);
             }
           }
+          const learned = mastered + known + fuzzy + unfamiliar;
           setLearnedCount(learned);
           setNotebookCount(nb);
           setActiveDaysCount(Math.max(1, days.size));
+          setMasteryDist({ mastered, known, fuzzy, unfamiliar });
         })
         .catch(() => undefined);
     }, [])
@@ -354,6 +375,7 @@ export default function ParroProfileScreen() {
         : `${Math.round(rawPct)}%`;
 
   const syncConfigured = Boolean(syncSaved.enabled && syncSaved.baseUrl.trim());
+  const [syncTip, setSyncTip] = useState<string | null>(null);
 
   const handleSyncPress = async () => {
     hapticSelection();
@@ -361,7 +383,15 @@ export default function ParroProfileScreen() {
       router.push({ pathname: '/settings', params: { expand: 'sync' } });
       return;
     }
+    setSyncTip(null);
     await syncNow();
+    const { errorMessage, lastMessage } = useSyncSettingsStore.getState();
+    if (errorMessage) {
+      setSyncTip(errorMessage);
+    } else if (lastMessage) {
+      setSyncTip(lastMessage);
+      setTimeout(() => setSyncTip((curr) => (curr === lastMessage ? null : curr)), 3200);
+    }
   };
 
   return (
@@ -419,6 +449,60 @@ export default function ParroProfileScreen() {
               </Text>
             </Pressable>
           </View>
+
+          {/* 四色记忆掌握度分布条（色块与下方圆点图例严格一一对应，总和严格等于累计已学） */}
+          {masteryDist.mastered + masteryDist.known + masteryDist.fuzzy + masteryDist.unfamiliar > 0 && (() => {
+            const segments = [
+              { key: 'mastered', label: '熟知', count: masteryDist.mastered, color: theme.swipeMaster },
+              { key: 'known', label: '认识', count: masteryDist.known, color: theme.swipeEdit },
+              { key: 'fuzzy', label: '模糊', count: masteryDist.fuzzy, color: theme.swipeStar },
+              { key: 'unfamiliar', label: '不熟', count: masteryDist.unfamiliar, color: theme.swipeMinus },
+            ] as const;
+
+            return (
+              <View style={{ marginTop: 12, gap: 7 }}>
+                <View
+                  style={{
+                    height: 7,
+                    borderRadius: 999,
+                    backgroundColor: theme.sunken,
+                    flexDirection: 'row',
+                    overflow: 'hidden',
+                    gap: 1.5,
+                  }}
+                >
+                  {segments.map((seg) =>
+                    seg.count > 0 ? (
+                      <View
+                        key={seg.key}
+                        style={{
+                          flex: seg.count,
+                          backgroundColor: seg.color,
+                        }}
+                      />
+                    ) : null
+                  )}
+                </View>
+                <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
+                  {segments.map((seg) => (
+                    <View key={seg.key} style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
+                      <View
+                        style={{
+                          width: 7,
+                          height: 7,
+                          borderRadius: 3.5,
+                          backgroundColor: seg.color,
+                        }}
+                      />
+                      <Text style={{ fontSize: 11, color: theme.textSecondary, fontWeight: '500' }}>
+                        {seg.label} {seg.count}
+                      </Text>
+                    </View>
+                  ))}
+                </View>
+              </View>
+            );
+          })()}
         </Card>
 
         {/* 2 个马卡龙入口格：[词书计划] / [生词本] */}
@@ -511,7 +595,9 @@ export default function ParroProfileScreen() {
             <>
               <Text style={{ color: theme.textSecondary, fontSize: 13 }}>
                 {syncConfigured
-                  ? `已同步 · ${formatRelativeSync(lastSyncAt)}`
+                  ? lastSyncAt > 0
+                    ? `已同步 · ${formatRelativeSync(lastSyncAt)}`
+                    : '网盘已配置 · 点击立即同步'
                   : '未配置网盘 · 点击去设置同步'}
               </Text>
               <LineIcon
@@ -522,6 +608,19 @@ export default function ParroProfileScreen() {
             </>
           )}
         </Pressable>
+        {syncTip ? (
+          <Text
+            style={{
+              color: theme.textSecondary,
+              fontSize: 12,
+              textAlign: 'center',
+              paddingHorizontal: 12,
+              lineHeight: 18,
+            }}
+          >
+            {syncTip}
+          </Text>
+        ) : null}
       </ScrollView>
 
       <GoalCenterModal

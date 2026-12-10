@@ -29,6 +29,7 @@ import Animated, {
 
 import { LineIcon } from '@core/components/LineIcon';
 import type { UserProficiencyProfile, Word } from '@core/contracts/types';
+import { getOrCreateWordProgress, upsertWordProgress } from '@core/database/repositories';
 import { SlotRenderer } from '@core/plugin-system/SlotRenderer';
 import { fontSize, radius, spacing, type AppTheme } from '@core/theme/theme';
 import { hapticSelection } from '@core/ui';
@@ -113,6 +114,32 @@ export function ZhToEnFlashcardView({
 
   const swapTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const advanceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [expandedInNotebook, setExpandedInNotebook] = useState(false);
+
+  const currentWordIdForStar = displayItems[index]?.word.id ?? '';
+  useEffect(() => {
+    if (!expandedOpen || !currentWordIdForStar) return;
+    let alive = true;
+    void getOrCreateWordProgress(currentWordIdForStar)
+      .then((prog) => {
+        if (alive) setExpandedInNotebook(prog.inVocabNotebook === true);
+      })
+      .catch(() => undefined);
+    return () => {
+      alive = false;
+    };
+  }, [currentWordIdForStar, expandedOpen]);
+
+  const handleToggleExpandedStar = useCallback(async () => {
+    if (!currentWordIdForStar) return;
+    hapticSelection();
+    const curr = await getOrCreateWordProgress(currentWordIdForStar);
+    const updated = await upsertWordProgress({
+      ...curr,
+      inVocabNotebook: !curr.inVocabNotebook,
+    });
+    setExpandedInNotebook(updated.inVocabNotebook);
+  }, [currentWordIdForStar]);
 
   useEffect(() => {
     return () => {
@@ -639,14 +666,29 @@ export function ZhToEnFlashcardView({
                 )}
               </View>
 
-              <Pressable
-                accessibilityLabel="收起大卡片"
-                hitSlop={10}
-                style={[styles.closeCircleBtn, { backgroundColor: theme.sunken }]}
-                onPress={() => setExpandedOpen(false)}
-              >
-                <LineIcon name="minimize-2" size={16} color={theme.textSecondary} />
-              </Pressable>
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                <Pressable
+                  accessibilityLabel={expandedInNotebook ? '取消收藏' : '收藏生词'}
+                  hitSlop={10}
+                  style={[styles.closeCircleBtn, { backgroundColor: theme.sunken }]}
+                  onPress={() => void handleToggleExpandedStar()}
+                >
+                  <LineIcon
+                    name="star"
+                    size={16}
+                    filled={expandedInNotebook}
+                    color={expandedInNotebook ? theme.semantic.lemon.fg : theme.textSecondary}
+                  />
+                </Pressable>
+                <Pressable
+                  accessibilityLabel="收起大卡片"
+                  hitSlop={10}
+                  style={[styles.closeCircleBtn, { backgroundColor: theme.sunken }]}
+                  onPress={() => setExpandedOpen(false)}
+                >
+                  <LineIcon name="minimize-2" size={16} color={theme.textSecondary} />
+                </Pressable>
+              </View>
             </View>
 
             <ScrollView
@@ -696,19 +738,6 @@ export function ZhToEnFlashcardView({
                 name="wordDetail.bottomSection"
                 context={{ word: current.word, profile }}
               />
-
-              <Pressable
-                style={[styles.openDictBtn, { backgroundColor: theme.accentSoft }]}
-                onPress={() => {
-                  setExpandedOpen(false);
-                  onOpenDetail(current);
-                }}
-              >
-                <LineIcon name="book-open" size={15} color={theme.accent} />
-                <Text style={{ color: theme.accent, fontWeight: '700', fontSize: 13 }}>
-                  打开完整词典与纠音页
-                </Text>
-              </Pressable>
             </ScrollView>
           </View>
         </View>

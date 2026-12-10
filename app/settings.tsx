@@ -14,6 +14,7 @@ import {
   Alert,
   Dimensions,
   PanResponder,
+  Platform,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -601,7 +602,9 @@ export default function ParroSettingsScreen() {
                     ? `${activeBookTitle} · ${
                         prefetchRunning
                           ? `正在缓存 ${prefetchDone} / ${prefetchTotal} 词`
-                          : `已缓存 ${cachedPronCount} / ${activeBookSpellings.length} 词（进入今日背词也会自动缓存当天 List）`
+                          : Platform.OS === 'web'
+                            ? `共 ${activeBookSpellings.length} 词（网页端走浏览器实时缓存，手机 APK 支持整书永久离线落盘）`
+                            : `已缓存 ${cachedPronCount} / ${activeBookSpellings.length} 词（进入今日背词也会自动缓存当天 List）`
                       }`
                     : '选择在学词书后可一键下载离线发音'}
                 </Text>

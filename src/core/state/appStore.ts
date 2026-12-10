@@ -31,6 +31,8 @@ import {
   type DailyTaskStats,
 } from '../scheduler/DailyTaskService';
 import { addDaysToDateKey, todayDateKey } from '../scheduler/EbbinghausScheduler';
+import { loadActiveReviewOffsets } from '../scheduler/reviewScheduleConfig';
+import { syncDailyReminders } from '../notifications/ReminderService';
 import { bootstrapAllPlugins } from '../../features/registerAllPlugins';
 import { audioService } from '../audio/AudioService';
 import { useUserContentStore } from './userContentStore';
@@ -192,9 +194,12 @@ interface AppStoreState {
   tomorrowExtraCount: number;
   totalWordCount: number;
   isRefreshingToday: boolean;
+  /** 词书排版 / 复习节奏 / 词书切换的版本号：变更时通知首页、闪卡、测验、词本立即同步刷新 */
+  planRevision: number;
 
   initialize: () => Promise<void>;
   refreshToday: () => Promise<void>;
+  bumpPlanRevision: () => void;
   refreshTomorrowExtraCount: () => Promise<void>;
   addExtraWordsForTomorrow: (rawText: string) => Promise<number>;
   setThemeMode: (mode: ThemeMode) => void;
@@ -222,6 +227,11 @@ export const useAppStore = create<AppStoreState>()((set, get) => ({
   tomorrowExtraCount: 0,
   totalWordCount: 0,
   isRefreshingToday: false,
+  planRevision: 0,
+
+  bumpPlanRevision: () => {
+    set((state) => ({ planRevision: state.planRevision + 1 }));
+  },
 
   initialize: async () => {
     if (get().bootstrapStatus === 'ready') return;
@@ -230,6 +240,7 @@ export const useAppStore = create<AppStoreState>()((set, get) => ({
 
     initializePromise = (async () => {
       await initDatabase();
+      await loadActiveReviewOffsets();
 
       // 启动自动校验/升级全量内置精简词库（四级 / 六级 / 考研 / 基础日常 / 雅思全库共 10,900+ 词，单事务极速批量写入）
       const seededVersion = await PluginKVStore.get<string>(CORE_PLUGIN_ID, BUILTIN_SEED_VERSION_KEY);
@@ -255,8 +266,11 @@ export const useAppStore = create<AppStoreState>()((set, get) => ({
         const preferred =
           allBooks.find((b) => b.id === 'book_cet4_core') ?? allBooks[0] ?? null;
         nextSettings.activeBookId = preferred ? preferred.id : null;
+        // 立刻落盘默认选中词书，确保外部 AI Skill 与跨页面读库时永不出现「未选词书」
+        persistSettings(nextSettings);
       }
       set({ settings: nextSettings });
+      void syncDailyReminders(nextSettings.reminderEnabled, nextSettings.reminderTimes);
       await useUserContentStore.getState().hydrate();
 
       await bootstrapAllPlugins();
@@ -375,7 +389,7 @@ export const useAppStore = create<AppStoreState>()((set, get) => ({
 
   setActiveBookId: (bookId) => {
     const settings = { ...get().settings, activeBookId: bookId };
-    set({ settings });
+    set((state) => ({ settings, planRevision: state.planRevision + 1 }));
     persistSettings(settings);
     void get().refreshToday();
   },
@@ -400,6 +414,7 @@ export const useAppStore = create<AppStoreState>()((set, get) => ({
     };
     set({ settings });
     persistSettings(settings);
+    void syncDailyReminders(settings.reminderEnabled, settings.reminderTimes);
   },
 
   setReminderTimes: (times) => {
@@ -415,6 +430,7 @@ export const useAppStore = create<AppStoreState>()((set, get) => ({
     };
     set({ settings });
     persistSettings(settings);
+    void syncDailyReminders(settings.reminderEnabled, settings.reminderTimes);
   },
 
   setTargetVocabGoal: (targetVocabGoal) => {

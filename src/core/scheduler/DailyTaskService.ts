@@ -42,6 +42,7 @@ import {
   ebbinghausScheduler,
   todayDateKey,
 } from './EbbinghausScheduler';
+import { loadActiveReviewOffsets } from './reviewScheduleConfig';
 
 /** 默认每日新学 List 配额（1 组 ≈ 30~50 词，便于每天稳定推进） */
 export const DEFAULT_DAILY_NEW_LIST_QUOTA = 1;
@@ -255,6 +256,7 @@ export async function collectDueReviewLists(
   todayDate: string
 ): Promise<StudyList[]> {
   if (lists.length === 0) return [];
+  await loadActiveReviewOffsets();
   const today = resolveTodayDateKey(todayDate);
   const db = await initDatabase();
   const dueRows = await db.getAllAsync<{ word_id: string; next_review_date: string }>(

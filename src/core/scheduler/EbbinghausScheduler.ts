@@ -229,6 +229,12 @@ export class EbbinghausScheduler implements IScheduler {
     this.intervalsDays = normalizeIntervals(intervalsDays);
   }
 
+  /** 动态更新全局复习间隔（使词书计划页切换冲刺/艾宾浩斯/自定义胶囊时，全 App 调度器实时同步） */
+  public setIntervalsDays(intervals: readonly number[]): void {
+    const next = normalizeIntervals(intervals);
+    this.intervalsDays.splice(0, this.intervalsDays.length, ...next);
+  }
+
   /** 最高阶段索引（默认 5，对应 30 天） */
   public getMaxStage(): number {
     return this.intervalsDays.length - 1;

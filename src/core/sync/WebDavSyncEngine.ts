@@ -27,6 +27,7 @@
  *     永不进入同步包：既不覆盖对方设备ID，也不把云盘密码上传到云盘。
  */
 
+import { Platform } from 'react-native';
 import * as DocumentPicker from 'expo-document-picker';
 import { File, Paths } from 'expo-file-system';
 import * as Sharing from 'expo-sharing';
@@ -702,7 +703,9 @@ function toNetworkError(error: unknown): SyncError {
   }
   return new SyncError(
     'network',
-    '网络请求失败：' + message + '（http:// 明文地址可能被安卓系统拦截，建议改用 https）。'
+    Platform.OS === 'web'
+      ? '浏览器预览受坚果云/网盘 CORS 跨域限制，WebDAV 请在安卓 APK 中直连同步；网页端可使用下方「导出/导入 .tansync」离线互传。'
+      : '网络请求失败：' + message + '（若使用 http:// 明文地址可能被安卓拦截，建议改用 https）。'
   );
 }
 

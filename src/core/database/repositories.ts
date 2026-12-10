@@ -26,6 +26,7 @@ import type {
 } from '../contracts/types';
 
 import {
+  CORE_PLUGIN_ID,
   appendSyncOp,
   getDeviceId,
   initDatabase,
@@ -1654,6 +1655,167 @@ export async function listWordBooks(): Promise<WordBook[]> {
     'SELECT * FROM word_books ORDER BY updated_at DESC;'
   );
   return rows.map(wordBookRowToWordBook);
+}
+
+/**
+ * 重新排版指定词书的「每单元单词量」与「排序方式（原书序 / 随机序）」：
+ *   - 首次重排时将原书初始词序持久化到 plugin_kv (`book_orig_order:<bookId>`)，确保切到随机序后随时可无损恢复原书序；
+ *   - 随机序：先将原书全部单词 Fisher-Yates 随机打乱，再按新「每单元词量」重新切片为 List 1..N；
+ *   - 原书序：严格按原书原始顺序，按新「每单元词量」重新切片；
+ *   - 单事务原子更新 word_books 与 study_lists，绝不丢失 word_progress 中的任何个人学习进度。
+ */
+export async function reorganizeWordBookLists(
+  bookId: string,
+  options: {
+    wordsPerList: number;
+    isShuffle: boolean;
+  }
+): Promise<{ book: WordBook; lists: StudyList[] }> {
+  const deviceId = await getDeviceId();
+  const stamp = nowMs();
+  const perList = clampInt(options.wordsPerList, 1, MAX_WORDS_PER_LIST, DEFAULT_WORDS_PER_LIST);
+  const isShuffle = Boolean(options.isShuffle);
+
+  return withExclusiveTransaction<{ book: WordBook; lists: StudyList[] }>(async (txn) => {
+    const bookRow = await txn.getFirstAsync<WordBookRow>(
+      'SELECT * FROM word_books WHERE id = ?;',
+      [bookId]
+    );
+    if (bookRow === null) {
+      throw new Error('[reorganizeWordBookLists] 未找到词书：' + bookId);
+    }
+
+    const prevLists = await txn.getAllAsync<StudyListRow>(
+      'SELECT * FROM study_lists WHERE book_id = ? ORDER BY list_index ASC;',
+      [bookId]
+    );
+    const prevByIndex = new Map<number, StudyListRow>();
+    const currentOrderedIds: string[] = [];
+    const seen = new Set<string>();
+    for (const row of prevLists) {
+      prevByIndex.set(row.list_index, row);
+      const ids = parseJsonArray<string>(row.word_ids);
+      for (const id of ids) {
+        if (typeof id === 'string' && id.length > 0 && !seen.has(id)) {
+          seen.add(id);
+          currentOrderedIds.push(id);
+        }
+      }
+    }
+
+    if (currentOrderedIds.length === 0) {
+      const existing = wordBookRowToWordBook(bookRow);
+      return { book: existing, lists: [] };
+    }
+
+    // 读取或首次快照原书顺序，保证切回「原书序」时 100% 还原初始顺序
+    const origKey = 'book_orig_order:' + bookId;
+    const origRow = await txn.getFirstAsync<{ json_value: string }>(
+      'SELECT json_value FROM plugin_kv WHERE plugin_id = ? AND key = ?;',
+      [CORE_PLUGIN_ID, origKey]
+    );
+    let canonicalOrder: string[];
+    if (origRow !== null) {
+      const parsed = parseJsonArray<string>(origRow.json_value);
+      const validSet = new Set(currentOrderedIds);
+      const kept: string[] = [];
+      const keptSet = new Set<string>();
+      for (const id of parsed) {
+        if (validSet.has(id) && !keptSet.has(id)) {
+          keptSet.add(id);
+          kept.push(id);
+        }
+      }
+      for (const id of currentOrderedIds) {
+        if (!keptSet.has(id)) {
+          keptSet.add(id);
+          kept.push(id);
+        }
+      }
+      canonicalOrder = kept;
+    } else {
+      canonicalOrder = currentOrderedIds.slice();
+      await txn.runAsync(
+        'INSERT INTO plugin_kv (plugin_id, key, json_value, updated_at) VALUES (?, ?, ?, ?) ' +
+          'ON CONFLICT(plugin_id, key) DO UPDATE SET json_value = excluded.json_value, updated_at = excluded.updated_at;',
+        [CORE_PLUGIN_ID, origKey, toJsonString(canonicalOrder), stamp]
+      );
+    }
+
+    const updatedBook: WordBook = {
+      ...wordBookRowToWordBook(bookRow),
+      totalWords: canonicalOrder.length,
+      wordsPerList: perList,
+      isShuffle,
+      updatedAt: stamp,
+    };
+
+    const rawLists = buildStudyLists(updatedBook, canonicalOrder, perList, isShuffle, stamp);
+    const newLists: StudyList[] = rawLists.map((list) => {
+      const old = prevByIndex.get(list.listIndex);
+      return {
+        ...list,
+        firstStudiedDate: old?.first_studied_date ?? undefined,
+        completedReviewStages: old ? parseJsonArray<number>(old.completed_review_stages) : [],
+      };
+    });
+
+    await writeBookRow(txn, updatedBook);
+    await appendSyncOp(txn, {
+      tableName: 'word_books',
+      recordId: updatedBook.id,
+      payload: updatedBook,
+      isDeleted: false,
+      deviceId,
+      updatedAt: stamp,
+    });
+
+    const newIdSet = new Set(newLists.map((l) => l.id));
+    for (const old of prevLists) {
+      if (!newIdSet.has(old.id)) {
+        await txn.runAsync('DELETE FROM study_lists WHERE id = ?;', [old.id]);
+        await appendSyncOp(txn, {
+          tableName: 'study_lists',
+          recordId: old.id,
+          payload: { id: old.id, bookId, deleted: true },
+          isDeleted: true,
+          deviceId,
+          updatedAt: stamp,
+        });
+      }
+    }
+
+    for (const list of newLists) {
+      await txn.runAsync(
+        'INSERT INTO study_lists (id, book_id, list_index, title, word_ids, first_studied_date, completed_review_stages, updated_at) ' +
+          'VALUES (?, ?, ?, ?, ?, ?, ?, ?) ' +
+          'ON CONFLICT(id) DO UPDATE SET ' +
+          'list_index = excluded.list_index, title = excluded.title, word_ids = excluded.word_ids, ' +
+          'first_studied_date = excluded.first_studied_date, completed_review_stages = excluded.completed_review_stages, ' +
+          'updated_at = excluded.updated_at;',
+        [
+          list.id,
+          list.bookId,
+          list.listIndex,
+          list.title,
+          toJsonString(list.wordIds),
+          list.firstStudiedDate ?? null,
+          toJsonString(list.completedReviewStages),
+          stamp,
+        ]
+      );
+      await appendSyncOp(txn, {
+        tableName: 'study_lists',
+        recordId: list.id,
+        payload: list,
+        isDeleted: false,
+        deviceId,
+        updatedAt: stamp,
+      });
+    }
+
+    return { book: updatedBook, lists: newLists };
+  });
 }
 
 /** 删除词书及其全部 List（单词本体保留，供其它词书复用） */

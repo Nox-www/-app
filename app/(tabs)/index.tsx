@@ -34,6 +34,7 @@ import {
 } from '@core/database/repositories';
 import { eventBus } from '@core/event-bus/EventBus';
 import { addDaysToDateKey, todayDateKey } from '@core/scheduler/EbbinghausScheduler';
+import { loadActiveReviewOffsets } from '@core/scheduler/reviewScheduleConfig';
 import { useAppStore, useAppTheme } from '@core/state/appStore';
 import {
   resetUnfamiliarSessionCooldowns,
@@ -56,8 +57,6 @@ import {
   TantanWordRow,
   type RowDisplayMode,
 } from '@features/core-study/components/TantanWordRow';
-
-const EBBINGHAUS_INTERVALS_DAYS = [1, 2, 3, 4] as const;
 
 interface DayUnit {
   id: string;
@@ -90,6 +89,7 @@ export default function MainWordListScreen() {
   const portal = usePortal();
   const routeParams = useLocalSearchParams<{ dayOffset?: string }>();
   const settings = useAppStore((s) => s.settings);
+  const planRevision = useAppStore((s) => s.planRevision);
   const refreshToday = useAppStore((s) => s.refreshToday);
   const customMeanings = useUserContentStore((s) => s.customMeanings);
   const openWordSheet = useWordSheetStore((s) => s.openWordSheet);
@@ -101,6 +101,19 @@ export default function MainWordListScreen() {
   const [progressMap, setProgressMap] = useState<Record<string, WordStudyProgress>>({});
   const [loading, setLoading] = useState(true);
   const [streakDays, setStreakDays] = useState(1);
+  const [totalPlanDays, setTotalPlanDays] = useState(18);
+  const prevPlanRevisionRef = useRef(planRevision);
+
+  useEffect(() => {
+    if (prevPlanRevisionRef.current !== planRevision) {
+      prevPlanRevisionRef.current = planRevision;
+      // 词书词量 / 原书序或随机序 / 复习节奏变更时，清理旧揭开快照避免串组
+      for (const k of Object.keys(persistedRevealedByUnitKey)) {
+        delete persistedRevealedByUnitKey[k];
+      }
+      setRevealedIds({});
+    }
+  }, [planRevision]);
 
   const [displayMode, setDisplayMode] = useState<RowDisplayMode>('mask_zh');
   const [revealedIds, setRevealedIds] = useState<Record<string, boolean>>({});
@@ -148,7 +161,11 @@ export default function MainWordListScreen() {
   const loadDayUnits = useCallback(async () => {
     setLoading((prev) => (units.length === 0 ? true : prev));
     try {
-      const [books, allProg] = await Promise.all([listWordBooks(), listAllWordProgress()]);
+      const [books, allProg, reviewIntervals] = await Promise.all([
+        listWordBooks(),
+        listAllWordProgress(),
+        loadActiveReviewOffsets(),
+      ]);
       const activeBook =
         books.find((b) => b.id === settings.activeBookId) ?? books[0] ?? null;
 
@@ -165,8 +182,17 @@ export default function MainWordListScreen() {
         ? await listStudyListsByBook(activeBook.id)
         : await listAllStudyLists();
 
+      const maxRevOffset =
+        reviewIntervals.length > 0 ? reviewIntervals[reviewIntervals.length - 1] : 0;
+      const computedTotalDays = Math.max(1, allLists.length + maxRevOffset);
+      setTotalPlanDays(computedTotalDays);
+      const effectiveDayIdx = Math.min(Math.max(0, dayOffset), computedTotalDays - 1);
+      if (effectiveDayIdx !== dayOffset) {
+        setDayOffset(effectiveDayIdx);
+      }
+
       const nextUnits: DayUnit[] = [];
-      const currentDayIdx = Math.max(0, dayOffset);
+      const currentDayIdx = effectiveDayIdx;
 
       // 仅放入当天（selected day）的单词列表：当日新学 + 当日待复习 + 当日加餐
       if (currentDayIdx < allLists.length) {
@@ -182,8 +208,8 @@ export default function MainWordListScreen() {
         });
       }
 
-      for (let stage = 0; stage < EBBINGHAUS_INTERVALS_DAYS.length; stage += 1) {
-        const offset = EBBINGHAUS_INTERVALS_DAYS[stage];
+      for (let stage = 0; stage < reviewIntervals.length; stage += 1) {
+        const offset = reviewIntervals[stage];
         const sourceIdx = currentDayIdx - offset;
         if (sourceIdx >= 0 && sourceIdx < allLists.length) {
           const list = allLists[sourceIdx];
@@ -236,7 +262,7 @@ export default function MainWordListScreen() {
     } finally {
       setLoading(false);
     }
-  }, [dayOffset, settings.activeBookId, targetDateKey]);
+  }, [dayOffset, planRevision, settings.activeBookId, targetDateKey]);
 
   const activeUnit = useMemo(
     () => units.find((u) => u.id === activeUnitId) ?? units[0] ?? null,
@@ -272,7 +298,7 @@ export default function MainWordListScreen() {
     setRevealedIds(savedRevealed ? { ...savedRevealed } : {});
 
     // 静默后台预缓存当天当前 List 的有道发音，点击即播、断网可用
-    const prefetchKey = `${unitRevealKey}:${settings.accent}`;
+    const prefetchKey = `${unitRevealKey}:${planRevision}:${settings.accent}`;
     if (ordered.length > 0 && !prefetchedUnitAudioKeys.has(prefetchKey)) {
       prefetchedUnitAudioKeys.add(prefetchKey);
       void audioService.prefetchWords(
@@ -280,7 +306,12 @@ export default function MainWordListScreen() {
         settings.accent
       );
     }
-  }, [activeUnit, settings.accent, unitRevealKey]);
+  }, [activeUnit, planRevision, settings.accent, unitRevealKey]);
+
+  // 响应词书排版（词量/随机或原书序）、复习节奏、在学词书或日期变化，立即重装当日单元
+  useEffect(() => {
+    void loadDayUnits();
+  }, [loadDayUnits]);
 
   useFocusEffect(
     useCallback(() => {
@@ -455,10 +486,11 @@ export default function MainWordListScreen() {
     words.length,
   ]);
 
-  // ---------- 1. 右上角日期下拉列表（向下展开，内部滑动选择日期） ----------
+  // ---------- 1. 右上角日期下拉列表（与词书计划页总天数 1:1 严格对齐） ----------
   const dateOptions = useMemo<CapsuleExpandOption[]>(() => {
     const items: CapsuleExpandOption[] = [];
-    for (let off = 0; off < 18; off += 1) {
+    const daysCount = Math.min(365, Math.max(1, totalPlanDays));
+    for (let off = 0; off < daysCount; off += 1) {
       const dk = addDaysToDateKey(todayDateKey(), off);
       items.push({
         id: `day_${off}`,
@@ -470,7 +502,7 @@ export default function MainWordListScreen() {
       });
     }
     return items;
-  }, [dayOffset]);
+  }, [dayOffset, totalPlanDays]);
 
   // ---------- 2. 底部右侧 [»] 弹出功能胶囊：(闪卡) (测验) (三态遮挡循环胶囊) ----------
   // 规则：初始遮中文(mask_zh) 时显示「遮单词」；点1下切为遮单词(mask_en)且显示「全不遮」；
@@ -516,6 +548,19 @@ export default function MainWordListScreen() {
           }),
       },
       {
+        id: 'walkman',
+        label: '随身听',
+        icon: 'headphones',
+        onPress: () =>
+          router.push({
+            pathname: '/plugin/[route]',
+            params: {
+              route: 'walkman',
+              listId: activeUnit?.list?.id ?? '',
+            },
+          }),
+      },
+      {
         id: 'mask_cycle',
         label: nextMaskLabel,
         icon: displayMode === 'show_all' ? 'eye' : 'eye-off',
@@ -551,39 +596,60 @@ export default function MainWordListScreen() {
           </Text>
         </Text>
 
-        <CapsuleExpand
-          direction="down"
-          dropdownWidth={172}
-          dropdownMaxHeight={264}
-          options={dateOptions}
-          renderTrigger={({ open, toggle }) => (
-            <Pressable
-              hitSlop={4}
-              onPress={toggle}
-              style={[
-                styles.dateTrigger,
-                {
-                  backgroundColor: open ? theme.mint : theme.sunken,
-                  borderColor: open ? theme.accent : 'transparent',
-                },
-              ]}
-            >
-              <Text
+        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+          <Pressable
+            accessibilityLabel="查词与全部词库"
+            hitSlop={6}
+            onPress={() => {
+              hapticSelection();
+              router.push('/vocab-browser');
+            }}
+            style={[
+              styles.dateTrigger,
+              {
+                backgroundColor: theme.sunken,
+                borderColor: 'transparent',
+                paddingHorizontal: 9,
+              },
+            ]}
+          >
+            <LineIcon name="search" size={14} color={theme.textSecondary} />
+          </Pressable>
+
+          <CapsuleExpand
+            direction="down"
+            dropdownWidth={172}
+            dropdownMaxHeight={264}
+            options={dateOptions}
+            renderTrigger={({ open, toggle }) => (
+              <Pressable
+                hitSlop={4}
+                onPress={toggle}
                 style={[
-                  styles.dateTriggerText,
-                  { color: open ? theme.onMint : theme.textSecondary },
+                  styles.dateTrigger,
+                  {
+                    backgroundColor: open ? theme.mint : theme.sunken,
+                    borderColor: open ? theme.accent : 'transparent',
+                  },
                 ]}
               >
-                {formatDatePill(targetDateKey)}
-              </Text>
-              <LineIcon
-                name={open ? 'chevron-up' : 'chevron-down'}
-                size={14}
-                color={open ? theme.onMint : theme.textSecondary}
-              />
-            </Pressable>
-          )}
-        />
+                <Text
+                  style={[
+                    styles.dateTriggerText,
+                    { color: open ? theme.onMint : theme.textSecondary },
+                  ]}
+                >
+                  {formatDatePill(targetDateKey)}
+                </Text>
+                <LineIcon
+                  name={open ? 'chevron-up' : 'chevron-down'}
+                  size={14}
+                  color={open ? theme.onMint : theme.textSecondary}
+                />
+              </Pressable>
+            )}
+          />
+        </View>
       </View>
 
       {/* ================= 4px 细进度条 + peach 连续打卡标记 ================= */}

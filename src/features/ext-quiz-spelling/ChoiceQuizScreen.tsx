@@ -41,6 +41,7 @@ export function ChoiceQuizScreen() {
   const router = useRouter();
   const params = useLocalSearchParams<{ listId?: string; direction?: string }>();
   const settings = useAppStore((s) => s.settings);
+  const planRevision = useAppStore((s) => s.planRevision);
   const accent = settings.accent;
 
   const initialKind: ChoiceQuizKind =
@@ -93,7 +94,7 @@ export function ChoiceQuizScreen() {
     return () => {
       alive = false;
     };
-  }, [params.listId, settings.activeBookId, settings.dailyNewListQuota]);
+  }, [params.listId, planRevision, settings.activeBookId, settings.dailyNewListQuota]);
 
   const words = useMemo(() => items.map((item) => item.word), [items]);
   const poolById = useMemo(() => {

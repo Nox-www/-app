@@ -95,25 +95,63 @@ export default function VocabBrowserScreen() {
           <TextInput
             value={query}
             onChangeText={setQuery}
-            placeholder="按字母或中文快速定位…"
-            placeholderTextColor={theme.textTertiary}
-            autoCapitalize="none"
-            autoCorrect={false}
-            style={[styles.searchInput, { color: theme.textPrimary }]}
-          />
-          {query.length > 0 && (
-            <Pressable hitSlop={6} onPress={() => setQuery('')}>
-              <LineIcon name="x" size={14} color={theme.textTertiary} />
-            </Pressable>
-          )}
-        </View>
+          placeholder="搜索词库或输入任意英文生词联网查词…"
+          placeholderTextColor={theme.textTertiary}
+          autoCapitalize="none"
+          autoCorrect={false}
+          returnKeyType="search"
+          onSubmitEditing={() => {
+            const q = query.trim();
+            if (filtered.length === 0 && /^[A-Za-z][A-Za-z'’\-\s]{0,36}$/.test(q)) {
+              hapticSelection();
+              openWordSheet({ word: q, source: 'manual' });
+            }
+          }}
+          style={[styles.searchInput, { color: theme.textPrimary }]}
+        />
+        {query.length > 0 && (
+          <Pressable hitSlop={6} onPress={() => setQuery('')}>
+            <LineIcon name="x" size={14} color={theme.textTertiary} />
+          </Pressable>
+        )}
       </View>
+    </View>
 
       {loading ? (
         <View style={{ paddingHorizontal: 20, gap: 6 }}>
           {[0, 1, 2, 3, 4, 5, 6, 7, 8, 9].map((i) => (
             <Skeleton key={i} height={34} borderRadius={8} />
           ))}
+        </View>
+      ) : filtered.length === 0 && /^[A-Za-z][A-Za-z'’\-\s]{0,36}$/.test(query.trim()) ? (
+        <View style={{ paddingHorizontal: 20, paddingTop: 24 }}>
+          <Pressable
+            onPress={() => {
+              hapticSelection();
+              openWordSheet({ word: query.trim(), source: 'manual' });
+            }}
+            style={{
+              backgroundColor: theme.card,
+              borderColor: theme.cardBorder,
+              borderWidth: 1,
+              borderRadius: radius.md,
+              padding: 16,
+              flexDirection: 'row',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 12,
+            }}
+          >
+            <View style={{ flex: 1 }}>
+              <Text style={{ color: theme.textPrimary, fontSize: 15, fontWeight: '700' }}>
+                联网查询「{query.trim()}」
+              </Text>
+              <Text style={{ color: theme.textSecondary, fontSize: 12, marginTop: 3 }}>
+                本地词库暂未收录，点此打开查词卡查看释义、例句、AI 解析并可一键加入明日背词
+              </Text>
+            </View>
+            <LineIcon name="search" size={18} color={theme.accent} />
+          </Pressable>
         </View>
       ) : (
         <FlatList<Word>

@@ -78,6 +78,7 @@ export default function StudySessionScreen() {
   const router = useRouter();
   const params = useLocalSearchParams<{ listId?: string; unitLabel?: string }>();
   const settings = useAppStore((state) => state.settings);
+  const planRevision = useAppStore((state) => state.planRevision);
   const hydratePrefs = useStudyPrefsStore((state) => state.hydrate);
   const openWordSheet = useWordSheetStore((s) => s.openWordSheet);
 
@@ -165,7 +166,7 @@ export default function StudySessionScreen() {
     return () => {
       alive = false;
     };
-  }, [settings.activeBookId]);
+  }, [planRevision, settings.activeBookId]);
 
   // 加载所选单元词表并自动随机洗牌
   const loadSelectedDeck = useCallback(async (unitId: string, lists: StudyList[]) => {

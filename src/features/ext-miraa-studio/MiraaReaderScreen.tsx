@@ -266,7 +266,8 @@ export function MiraaReaderScreen({ studio, onAttachText }: MiraaReaderScreenPro
           if (
             r.inVocabNotebook ||
             r.colorTag === 'fuzzy_yellow' ||
-            r.colorTag === 'unfamiliar_red'
+            r.colorTag === 'unfamiliar_red' ||
+            (r.unfamiliarCount ?? 0) > 0
           ) {
             ids.add(r.wordId);
           }
@@ -1120,9 +1121,10 @@ export function MiraaReaderScreen({ studio, onAttachText }: MiraaReaderScreenPro
 }
 
 const styles = StyleSheet.create({
-  safe: { flex: 1 },
+  safe: { flex: 1, width: '100%', maxWidth: '100%', overflow: 'hidden' },
   topBar: {
     height: 48,
+    width: '100%',
     paddingHorizontal: 16,
     flexDirection: 'row',
     alignItems: 'center',

@@ -35,6 +35,7 @@ import {
   getWordBookById,
   getWordsByIds,
   listAllWordProgress,
+  listWordBooks,
   tomorrowKey,
 } from '@core/database/repositories';
 import { CORE_PLUGIN_ID } from '@core/database/schema';
@@ -322,6 +323,11 @@ export async function buildRichSkillLearningState(): Promise<SkillLearningState>
     if (typeof appSettings?.activeBookId === 'string' && appSettings.activeBookId.trim()) {
       const book = await getWordBookById(appSettings.activeBookId.trim());
       if (book) activeBookTitle = book.title;
+    }
+    if (activeBookTitle === '未选词书') {
+      const allBooks = await listWordBooks();
+      const fallback = allBooks.find((b) => b.id === 'book_cet4_core') ?? allBooks[0] ?? null;
+      if (fallback) activeBookTitle = fallback.title;
     }
   } catch {
     // 降级使用默认值

@@ -838,7 +838,8 @@ export function AiCoachSettingsSection({ mode = 'all' }: AiCoachSettingsSectionP
       <View style={styles.infoRow}>
         <Text style={styles.infoLabel}>输出目录</Text>
         <Text style={styles.infoValue} numberOfLines={3}>
-          {meta !== null ? meta.directoryUri : getSkillFileUris().directoryUri}
+          {(meta !== null ? meta.directoryUri : getSkillFileUris().directoryUri) ||
+            '浏览器本地仓库（支持一键复制或自动上传云端）'}
         </Text>
       </View>
       <View style={styles.infoRow}>

@@ -12,6 +12,7 @@
 import React, { useCallback, useEffect, useId, useRef, useState } from 'react';
 import {
   Dimensions,
+  Platform,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -181,6 +182,15 @@ export function CapsuleExpand({
       portal.releaseActiveExpand(portalKey);
     };
   }, [portal, portalKey]);
+
+  useEffect(() => {
+    if (!open || Platform.OS !== 'web' || typeof window === 'undefined') return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') close();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [close, open]);
 
   useEffect(() => {
     if (!open || !rect || options.length === 0) {
@@ -354,7 +364,7 @@ export function CapsuleExpand({
     } else if (direction === 'up') {
       const bottomOffset = Math.max(12, screen.height - rect.y + gap);
       const centerX = rect.x + rect.width / 2;
-      const estimatedWidth = 104;
+      const estimatedWidth = uniformOptionWidth ?? 104;
       const leftX = Math.max(
         12,
         Math.min(screen.width - estimatedWidth - 12, centerX - estimatedWidth / 2)
@@ -408,7 +418,7 @@ export function CapsuleExpand({
       );
     } else {
       // direction === 'right'：严格限定视口 width=maxAvailableW，横向超出即可顺滑左右滑动
-      const leftEdge = rect.x + rect.width + gap;
+      const leftEdge = Math.max(12, Math.min(screen.width - 96, rect.x + rect.width + gap));
       const maxAvailableW = Math.max(80, screen.width - leftEdge - 16);
 
       overlayContent = (

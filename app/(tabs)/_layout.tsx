@@ -1,14 +1,30 @@
 /**
  * app/(tabs)/_layout.tsx
  * --------------------------------------------------------
- * Parro V3.2 悬浮胶囊 TabBar（修复 Expo SDK 58 createStandardBottomTabNavigator 跳转接口）：
- *   - Expo SDK 58 Tabs 的 tabBar 回调传入 { state, emitter, navigateToTab, insets }（无旧版 navigation）
- *   - 切换 Tab 调用 navigateToTab(route.key)，并兼容 router.navigate 兜底，确保四页 100% 可点击切换
+ * Parro V3.4 悬浮胶囊滑动 TabBar：
+ *   - 底部三栏（背词 / 精听 / 我的）等宽对称分布，底层配备独立动画选择框（Selection Pill）
+ *   - 点击任一栏目：选择框平滑滑动至目标栏目并切换页面
+ *   - 按住底部导航栏左右滑动拖拽：选择框 1:1 跟手平滑滑动，跨栏触发细腻触感反馈，松手自动吸附并切换栏目
  */
 
-import React, { useEffect, useState } from 'react';
-import { Keyboard, Platform, Pressable, StyleSheet, Text, View } from 'react-native';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Keyboard,
+  PanResponder,
+  Platform,
+  Pressable,
+  StyleSheet,
+  Text,
+  View,
+  type LayoutChangeEvent,
+} from 'react-native';
 import { Tabs, useRouter } from 'expo-router';
+import Animated, {
+  Easing,
+  useAnimatedStyle,
+  useSharedValue,
+  withTiming,
+} from 'react-native-reanimated';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { LineIcon, type LineIconName } from '@core/components/LineIcon';
@@ -54,6 +70,237 @@ function ParroFloatingTabBar({
   const router = useRouter();
   const [keyboardVisible, setKeyboardVisible] = useState(false);
 
+  const visibleRoutes = useMemo(
+    () => state.routes.filter((r) => Boolean(TAB_META[r.name])),
+    [state.routes]
+  );
+
+  const currentRouteKey = state.routes[state.index]?.key;
+  const activeVisibleIndex = useMemo(() => {
+    const idx = visibleRoutes.findIndex((r) => r.key === currentRouteKey);
+    return idx >= 0 ? idx : 0;
+  }, [currentRouteKey, visibleRoutes]);
+
+  const trackRef = useRef<React.ComponentRef<typeof View>>(null);
+  const [trackWidth, setTrackWidth] = useState(0);
+  const trackWidthRef = useRef(0);
+  const trackPageXRef = useRef<number | null>(null);
+  const hasInitPillRef = useRef(false);
+
+  const isDraggingRef = useRef(false);
+  const dragBaseXRef = useRef(0);
+  const lastDragEndAtRef = useRef(0);
+  const hoverIdxRef = useRef(activeVisibleIndex);
+  const [dragHoverIndex, setDragHoverIndex] = useState<number | null>(null);
+
+  const pillX = useSharedValue(0);
+  const pillScale = useSharedValue(1);
+
+  const tabCount = Math.max(1, visibleRoutes.length);
+  const slotWidth = trackWidth > 0 ? trackWidth / tabCount : 0;
+
+  const activeIndexRef = useRef(activeVisibleIndex);
+  activeIndexRef.current = activeVisibleIndex;
+
+  const visibleRoutesRef = useRef(visibleRoutes);
+  visibleRoutesRef.current = visibleRoutes;
+
+  const updateTrackWindowPosition = useCallback(() => {
+    trackRef.current?.measureInWindow((wx) => {
+      if (typeof wx === 'number' && Number.isFinite(wx)) {
+        trackPageXRef.current = wx;
+      }
+    });
+  }, []);
+
+  const switchToVisibleTab = useCallback(
+    (targetIdx: number, withHaptic = true) => {
+      const routes = visibleRoutesRef.current;
+      const route = routes[targetIdx];
+      if (!route) return;
+
+      portal.closeAllExpands();
+      if (withHaptic) hapticSelection();
+
+      const focused = targetIdx === activeIndexRef.current;
+      const event = emitter
+        ? emitter.emit({ type: 'tabPress', target: route.key, canPreventDefault: true })
+        : navigation?.emit
+          ? navigation.emit({ type: 'tabPress', target: route.key, canPreventDefault: true })
+          : { defaultPrevented: false };
+
+      if (!focused && !event.defaultPrevented) {
+        if (typeof navigateToTab === 'function') {
+          navigateToTab(route.key);
+        } else if (typeof navigation?.navigate === 'function') {
+          navigation.navigate(route.name);
+        } else {
+          router.navigate(
+            route.name === 'index' ? '/(tabs)' : (`/(tabs)/${route.name}` as never)
+          );
+        }
+      }
+    },
+    [emitter, navigateToTab, navigation, portal, router]
+  );
+
+  const switchToVisibleTabRef = useRef(switchToVisibleTab);
+  switchToVisibleTabRef.current = switchToVisibleTab;
+
+  // 当激活栏目变化（点击切换或路由跳转）时，驱动选择框平滑滑向目标槽位
+  useEffect(() => {
+    hoverIdxRef.current = activeVisibleIndex;
+    if (slotWidth <= 0 || isDraggingRef.current) return;
+    const targetX = activeVisibleIndex * slotWidth;
+    if (!hasInitPillRef.current) {
+      hasInitPillRef.current = true;
+      pillX.value = targetX;
+      return;
+    }
+    pillX.value = withTiming(targetX, {
+      duration: 230,
+      easing: Easing.out(Easing.cubic),
+    });
+  }, [activeVisibleIndex, pillX, slotWidth]);
+
+  const handleTrackLayout = useCallback(
+    (e: LayoutChangeEvent) => {
+      const w = e.nativeEvent.layout.width;
+      if (w <= 0) return;
+      trackWidthRef.current = w;
+      setTrackWidth(w);
+      const sw = w / Math.max(1, visibleRoutesRef.current.length);
+      if (!hasInitPillRef.current) {
+        hasInitPillRef.current = true;
+        pillX.value = activeIndexRef.current * sw;
+      } else if (!isDraggingRef.current) {
+        pillX.value = activeIndexRef.current * sw;
+      }
+      updateTrackWindowPosition();
+    },
+    [pillX, updateTrackWindowPosition]
+  );
+
+  const panResponder = useMemo(
+    () =>
+      PanResponder.create({
+        onStartShouldSetPanResponder: () => false,
+        onMoveShouldSetPanResponder: (_, gs) =>
+          Math.abs(gs.dx) > 6 && Math.abs(gs.dx) > Math.abs(gs.dy),
+        onMoveShouldSetPanResponderCapture: (_, gs) =>
+          Math.abs(gs.dx) > 6 && Math.abs(gs.dx) > Math.abs(gs.dy),
+        onPanResponderGrant: (_, gs) => {
+          if (Platform.OS === 'web' && typeof document !== 'undefined') {
+            (document.activeElement as HTMLElement | null)?.blur?.();
+          }
+          updateTrackWindowPosition();
+          const tw = trackWidthRef.current;
+          const count = Math.max(1, visibleRoutesRef.current.length);
+          const sw = tw > 0 ? tw / count : 0;
+          if (sw <= 0) return;
+
+          isDraggingRef.current = true;
+          pillScale.value = withTiming(0.975, { duration: 110 });
+
+          const maxOffset = Math.max(0, (count - 1) * sw);
+          const pageX = trackPageXRef.current;
+          if (pageX !== null) {
+            const relStartX = gs.x0 - pageX;
+            if (relStartX >= -12 && relStartX <= tw + 12) {
+              const touchedSlot = Math.max(
+                0,
+                Math.min(count - 1, Math.floor(relStartX / sw))
+              );
+              if (touchedSlot === activeIndexRef.current) {
+                dragBaseXRef.current = pillX.value - gs.dx;
+              } else {
+                const currentRelX = (gs.moveX || gs.x0) - pageX;
+                const centered = Math.max(0, Math.min(maxOffset, currentRelX - sw / 2));
+                dragBaseXRef.current = centered - gs.dx;
+                pillX.value = centered;
+              }
+            } else {
+              dragBaseXRef.current = pillX.value - gs.dx;
+            }
+          } else {
+            dragBaseXRef.current = pillX.value - gs.dx;
+          }
+
+          const currentPill = Math.max(0, Math.min(maxOffset, dragBaseXRef.current + gs.dx));
+          const initHover = Math.max(
+            0,
+            Math.min(count - 1, Math.round(currentPill / sw))
+          );
+          hoverIdxRef.current = initHover;
+          setDragHoverIndex(initHover);
+        },
+        onPanResponderMove: (_, gs) => {
+          const tw = trackWidthRef.current;
+          const count = Math.max(1, visibleRoutesRef.current.length);
+          const sw = tw > 0 ? tw / count : 0;
+          if (sw <= 0) return;
+
+          const maxOffset = Math.max(0, (count - 1) * sw);
+          const nextX = Math.max(0, Math.min(maxOffset, dragBaseXRef.current + gs.dx));
+          pillX.value = nextX;
+
+          const nearestIdx = Math.max(0, Math.min(count - 1, Math.round(nextX / sw)));
+          if (nearestIdx !== hoverIdxRef.current) {
+            hoverIdxRef.current = nearestIdx;
+            setDragHoverIndex(nearestIdx);
+            hapticSelection();
+          }
+        },
+        onPanResponderRelease: (_, gs) => {
+          const tw = trackWidthRef.current;
+          const count = Math.max(1, visibleRoutesRef.current.length);
+          const sw = tw > 0 ? tw / count : 0;
+          isDraggingRef.current = false;
+          lastDragEndAtRef.current = Date.now();
+          pillScale.value = withTiming(1, { duration: 150 });
+
+          if (sw <= 0) {
+            setDragHoverIndex(null);
+            return;
+          }
+
+          const projectedX = pillX.value + gs.vx * 42;
+          const targetIdx = Math.max(
+            0,
+            Math.min(count - 1, Math.round(projectedX / sw))
+          );
+          hoverIdxRef.current = targetIdx;
+          setDragHoverIndex(null);
+
+          pillX.value = withTiming(targetIdx * sw, {
+            duration: 210,
+            easing: Easing.out(Easing.cubic),
+          });
+          switchToVisibleTabRef.current(targetIdx, targetIdx !== activeIndexRef.current);
+        },
+        onPanResponderTerminate: () => {
+          const tw = trackWidthRef.current;
+          const count = Math.max(1, visibleRoutesRef.current.length);
+          const sw = tw > 0 ? tw / count : 0;
+          isDraggingRef.current = false;
+          lastDragEndAtRef.current = Date.now();
+          pillScale.value = withTiming(1, { duration: 150 });
+          setDragHoverIndex(null);
+          if (sw > 0) {
+            pillX.value = withTiming(activeIndexRef.current * sw, {
+              duration: 190,
+              easing: Easing.out(Easing.cubic),
+            });
+          }
+        },
+      }),
+    [pillScale, pillX, updateTrackWindowPosition]
+  );
+
+  const pillAnimStyle = useAnimatedStyle(() => ({
+    transform: [{ translateX: pillX.value }, { scale: pillScale.value }],
+  }));
+
   useEffect(() => {
     if (Platform.OS === 'web') return;
     const showEv = Platform.OS === 'ios' ? 'keyboardWillShow' : 'keyboardDidShow';
@@ -67,6 +314,8 @@ function ParroFloatingTabBar({
   }, []);
 
   if (keyboardVisible) return null;
+
+  const highlightedIndex = dragHoverIndex ?? activeVisibleIndex;
 
   return (
     <View
@@ -85,59 +334,78 @@ function ParroFloatingTabBar({
           },
         ]}
       >
-        {state.routes.map((route, index) => {
-          const meta = TAB_META[route.name];
-          if (!meta) return null;
-          const focused = state.index === index;
-
-          const onPress = () => {
-            portal.closeAllExpands();
-            hapticSelection();
-
-            const event = emitter
-              ? emitter.emit({ type: 'tabPress', target: route.key, canPreventDefault: true })
-              : navigation?.emit
-                ? navigation.emit({ type: 'tabPress', target: route.key, canPreventDefault: true })
-                : { defaultPrevented: false };
-
-            if (!focused && !event.defaultPrevented) {
-              if (typeof navigateToTab === 'function') {
-                navigateToTab(route.key);
-              } else if (typeof navigation?.navigate === 'function') {
-                navigation.navigate(route.name);
-              } else {
-                router.navigate(route.name === 'index' ? '/(tabs)' : (`/(tabs)/${route.name}` as any));
-              }
-            }
-          };
-
-          return (
-            <Pressable
-              key={route.key}
-              onPress={onPress}
-              hitSlop={4}
-              accessibilityRole="tab"
-              accessibilityState={{ selected: focused }}
-              accessibilityLabel={meta.label}
-              style={({ pressed }) => [
-                styles.item,
-                focused && { backgroundColor: theme.mint },
-                { transform: [{ scale: pressed ? 0.96 : 1 }] },
+        <View
+          ref={trackRef}
+          onLayout={handleTrackLayout}
+          style={styles.track}
+          {...panResponder.panHandlers}
+        >
+          {/* 滑动选择框（点击切换平滑过渡，滑动拖拽 1:1 实时跟手） */}
+          {slotWidth > 0 && (
+            <Animated.View
+              pointerEvents="none"
+              style={[
+                styles.slidingPill,
+                {
+                  width: slotWidth,
+                  backgroundColor: theme.mint,
+                },
+                pillAnimStyle,
               ]}
-            >
-              <LineIcon
-                name={meta.icon}
-                size={20}
-                color={focused ? theme.onMint : theme.textSecondary}
-              />
-              {focused ? (
-                <Text style={[styles.label, { color: theme.onMint }]} numberOfLines={1}>
+            />
+          )}
+
+          {visibleRoutes.map((route, index) => {
+            const meta = TAB_META[route.name];
+            if (!meta) return null;
+            const isHighlighted = highlightedIndex === index;
+
+            const onPress = () => {
+              if (Date.now() - lastDragEndAtRef.current < 260) return;
+              if (slotWidth > 0) {
+                pillX.value = withTiming(index * slotWidth, {
+                  duration: 230,
+                  easing: Easing.out(Easing.cubic),
+                });
+              }
+              switchToVisibleTab(index, true);
+            };
+
+            return (
+              <Pressable
+                key={route.key}
+                onPress={onPress}
+                hitSlop={4}
+                accessibilityRole="tab"
+                accessibilityState={{ selected: activeVisibleIndex === index }}
+                accessibilityLabel={meta.label}
+                style={({ pressed }) => [
+                  styles.item,
+                  { opacity: pressed && !isDraggingRef.current ? 0.86 : 1 },
+                ]}
+              >
+                <LineIcon
+                  name={meta.icon}
+                  size={18}
+                  color={isHighlighted ? theme.onMint : theme.textSecondary}
+                />
+                <Text
+                  selectable={false}
+                  style={[
+                    styles.label,
+                    {
+                      color: isHighlighted ? theme.onMint : theme.textSecondary,
+                      fontWeight: isHighlighted ? '700' : '600',
+                    },
+                  ]}
+                  numberOfLines={1}
+                >
                   {meta.label}
                 </Text>
-              ) : null}
-            </Pressable>
-          );
-        })}
+              </Pressable>
+            );
+          })}
+        </View>
       </View>
     </View>
   );
@@ -168,25 +436,36 @@ const styles = StyleSheet.create({
     paddingTop: 4,
   },
   bar: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
     borderRadius: radius.pill,
     borderWidth: 1,
     padding: 5,
   },
+  track: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    position: 'relative',
+    height: 42,
+    ...(Platform.OS === 'web' ? ({ userSelect: 'none', cursor: 'pointer' } as object) : {}),
+  },
+  slidingPill: {
+    position: 'absolute',
+    left: 0,
+    top: 0,
+    bottom: 0,
+    borderRadius: radius.pill,
+  },
   item: {
+    flex: 1,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
     gap: 6,
     height: 42,
-    minWidth: 50,
-    paddingHorizontal: 15,
     borderRadius: radius.pill,
+    zIndex: 1,
   },
   label: {
     fontSize: 13,
-    fontWeight: '700',
+    ...(Platform.OS === 'web' ? ({ userSelect: 'none' } as object) : {}),
   },
 });

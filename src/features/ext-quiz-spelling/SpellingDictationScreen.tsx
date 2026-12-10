@@ -44,6 +44,7 @@ export function SpellingDictationScreen() {
   const router = useRouter();
   const params = useLocalSearchParams<{ listId?: string }>();
   const settings = useAppStore((s) => s.settings);
+  const planRevision = useAppStore((s) => s.planRevision);
   const accent = settings.accent;
 
   const inputMode = useQuizPrefsStore((s) => s.inputMode);
@@ -93,7 +94,7 @@ export function SpellingDictationScreen() {
     return () => {
       alive = false;
     };
-  }, [hydratePrefs, params.listId, settings.activeBookId, settings.dailyNewListQuota]);
+  }, [hydratePrefs, params.listId, planRevision, settings.activeBookId, settings.dailyNewListQuota]);
 
   const currentWord = words[index] ?? null;
   const currentProgress = currentWord ? progressMap[currentWord.id] : undefined;

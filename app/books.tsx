@@ -45,35 +45,24 @@ import {
   listStudyListsByBook,
   listWordBooks,
   removeWordBook,
+  reorganizeWordBookLists,
 } from '@core/database/repositories';
 import { CORE_PLUGIN_ID } from '@core/database/schema';
+import {
+  PRESET_REVIEW_OFFSETS,
+  formatReviewOffsetsLabel,
+  loadScheduleBundle,
+  normalizeReviewOffsets,
+  saveScheduleBundle,
+  type ActivePlanId,
+  type SavedCustomPlan,
+} from '@core/scheduler/reviewScheduleConfig';
 import { useAppStore, useAppTheme } from '@core/state/appStore';
 import { fontSize, radius, spacing, type AppTheme } from '@core/theme/theme';
-import { hapticSelection, hapticSuccess } from '@core/ui';
+import { ToastBanner, hapticImpactMedium, hapticSelection, hapticSuccess } from '@core/ui';
 
-type ActivePlanId = 'sprint_4' | 'ebbinghaus_5' | string;
-
-interface SavedCustomPlan {
-  id: string;
-  label: string;
-  offsets: number[];
-}
-
-interface StoredScheduleConfig {
-  activePlanId: ActivePlanId;
-  customPlans: SavedCustomPlan[];
-  // 兼容旧版字段
-  preset?: 'sprint_4' | 'ebbinghaus_5' | 'custom';
-  customOffsets?: number[];
-}
-
-const SCHEDULE_KV_KEY = 'study_plan_schedule_v1';
 const FAVORITE_BOOKS_KV_KEY = 'favorite_wordbook_ids_v1';
-
-const PRESET_OFFSETS: Record<'sprint_4' | 'ebbinghaus_5', readonly number[]> = {
-  sprint_4: [1, 2, 3, 4],
-  ebbinghaus_5: [1, 2, 4, 7, 15],
-};
+const PRESET_OFFSETS = PRESET_REVIEW_OFFSETS;
 
 const QUICK_ADD_DAYS = [1, 2, 3, 4, 7, 15, 30];
 
@@ -98,14 +87,7 @@ function formatListShortLabel(list: StudyList, idx: number): string {
 }
 
 function normalizeOffsets(raw: readonly number[]): number[] {
-  const uniq = new Set<number>();
-  for (const n of raw) {
-    if (typeof n === 'number' && Number.isFinite(n)) {
-      const v = Math.round(n);
-      if (v >= 1 && v <= 180) uniq.add(v);
-    }
-  }
-  return Array.from(uniq).sort((a, b) => a - b);
+  return normalizeReviewOffsets(raw);
 }
 
 function parseOffsetsFromInput(raw: string): number[] {
@@ -113,11 +95,11 @@ function parseOffsetsFromInput(raw: string): number[] {
     .split(/[^0-9]+/)
     .map((s) => Number.parseInt(s, 10))
     .filter((n) => Number.isFinite(n) && n >= 1 && n <= 180);
-  return normalizeOffsets(tokens);
+  return normalizeReviewOffsets(tokens);
 }
 
 function formatOffsetsLabel(offsets: readonly number[]): string {
-  return offsets.join('/');
+  return formatReviewOffsetsLabel(offsets);
 }
 
 /** 根据某词书的各 List 词数与复习间隔，精确推算「最高单词日」与「完成计划所需天数」 */
@@ -159,6 +141,7 @@ function SwipeableBookRow({
   favorited,
   theme,
   onSelect,
+  onLongPress,
   onToggleFavorite,
   onDelete,
   onSwipeActive,
@@ -168,6 +151,7 @@ function SwipeableBookRow({
   favorited: boolean;
   theme: AppTheme;
   onSelect: () => void;
+  onLongPress: () => void;
   onToggleFavorite: () => void;
   onDelete: () => void;
   onSwipeActive: (closeSelf: () => void) => void;
@@ -175,6 +159,7 @@ function SwipeableBookRow({
   const translateX = useSharedValue(0);
   const offsetRef = useRef(0);
   const startRef = useRef(0);
+  const lastSwipeAtRef = useRef(0);
   const [swiping, setSwiping] = useState(false);
 
   const closeSelf = useCallback(() => {
@@ -194,12 +179,14 @@ function SwipeableBookRow({
           onSwipeActive(closeSelf);
         },
         onPanResponderMove: (_evt, gs) => {
+          if (Math.abs(gs.dx) > 6) lastSwipeAtRef.current = Date.now();
           const next = Math.max(-BOOK_SWIPE_REVEAL_WIDTH - 16, Math.min(0, startRef.current + gs.dx));
           offsetRef.current = next;
           translateX.value = next;
           setSwiping(next < -2);
         },
-        onPanResponderRelease: () => {
+        onPanResponderRelease: (_evt, gs) => {
+          if (Math.abs(gs.dx) > 6) lastSwipeAtRef.current = Date.now();
           if (offsetRef.current < -42) {
             offsetRef.current = -BOOK_SWIPE_REVEAL_WIDTH;
             translateX.value = withTiming(-BOOK_SWIPE_REVEAL_WIDTH, {
@@ -211,7 +198,10 @@ function SwipeableBookRow({
             closeSelf();
           }
         },
-        onPanResponderTerminate: () => closeSelf(),
+        onPanResponderTerminate: () => {
+          lastSwipeAtRef.current = Date.now();
+          closeSelf();
+        },
       }),
     [closeSelf, onSwipeActive, translateX]
   );
@@ -272,12 +262,19 @@ function SwipeableBookRow({
             },
           ]}
           onPress={() => {
+            if (Date.now() - lastSwipeAtRef.current < 320) return;
             if (swiping) {
               closeSelf();
               return;
             }
             onSelect();
           }}
+          onLongPress={() => {
+            if (Date.now() - lastSwipeAtRef.current < 320) return;
+            if (swiping) closeSelf();
+            onLongPress();
+          }}
+          delayLongPress={280}
         >
           <View style={{ flex: 1, marginRight: 8 }}>
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5 }}>
@@ -298,12 +295,35 @@ function SwipeableBookRow({
               style={{ color: theme.textSecondary, fontSize: 12, marginTop: 2 }}
               numberOfLines={1}
             >
-              共 {book.totalWords} 词 · 每单元 {book.wordsPerList} 词
+              共 {book.totalWords} 词 · 每单元 {book.wordsPerList} 词 · {book.isShuffle ? '随机序' : '原书序'}
             </Text>
           </View>
-          {selected && (
-            <Text style={{ color: theme.accent, fontWeight: '700', fontSize: 12 }}>当前</Text>
-          )}
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+            <Pressable
+              hitSlop={6}
+              onPress={(e) => {
+                e?.stopPropagation?.();
+                onLongPress();
+              }}
+              style={{
+                paddingHorizontal: 8,
+                paddingVertical: 4,
+                borderRadius: 999,
+                backgroundColor: theme.card,
+                borderWidth: StyleSheet.hairlineWidth,
+                borderColor: theme.cardBorder,
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: 3,
+              }}
+            >
+              <LineIcon name="sliders" size={11} color={theme.accent} />
+              <Text style={{ color: theme.accent, fontSize: 11, fontWeight: '700' }}>排版</Text>
+            </Pressable>
+            {selected && (
+              <Text style={{ color: theme.accent, fontWeight: '700', fontSize: 12 }}>当前</Text>
+            )}
+          </View>
         </Pressable>
       </Animated.View>
     </View>
@@ -316,6 +336,7 @@ export default function StudyPlanScreen() {
   const settings = useAppStore((s) => s.settings);
   const setActiveBookId = useAppStore((s) => s.setActiveBookId);
   const refreshToday = useAppStore((s) => s.refreshToday);
+  const bumpPlanRevision = useAppStore((s) => s.bumpPlanRevision);
 
   const [books, setBooks] = useState<WordBook[]>([]);
   const [favoriteBookIds, setFavoriteBookIds] = useState<string[]>([]);
@@ -328,6 +349,25 @@ export default function StudyPlanScreen() {
   const [customPlanInput, setCustomPlanInput] = useState('');
 
   const [switcherOpen, setSwitcherOpen] = useState(false);
+  const [layoutBook, setLayoutBook] = useState<WordBook | null>(null);
+  const [layoutWordsInput, setLayoutWordsInput] = useState('50');
+  const [layoutShuffle, setLayoutShuffle] = useState(false);
+  const [layoutSaving, setLayoutSaving] = useState(false);
+  const [toastText, setToastText] = useState<string | null>(null);
+
+  const showToast = useCallback((msg: string) => {
+    setToastText(msg);
+    setTimeout(() => {
+      setToastText((curr) => (curr === msg ? null : curr));
+    }, 2400);
+  }, []);
+
+  const openBookLayoutModal = useCallback((book: WordBook) => {
+    hapticImpactMedium();
+    setLayoutBook(book);
+    setLayoutWordsInput(String(book.wordsPerList || 50));
+    setLayoutShuffle(Boolean(book.isShuffle));
+  }, []);
 
   const [importOpen, setImportOpen] = useState(false);
   const [importTitle, setImportTitle] = useState('');
@@ -344,47 +384,32 @@ export default function StudyPlanScreen() {
 
   useEffect(() => {
     void Promise.all([
-      PluginKVStore.get<StoredScheduleConfig>(CORE_PLUGIN_ID, SCHEDULE_KV_KEY),
+      loadScheduleBundle(),
       PluginKVStore.get<string[]>(CORE_PLUGIN_ID, FAVORITE_BOOKS_KV_KEY),
-    ]).then(([saved, favIds]) => {
+    ]).then(([bundle, favIds]) => {
       if (Array.isArray(favIds)) {
         setFavoriteBookIds(favIds.filter((id): id is string => typeof id === 'string'));
       }
-      if (!saved || typeof saved !== 'object') return;
-      let loadedPlans: SavedCustomPlan[] = Array.isArray(saved.customPlans)
-        ? saved.customPlans.filter(
-            (p): p is SavedCustomPlan =>
-              Boolean(p) && typeof p.id === 'string' && Array.isArray(p.offsets) && p.offsets.length > 0
-          )
-        : [];
-      // 兼容旧版 customOffsets -> 自动转成一个胶囊
-      if (loadedPlans.length === 0 && Array.isArray(saved.customOffsets) && saved.customOffsets.length > 0) {
-        const cleaned = normalizeOffsets(saved.customOffsets);
-        if (cleaned.length > 0) {
-          loadedPlans = [
-            { id: 'custom_legacy', label: formatOffsetsLabel(cleaned), offsets: cleaned },
-          ];
-        }
-      }
-      setCustomPlans(loadedPlans);
-      if (typeof saved.activePlanId === 'string' && saved.activePlanId.length > 0) {
-        setActivePlanId(saved.activePlanId);
-      } else if (saved.preset === 'ebbinghaus_5') {
-        setActivePlanId('ebbinghaus_5');
-      } else if (saved.preset === 'custom' && loadedPlans[0]) {
-        setActivePlanId(loadedPlans[0].id);
-      }
+      setCustomPlans(bundle.customPlans);
+      setActivePlanId(bundle.activePlanId);
     });
   }, []);
 
-  const persistSchedule = useCallback((nextActiveId: ActivePlanId, nextPlans: SavedCustomPlan[]) => {
-    void PluginKVStore.set<StoredScheduleConfig>(CORE_PLUGIN_ID, SCHEDULE_KV_KEY, {
-      activePlanId: nextActiveId,
-      customPlans: nextPlans,
-    }).catch((err: unknown) => {
-      console.warn('[books] 保存复习节奏失败：', err);
-    });
-  }, []);
+  const persistSchedule = useCallback(
+    async (nextActiveId: ActivePlanId, nextPlans: SavedCustomPlan[]) => {
+      try {
+        const saved = await saveScheduleBundle(nextActiveId, nextPlans);
+        setActivePlanId(saved.activePlanId);
+        setCustomPlans(saved.customPlans);
+        bumpPlanRevision();
+        void refreshToday();
+        showToast(`已切换复习节奏：${formatOffsetsLabel(saved.offsets)} 天`);
+      } catch (err: unknown) {
+        console.warn('[books] 保存复习节奏失败：', err);
+      }
+    },
+    [bumpPlanRevision, refreshToday, showToast]
+  );
 
   const loadPlan = useCallback(async () => {
     const [allBooks, allProg] = await Promise.all([
@@ -463,7 +488,7 @@ export default function StudyPlanScreen() {
       return { matrixRows: [] as PlanRow[], totalDays: 0, peakDailyWords: 0 };
     }
     const metrics = computePlanMetrics(lists, reviewOffsets);
-    const renderDays = Math.min(metrics.totalDays, 60);
+    const renderDays = Math.min(metrics.totalDays, 400);
 
     const labelForNewDay = (d: number): string => {
       if (d < 1 || d > totalLists) return '';
@@ -488,14 +513,14 @@ export default function StudyPlanScreen() {
   const handleSelectPlan = (planId: ActivePlanId) => {
     hapticSelection();
     setActivePlanId(planId);
-    persistSchedule(planId, customPlans);
+    void persistSchedule(planId, customPlans);
   };
 
   /** 解析输入的「1/2/3/4」并直接在同一行新增小胶囊 */
   const handleSaveCustomPlan = () => {
     const offsets = parseOffsetsFromInput(customPlanInput);
     if (offsets.length === 0) {
-      Alert.alert('格式提示', '请输入 1~180 的间隔天数，例如：1/2/3/4 或 1/3/7/14');
+      showToast('请输入 1~180 的间隔天数，如 1/2/3/4 或 1/3/7/14');
       return;
     }
     const label = formatOffsetsLabel(offsets);
@@ -517,7 +542,7 @@ export default function StudyPlanScreen() {
     setActivePlanId(newPlan.id);
     setCustomPlanInput('');
     setCustomEditorOpen(false);
-    persistSchedule(newPlan.id, nextPlans);
+    void persistSchedule(newPlan.id, nextPlans);
   };
 
   const handleDeleteCustomPlan = (planId: string) => {
@@ -526,7 +551,7 @@ export default function StudyPlanScreen() {
     const nextActive = activePlanId === planId ? 'sprint_4' : activePlanId;
     setCustomPlans(nextPlans);
     setActivePlanId(nextActive);
-    persistSchedule(nextActive, nextPlans);
+    void persistSchedule(nextActive, nextPlans);
   };
 
   const handleToggleFavoriteBook = (bookId: string) => {
@@ -630,6 +655,38 @@ export default function StudyPlanScreen() {
     }
   };
 
+  const handleSaveBookLayout = async () => {
+    if (!layoutBook || layoutSaving) return;
+    const parsed = Number.parseInt(layoutWordsInput.replace(/[^\d]/g, ''), 10);
+    if (!Number.isFinite(parsed) || parsed < 1 || parsed > 500) {
+      showToast('请输入 1 ~ 500 之间的每单元单词数');
+      return;
+    }
+    setLayoutSaving(true);
+    try {
+      const res = await reorganizeWordBookLists(layoutBook.id, {
+        wordsPerList: parsed,
+        isShuffle: layoutShuffle,
+      });
+      hapticSuccess();
+      setLayoutBook(null);
+      if (settings.activeBookId !== res.book.id) {
+        setActiveBookId(res.book.id);
+      } else {
+        bumpPlanRevision();
+      }
+      await loadPlan();
+      void refreshToday();
+      showToast(
+        `已重排《${res.book.title}》：${res.book.isShuffle ? '随机序' : '原书序'} · 每单元 ${res.book.wordsPerList} 词（共 ${res.lists.length} 单元）`
+      );
+    } catch (error: unknown) {
+      showToast(`排版保存失败：${error instanceof Error ? error.message : String(error)}`);
+    } finally {
+      setLayoutSaving(false);
+    }
+  };
+
   // 若正在编辑自定义节奏，推算预览实时显示输入框里的新计划（若合法）或当前计划
   const previewOffsets = useMemo(() => {
     if (customEditorOpen && customPlanInput.trim().length > 0) {
@@ -665,9 +722,29 @@ export default function StudyPlanScreen() {
           <View style={styles.iconBtn} />
         </View>
 
-        {/* 在学书籍卡片 */}
-        <View style={styles.bookSection}>
-          <Text style={[styles.bookLabel, { color: theme.textTertiary }]}>在学书籍</Text>
+        {/* 在学书籍卡片（长按可直接调整每单元词量与原书序/随机序） */}
+        <Pressable
+          style={styles.bookSection}
+          onLongPress={() => {
+            if (activeBook) openBookLayoutModal(activeBook);
+          }}
+          delayLongPress={280}
+        >
+          <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 8 }}>
+            <Text style={[styles.bookLabel, { color: theme.textTertiary, marginBottom: 0 }]}>
+              在学书籍 · {activeBook ? `每单元 ${activeBook.wordsPerList} 词 · ${activeBook.isShuffle ? '随机序' : '原书序'}` : ''}
+            </Text>
+            {activeBook && (
+              <Pressable
+                hitSlop={8}
+                onPress={() => openBookLayoutModal(activeBook)}
+                style={{ flexDirection: 'row', alignItems: 'center', gap: 3 }}
+              >
+                <LineIcon name="sliders" size={12} color={theme.accent} />
+                <Text style={{ color: theme.accent, fontSize: 12, fontWeight: '600' }}>排版</Text>
+              </Pressable>
+            )}
+          </View>
           <View style={styles.bookTitleRow}>
             <Text style={[styles.bookTitle, { color: theme.textPrimary }]} numberOfLines={1}>
               {activeBook?.title ?? '暂无词书'}
@@ -702,7 +779,7 @@ export default function StudyPlanScreen() {
               完成需 {totalDays} 日
             </Text>
           </View>
-        </View>
+        </Pressable>
 
         {/* 计划矩阵表头 */}
         <ScrollView
@@ -821,7 +898,7 @@ export default function StudyPlanScreen() {
                   切换在学词书 ({books.length})
                 </Text>
                 <Text style={{ color: theme.textTertiary, fontSize: 11, marginTop: 2 }}>
-                  左滑任意词书可收藏或删除
+                  左滑收藏/删除 · 长按词书修改每单元词量与原书序/随机序
                 </Text>
               </View>
               <View style={{ flexDirection: 'row', alignItems: 'center', gap: 14 }}>
@@ -843,7 +920,7 @@ export default function StudyPlanScreen() {
               </View>
             </View>
 
-            {/* 固定高度词书切换区：严格仅展示 4 本，超出上下滑动，支持左滑收藏/删除 */}
+            {/* 固定高度词书切换区：严格仅展示 4 本，超出上下滑动，支持左滑收藏/删除、长按改每单元词量与排序 */}
             <View style={styles.bookListViewport}>
               <ScrollView
                 style={{ height: BOOK_LIST_FIXED_HEIGHT }}
@@ -862,6 +939,7 @@ export default function StudyPlanScreen() {
                       hapticSelection();
                       setActiveBookId(book.id);
                     }}
+                    onLongPress={() => openBookLayoutModal(book)}
                     onToggleFavorite={() => handleToggleFavoriteBook(book.id)}
                     onDelete={() => handleDeleteBook(book)}
                     onSwipeActive={handleBookSwipeActive}
@@ -1172,6 +1250,217 @@ export default function StudyPlanScreen() {
           </Pressable>
         </Pressable>
       </Modal>
+
+      {/* 长按词书弹出的「每单元词量 & 排序（原书序 / 随机序）」自定义排版弹窗 */}
+      <Modal
+        visible={layoutBook !== null}
+        transparent
+        animationType="fade"
+        onRequestClose={() => {
+          if (!layoutSaving) setLayoutBook(null);
+        }}
+      >
+        <Pressable
+          style={styles.centerOverlay}
+          onPress={() => {
+            if (!layoutSaving) setLayoutBook(null);
+          }}
+        >
+          <Pressable
+            style={[
+              styles.dialog,
+              { backgroundColor: theme.card, borderColor: theme.cardBorder },
+            ]}
+            onPress={() => undefined}
+          >
+            {layoutBook !== null && (() => {
+              const parsedCount = Number.parseInt(layoutWordsInput.replace(/[^\d]/g, ''), 10);
+              const validCount =
+                Number.isFinite(parsedCount) && parsedCount >= 1 && parsedCount <= 500
+                  ? parsedCount
+                  : null;
+              const estLists =
+                validCount !== null
+                  ? Math.max(1, Math.ceil(layoutBook.totalWords / validCount))
+                  : null;
+
+              return (
+                <>
+                  <Text style={[styles.sheetTitle, { color: theme.textPrimary }]}>
+                    词书排版设置
+                  </Text>
+                  <Text style={{ color: theme.textSecondary, fontSize: 13, marginTop: 2, marginBottom: 14 }}>
+                    《{layoutBook.title}》 · 共 {layoutBook.totalWords} 词
+                  </Text>
+
+                  {/* 1. 每单元单词量（支持直接数字输入 + 快捷胶囊） */}
+                  <Text style={{ color: theme.textPrimary, fontSize: 13, fontWeight: '700', marginBottom: 6 }}>
+                    每单元单词量（1 ~ 500）
+                  </Text>
+                  <TextInput
+                    value={layoutWordsInput}
+                    onChangeText={(txt) => setLayoutWordsInput(txt.replace(/[^\d]/g, '').slice(0, 3))}
+                    keyboardType="number-pad"
+                    placeholder="例如 30、50、80"
+                    placeholderTextColor={theme.textTertiary}
+                    style={[
+                      styles.textInput,
+                      {
+                        backgroundColor: theme.sunken,
+                        color: theme.textPrimary,
+                        borderColor: theme.cardBorder,
+                        fontSize: 16,
+                        fontWeight: '700',
+                      },
+                    ]}
+                  />
+
+                  <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 8 }}>
+                    {[20, 30, 50, 80, 100].map((num) => {
+                      const active = validCount === num;
+                      return (
+                        <Pressable
+                          key={num}
+                          onPress={() => {
+                            hapticSelection();
+                            setLayoutWordsInput(String(num));
+                          }}
+                          style={{
+                            paddingHorizontal: 11,
+                            paddingVertical: 5,
+                            borderRadius: 999,
+                            backgroundColor: active ? theme.mint : theme.sunken,
+                            borderWidth: 1,
+                            borderColor: active ? theme.accent : 'transparent',
+                          }}
+                        >
+                          <Text
+                            style={{
+                              color: active ? theme.onMint : theme.textSecondary,
+                              fontSize: 12,
+                              fontWeight: '700',
+                            }}
+                          >
+                            {num} 词
+                          </Text>
+                        </Pressable>
+                      );
+                    })}
+                  </View>
+
+                  <Text style={{ color: theme.textTertiary, fontSize: 12, marginTop: 6 }}>
+                    {estLists !== null
+                      ? `预计切分为 ${estLists} 个单元（List 01 ~ List ${String(estLists).padStart(2, '0')}）`
+                      : '请输入 1 ~ 500 之间的整数'}
+                  </Text>
+
+                  {/* 2. 词书排序：原书序 / 随机序 */}
+                  <Text
+                    style={{
+                      color: theme.textPrimary,
+                      fontSize: 13,
+                      fontWeight: '700',
+                      marginTop: 16,
+                      marginBottom: 8,
+                    }}
+                  >
+                    词书顺序
+                  </Text>
+                  <View style={{ flexDirection: 'row', gap: 10 }}>
+                    <Pressable
+                      onPress={() => {
+                        hapticSelection();
+                        setLayoutShuffle(false);
+                      }}
+                      style={{
+                        flex: 1,
+                        paddingVertical: 10,
+                        paddingHorizontal: 10,
+                        borderRadius: radius.md,
+                        backgroundColor: !layoutShuffle ? theme.accentSoft : theme.sunken,
+                        borderWidth: 1,
+                        borderColor: !layoutShuffle ? theme.accent : 'transparent',
+                      }}
+                    >
+                      <Text
+                        style={{
+                          color: !layoutShuffle ? theme.accent : theme.textPrimary,
+                          fontSize: 14,
+                          fontWeight: '700',
+                        }}
+                      >
+                        原书序
+                      </Text>
+                      <Text style={{ color: theme.textSecondary, fontSize: 11, marginTop: 3, lineHeight: 15 }}>
+                        保持原书原始顺序，再按每单元词量切分
+                      </Text>
+                    </Pressable>
+
+                    <Pressable
+                      onPress={() => {
+                        hapticSelection();
+                        setLayoutShuffle(true);
+                      }}
+                      style={{
+                        flex: 1,
+                        paddingVertical: 10,
+                        paddingHorizontal: 10,
+                        borderRadius: radius.md,
+                        backgroundColor: layoutShuffle ? theme.accentSoft : theme.sunken,
+                        borderWidth: 1,
+                        borderColor: layoutShuffle ? theme.accent : 'transparent',
+                      }}
+                    >
+                      <Text
+                        style={{
+                          color: layoutShuffle ? theme.accent : theme.textPrimary,
+                          fontSize: 14,
+                          fontWeight: '700',
+                        }}
+                      >
+                        随机序
+                      </Text>
+                      <Text style={{ color: theme.textSecondary, fontSize: 11, marginTop: 3, lineHeight: 15 }}>
+                        先随机打乱整本原书顺序，再按每单元词量切分
+                      </Text>
+                    </Pressable>
+                  </View>
+
+                  <View style={styles.dialogActions}>
+                    <Pressable
+                      disabled={layoutSaving}
+                      style={[styles.dialogBtn, { backgroundColor: theme.sunken }]}
+                      onPress={() => setLayoutBook(null)}
+                    >
+                      <Text style={{ color: theme.textSecondary }}>取消</Text>
+                    </Pressable>
+                    <Pressable
+                      disabled={layoutSaving || validCount === null}
+                      style={[
+                        styles.dialogBtn,
+                        {
+                          backgroundColor: theme.accent,
+                          opacity: layoutSaving || validCount === null ? 0.5 : 1,
+                        },
+                      ]}
+                      onPress={() => void handleSaveBookLayout()}
+                    >
+                      {layoutSaving ? (
+                        <ActivityIndicator size="small" color={theme.onAccent} />
+                      ) : (
+                        <Text style={{ color: theme.onAccent, fontWeight: '700' }}>
+                          {layoutShuffle ? '打乱并重排' : '确认重排'}
+                        </Text>
+                      )}
+                    </Pressable>
+                  </View>
+                </>
+              );
+            })()}
+          </Pressable>
+        </Pressable>
+      </Modal>
+      <ToastBanner message={toastText} />
     </SafeAreaView>
   );
 }
