@@ -27,6 +27,7 @@ import {
 import { useRouter } from 'expo-router';
 
 import { audioService } from '@core/audio/AudioService';
+import { parroAlert } from '@core/ui';
 import type { UserProficiencyProfile, Word } from '@core/contracts/types';
 import {
   addExtraWordForDate,
@@ -275,7 +276,7 @@ export function AiTutorScreen() {
   const resetSession = useCallback(() => {
     const current = sessionRef.current;
     if (current === null) return;
-    Alert.alert(
+    parroAlert(
       '重新开始今日对话？',
       '会清空今天的陪练记录；已经加入「明日额外待背池」的单词不受影响。',
       [

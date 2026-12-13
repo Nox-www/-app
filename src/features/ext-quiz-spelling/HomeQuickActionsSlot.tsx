@@ -14,12 +14,11 @@ import React, { useCallback, useMemo } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 import { useRouter } from 'expo-router';
 
+import { LineIcon } from '@core/components/LineIcon';
 import type { DailyTaskBundle } from '@core/contracts/types';
 import { summarizeBundle } from '@core/scheduler/DailyTaskService';
 import { useAppTheme } from '@core/state/appStore';
 import { fontSize, radius, spacing } from '@core/theme/theme';
-
-import { CHOICE_ROUTE_PATH, SPELLING_ROUTE_PATH } from './types';
 
 export interface HomeQuickActionsSlotProps {
   todayBundle: DailyTaskBundle | null;
@@ -36,11 +35,11 @@ export function HomeQuickActionsSlot({ todayBundle }: HomeQuickActionsSlotProps)
   const wordCount = stats !== null ? stats.totalWordCount : 0;
 
   const goSpelling = useCallback(() => {
-    router.push({ pathname: '/plugin/' + SPELLING_ROUTE_PATH, params: { source: 'today' } });
+    router.push({ pathname: '/study/quiz', params: { source: 'today', tab: 'spelling' } });
   }, [router]);
 
   const goChoice = useCallback(() => {
-    router.push({ pathname: '/plugin/' + CHOICE_ROUTE_PATH, params: { source: 'today' } });
+    router.push({ pathname: '/study/quiz', params: { source: 'today', tab: 'choice' } });
   }, [router]);
 
   const subtitle =
@@ -77,9 +76,12 @@ export function HomeQuickActionsSlot({ todayBundle }: HomeQuickActionsSlotProps)
           ]}
           onPress={goSpelling}
         >
-          <Text style={[styles.entryTitle, { color: theme.onAccent }]}>✍ 拼写默写</Text>
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5 }}>
+            <LineIcon name="edit-3" size={14} color={theme.onAccent} />
+            <Text style={[styles.entryTitle, { color: theme.onAccent }]}>拼写默写</Text>
+          </View>
           <Text style={[styles.entryHintOnAccent, { color: theme.onAccent }]}>
-            音节提示 · 按键音 · 手写笔
+            音节拆分 · 错词重拼 · 手写笔
           </Text>
         </Pressable>
 
@@ -91,7 +93,10 @@ export function HomeQuickActionsSlot({ todayBundle }: HomeQuickActionsSlotProps)
           ]}
           onPress={goChoice}
         >
-          <Text style={[styles.entryTitle, { color: theme.accent }]}>⚡ 英汉互选</Text>
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5 }}>
+            <LineIcon name="check-circle" size={14} color={theme.accent} />
+            <Text style={[styles.entryTitle, { color: theme.accent }]}>英汉互选</Text>
+          </View>
           <Text style={[styles.entryHint, { color: theme.textSecondary }]}>
             英译汉 · 汉译英 · 听音选义
           </Text>

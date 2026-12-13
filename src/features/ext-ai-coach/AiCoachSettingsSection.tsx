@@ -28,6 +28,7 @@ import * as Sharing from 'expo-sharing';
 import { LineIcon } from '@core/components/LineIcon';
 import { useAppTheme } from '@core/state/appStore';
 import { fontSize, radius, spacing, type AppTheme } from '@core/theme/theme';
+import { parroAlert, parroConfirm } from '@core/ui';
 
 import { describeAiError } from './AiClient';
 import {
@@ -118,6 +119,8 @@ export function AiCoachSettingsSection({ mode = 'all' }: AiCoachSettingsSectionP
 
   const [draft, setDraft] = useState<AiCoachSettings>(settings);
   const [showKey, setShowKey] = useState(false);
+  const [apiLocked, setApiLocked] = useState<boolean>(() => settings.apiKey.trim().length > 0);
+  const hasInitLockRef = useRef(false);
   const [backflowInput, setBackflowInput] = useState('');
   const [backflowBusy, setBackflowBusy] = useState(false);
   const [showAdvancedModels, setShowAdvancedModels] = useState(false);
@@ -131,6 +134,10 @@ export function AiCoachSettingsSection({ mode = 'all' }: AiCoachSettingsSectionP
   useEffect(() => {
     if (!loaded || dirtyRef.current) return;
     setDraft(settings);
+    if (!hasInitLockRef.current) {
+      hasInitLockRef.current = true;
+      setApiLocked(settings.apiKey.trim().length > 0);
+    }
   }, [loaded, settings]);
 
   const refreshFacts = useCallback(async () => {
@@ -172,19 +179,39 @@ export function AiCoachSettingsSection({ mode = 'all' }: AiCoachSettingsSectionP
   }, []);
 
   const handleSave = useCallback(async () => {
+    if (apiLocked) {
+      setStatus({ kind: 'info', text: '接口配置当前已锁定，请先点击「解锁编辑」后再修改保存。' });
+      return;
+    }
+    const hadKey = settings.apiKey.trim().length > 0;
+    const willEraseKey = hadKey && draft.apiKey.trim().length === 0;
+    if (willEraseKey) {
+      const confirmed = await parroConfirm({
+        title: '防误删确认',
+        message: '当前 API Key 为空，保存将清空已存储的密钥。确定要继续清空吗？',
+        confirmText: '确认清空',
+        cancelText: '取消',
+        destructive: true,
+      });
+      if (!confirmed) return;
+    }
+
     setBusy('save');
     setStatus(null);
     try {
       const saved = await saveAiCoachSettings(draft);
       setDraft(saved);
       dirtyRef.current = false;
-      setStatus({ kind: 'ok', text: '配置已保存，查词与陪练立即生效。' });
+      if (saved.apiKey.trim().length > 0) {
+        setApiLocked(true);
+      }
+      setStatus({ kind: 'ok', text: '配置已保存并自动开启防误删锁定，查词与精听立即生效。' });
     } catch (error: unknown) {
       setStatus({ kind: 'error', text: '保存失败：' + errorText(error) });
     } finally {
       setBusy(null);
     }
-  }, [draft]);
+  }, [apiLocked, draft, settings.apiKey]);
 
   const handleTest = useCallback(async () => {
     setBusy('test');
@@ -350,7 +377,7 @@ export function AiCoachSettingsSection({ mode = 'all' }: AiCoachSettingsSectionP
   }, [backflowInput]);
 
   const handleClearCache = useCallback(() => {
-    Alert.alert(
+    parroAlert(
       '清空 AI 词卡缓存？',
       '下次查词会重新请求模型。可以只清词卡，也可以连同每个单词的追问笔记一起清空。',
       [
@@ -425,12 +452,50 @@ export function AiCoachSettingsSection({ mode = 'all' }: AiCoachSettingsSectionP
     <View style={styles.card}>
       {showApiBlock && (
         <>
-          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-            <LineIcon name="cpu" size={18} color={theme.accent} />
-            <Text style={styles.cardTitle}>统一 AI 接口中心（全软件一号通用）</Text>
+          <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, flex: 1 }}>
+              <LineIcon name="cpu" size={18} color={theme.accent} />
+              <Text style={styles.cardTitle}>统一 AI 接口中心（全软件一号通用）</Text>
+            </View>
+            <Pressable
+              accessibilityRole="button"
+              onPress={() => {
+                setApiLocked((v) => !v);
+                setStatus({
+                  kind: 'info',
+                  text: apiLocked
+                    ? '已解锁编辑，修改完成后请点击「保存配置」自动重新锁定。'
+                    : '已锁定防误删保护，输入框与预设均处于只读状态。',
+                });
+              }}
+              style={{
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: 4,
+                paddingHorizontal: 10,
+                paddingVertical: 5,
+                borderRadius: 999,
+                backgroundColor: apiLocked ? theme.semantic.mintGreen.bg : theme.semantic.lemon.bg,
+              }}
+            >
+              <LineIcon
+                name={apiLocked ? 'key' : 'edit-3'}
+                size={12}
+                color={apiLocked ? theme.semantic.mintGreen.fg : theme.semantic.lemon.fg}
+              />
+              <Text
+                style={{
+                  fontSize: 11,
+                  fontWeight: '700',
+                  color: apiLocked ? theme.semantic.mintGreen.fg : theme.semantic.lemon.fg,
+                }}
+              >
+                {apiLocked ? '已防误删锁定 · 解锁' : '编辑中 · 锁定'}
+              </Text>
+            </Pressable>
           </View>
       <Text style={styles.cardDesc}>
-        只需在这里填一次 API Key，全软件所有 AI 功能自动打通：查词解析、AI 妙记、纠音对讲机（语音识别+口语对话）、汉翻英闪卡、Miraa 截图 OCR 与朗读。
+        只需在这里填一次 API Key，全软件所有 AI 功能自动打通：查词解析、AI 妙记、汉翻英闪卡、Miraa 截图 OCR 与云端朗读。
       </Text>
 
       <Text style={styles.label}>服务商预设</Text>
@@ -441,10 +506,15 @@ export function AiCoachSettingsSection({ mode = 'all' }: AiCoachSettingsSectionP
             <Pressable
               key={preset.id}
               accessibilityRole="button"
+              disabled={apiLocked}
               onPress={() => {
                 applyPreset(preset.id);
               }}
-              style={[styles.presetChip, active ? styles.presetChipActive : null]}
+              style={[
+                styles.presetChip,
+                active ? styles.presetChipActive : null,
+                apiLocked ? { opacity: 0.65 } : null,
+              ]}
             >
               <Text style={[styles.presetText, active ? styles.presetTextActive : null]}>
                 {preset.label}
@@ -463,7 +533,8 @@ export function AiCoachSettingsSection({ mode = 'all' }: AiCoachSettingsSectionP
         }}
         placeholder="https://api.deepseek.com/v1"
         placeholderTextColor={theme.textTertiary}
-        style={styles.input}
+        editable={!apiLocked}
+        style={[styles.input, apiLocked ? { opacity: 0.72 } : null]}
         autoCapitalize="none"
         autoCorrect={false}
         keyboardType="url"
@@ -477,7 +548,8 @@ export function AiCoachSettingsSection({ mode = 'all' }: AiCoachSettingsSectionP
         }}
         placeholder="deepseek-chat"
         placeholderTextColor={theme.textTertiary}
-        style={styles.input}
+        editable={!apiLocked}
+        style={[styles.input, apiLocked ? { opacity: 0.72 } : null]}
         autoCapitalize="none"
         autoCorrect={false}
       />
@@ -494,7 +566,8 @@ export function AiCoachSettingsSection({ mode = 'all' }: AiCoachSettingsSectionP
           }}
           placeholder="sk-..."
           placeholderTextColor={theme.textTertiary}
-          style={styles.keyInput}
+          editable={!apiLocked}
+          style={[styles.keyInput, apiLocked ? { opacity: 0.72 } : null]}
           autoCapitalize="none"
           autoCorrect={false}
           secureTextEntry={!showKey}

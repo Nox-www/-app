@@ -57,7 +57,7 @@ import {
   type ThemeMode,
   type ThemeSoftness,
 } from '@core/theme/theme';
-import { Card, Segmented, hapticSelection, usePortal } from '@core/ui';
+import { Card, Segmented, hapticSelection, parroAlert, usePortal } from '@core/ui';
 import { AiCoachSettingsSection } from '@features/ext-ai-coach/AiCoachSettingsSection';
 import { SyncSettingsSection } from '@features/ext-sync-settings/SyncSettingsSection';
 
@@ -345,7 +345,7 @@ export default function ParroSettingsScreen() {
       return;
     }
     if (activeBookSpellings.length === 0) {
-      Alert.alert('暂无可缓存词书', '请先在「词书计划」中选择一本在学词书。');
+      parroAlert('暂无可缓存词书', '请先在「词书计划」中选择一本在学词书。');
       return;
     }
     const signal = { cancelled: false };
@@ -501,10 +501,10 @@ export default function ParroSettingsScreen() {
 
   const handleResetMeanings = () => {
     if (customCount === 0) {
-      Alert.alert('无需还原', '当前没有自定义修改过的释义。');
+      parroAlert('无需还原', '当前没有自定义修改过的释义。');
       return;
     }
-    Alert.alert('一键还原导入释义', `确定清空已自定义的 ${customCount} 条释义吗？`, [
+    parroAlert('一键还原导入释义', `确定清空已自定义的 ${customCount} 条释义吗？`, [
       { text: '取消', style: 'cancel' },
       { text: '确定还原', style: 'destructive', onPress: () => void resetAllCustomMeanings() },
     ]);

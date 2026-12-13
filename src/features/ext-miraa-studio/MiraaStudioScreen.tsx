@@ -137,7 +137,20 @@ export function MiraaStudioScreen() {
   const [pasteTitle, setPasteTitle] = useState('');
   const [pasteBody, setPasteBody] = useState('');
 
-  const { episode } = studio;
+  // 长按素材卡片弹出的统一马卡龙「修改名称 / 删除素材」弹窗状态
+  const [manageTarget, setManageTarget] = useState<EpisodeSummary | null>(null);
+  const [manageTitleDraft, setManageTitleDraft] = useState('');
+
+  // 选择媒体/文档文件后弹出的「命名并选择导入模式」弹窗草稿
+  const [importTitleDraft, setImportTitleDraft] = useState('');
+
+  const { episode, pendingImport } = studio;
+
+  React.useEffect(() => {
+    if (pendingImport) {
+      setImportTitleDraft(pendingImport.defaultTitle);
+    }
+  }, [pendingImport]);
 
   const openPaste = useCallback((purpose: 'import' | 'attach') => {
     setPastePurpose(purpose);
@@ -157,20 +170,11 @@ export function MiraaStudioScreen() {
     else void studio.attachText(body);
   }, [pasteBody, pastePurpose, pasteTitle, studio]);
 
-  const confirmDelete = useCallback(
-    (item: EpisodeSummary) => {
-      hapticSelection();
-      Alert.alert('素材操作', `「${item.title}」`, [
-        { text: '取消', style: 'cancel' },
-        {
-          text: '删除素材',
-          style: 'destructive',
-          onPress: () => studio.removeEpisode(item.id),
-        },
-      ]);
-    },
-    [studio]
-  );
+  const openManageModal = useCallback((item: EpisodeSummary) => {
+    hapticSelection();
+    setManageTarget(item);
+    setManageTitleDraft(item.title);
+  }, []);
 
   // 顶栏右上 [＋] 向左浮层弹出 3 颗独立胶囊：(媒体) (文档) (粘贴)（§5.4）
   const importOptions = useMemo<CapsuleExpandOption[]>(
@@ -353,6 +357,7 @@ export function MiraaStudioScreen() {
                   },
                 ]}
                 onPress={() => void studio.openEpisode(recentEpisode.id)}
+                onLongPress={() => openManageModal(recentEpisode)}
               >
                 <View style={styles.continueLeft}>
                   <Text style={[styles.continueLabel, { color: theme.accent }]}>继续收听</Text>
@@ -392,7 +397,7 @@ export function MiraaStudioScreen() {
                       },
                     ]}
                     onPress={() => void studio.openEpisode(item.id)}
-                    onLongPress={() => confirmDelete(item)}
+                    onLongPress={() => openManageModal(item)}
                   >
                     <View style={[styles.coverBlock, { backgroundColor: tone.bg }]}>
                       <LineIcon name={coverIconFor(item)} size={22} color={tone.fg} />
@@ -423,6 +428,288 @@ export function MiraaStudioScreen() {
         onClose={() => setPasteVisible(false)}
       />
 
+      {/* 长按素材卡片弹出的马卡龙「修改名称 / 删除素材」弹窗 */}
+      <Modal
+        visible={manageTarget !== null}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setManageTarget(null)}
+      >
+        <Pressable style={styles.sheetBackdrop} onPress={() => setManageTarget(null)}>
+          <Pressable
+            onPress={() => undefined}
+            style={[
+              styles.sheetCard,
+              floatingShadow(theme),
+              {
+                backgroundColor: theme.card,
+                borderColor: theme.cardBorder,
+                maxWidth: 360,
+                width: '100%',
+                alignSelf: 'center',
+                borderRadius: radius.xl,
+                marginBottom: 'auto',
+                marginTop: 'auto',
+              },
+            ]}
+          >
+            <View style={styles.sheetHead}>
+              <Text style={[styles.sheetTitle, { color: theme.textPrimary }]}>管理精听素材</Text>
+              <Pressable hitSlop={8} onPress={() => setManageTarget(null)}>
+                <LineIcon name="x" size={19} color={theme.textSecondary} />
+              </Pressable>
+            </View>
+
+            <Text style={{ color: theme.textSecondary, fontSize: 12, marginBottom: 6 }}>
+              修改素材名称
+            </Text>
+            <TextInput
+              value={manageTitleDraft}
+              onChangeText={setManageTitleDraft}
+              placeholder="输入素材名称"
+              placeholderTextColor={theme.textTertiary}
+              style={[
+                styles.input,
+                {
+                  backgroundColor: theme.sunken,
+                  color: theme.textPrimary,
+                  borderColor: theme.cardBorder,
+                },
+              ]}
+            />
+
+            <View style={{ gap: 10, marginTop: 4 }}>
+              <Pressable
+                onPress={() => {
+                  if (!manageTarget) return;
+                  const id = manageTarget.id;
+                  const nextTitle = manageTitleDraft;
+                  setManageTarget(null);
+                  void studio.renameEpisode(id, nextTitle);
+                }}
+                style={({ pressed }) => [
+                  {
+                    height: 42,
+                    borderRadius: radius.pill,
+                    backgroundColor: theme.mint,
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    gap: 6,
+                    opacity: pressed ? 0.85 : 1,
+                  },
+                ]}
+              >
+                <LineIcon name="check" size={16} color={theme.onMint} />
+                <Text style={{ color: theme.onMint, fontSize: 14, fontWeight: '700' }}>
+                  保存名称
+                </Text>
+              </Pressable>
+
+              <Pressable
+                onPress={() => {
+                  if (!manageTarget) return;
+                  const id = manageTarget.id;
+                  setManageTarget(null);
+                  setTimeout(() => studio.removeEpisode(id), 40);
+                }}
+                style={({ pressed }) => [
+                  {
+                    height: 40,
+                    borderRadius: radius.pill,
+                    backgroundColor: theme.semantic.pink.bg,
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    gap: 6,
+                    opacity: pressed ? 0.85 : 1,
+                  },
+                ]}
+              >
+                <LineIcon name="trash-2" size={15} color={theme.semantic.pink.fg} />
+                <Text style={{ color: theme.semantic.pink.fg, fontSize: 13.5, fontWeight: '700' }}>
+                  删除该素材
+                </Text>
+              </Pressable>
+            </View>
+          </Pressable>
+        </Pressable>
+      </Modal>
+
+      {/* 导入媒体 / 文档时弹出的命名与 AI 双语字幕模式选择弹窗 */}
+      <Modal
+        visible={pendingImport !== null}
+        transparent
+        animationType="fade"
+        onRequestClose={studio.cancelPendingImport}
+      >
+        <Pressable style={styles.sheetBackdrop} onPress={studio.cancelPendingImport}>
+          <Pressable
+            onPress={() => undefined}
+            style={[
+              styles.sheetCard,
+              floatingShadow(theme),
+              {
+                backgroundColor: theme.card,
+                borderColor: theme.cardBorder,
+                maxWidth: 372,
+                width: '100%',
+                alignSelf: 'center',
+                borderRadius: radius.xl,
+                marginBottom: 'auto',
+                marginTop: 'auto',
+              },
+            ]}
+          >
+            <View style={styles.sheetHead}>
+              <Text style={[styles.sheetTitle, { color: theme.textPrimary }]}>
+                {pendingImport?.kind === 'media' ? '命名并导入音视频' : '命名并导入文档'}
+              </Text>
+              <Pressable hitSlop={8} onPress={studio.cancelPendingImport}>
+                <LineIcon name="x" size={19} color={theme.textSecondary} />
+              </Pressable>
+            </View>
+
+            <Text
+              style={{ color: theme.textTertiary, fontSize: 11.5, marginBottom: 8 }}
+              numberOfLines={1}
+            >
+              已选文件：{pendingImport?.asset.name ?? ''}
+            </Text>
+
+            <TextInput
+              value={importTitleDraft}
+              onChangeText={setImportTitleDraft}
+              placeholder="输入精听素材标题"
+              placeholderTextColor={theme.textTertiary}
+              style={[
+                styles.input,
+                {
+                  backgroundColor: theme.sunken,
+                  color: theme.textPrimary,
+                  borderColor: theme.cardBorder,
+                },
+              ]}
+            />
+
+            {pendingImport?.kind === 'media' ? (
+              <View style={{ gap: 9, marginTop: 4 }}>
+                <Pressable
+                  onPress={() =>
+                    void studio.confirmPendingImport({
+                      title: importTitleDraft,
+                      subtitleMode: 'ai_vad',
+                    })
+                  }
+                  style={({ pressed }) => [
+                    {
+                      height: 44,
+                      borderRadius: radius.pill,
+                      backgroundColor: theme.mint,
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      gap: 7,
+                      opacity: pressed ? 0.85 : 1,
+                    },
+                  ]}
+                >
+                  <LineIcon name="zap" size={15} color={theme.onMint} />
+                  <Text style={{ color: theme.onMint, fontSize: 13.5, fontWeight: '700' }}>
+                    导入并用 AI 生成双语字幕（推荐）
+                  </Text>
+                </Pressable>
+
+                <Pressable
+                  onPress={() =>
+                    void studio.confirmPendingImport({
+                      title: importTitleDraft,
+                      subtitleMode: 'srt_file',
+                    })
+                  }
+                  style={({ pressed }) => [
+                    {
+                      height: 40,
+                      borderRadius: radius.pill,
+                      backgroundColor: theme.sunken,
+                      borderWidth: StyleSheet.hairlineWidth,
+                      borderColor: theme.cardBorder,
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      gap: 6,
+                      opacity: pressed ? 0.85 : 1,
+                    },
+                  ]}
+                >
+                  <LineIcon name="file-text" size={14} color={theme.accent} />
+                  <Text style={{ color: theme.textPrimary, fontSize: 13, fontWeight: '600' }}>
+                    导入并选择本地 SRT / VTT 字幕
+                  </Text>
+                </Pressable>
+
+                <Pressable
+                  onPress={() =>
+                    void studio.confirmPendingImport({
+                      title: importTitleDraft,
+                      subtitleMode: 'none',
+                    })
+                  }
+                  style={{ alignItems: 'center', paddingVertical: 6 }}
+                >
+                  <Text style={{ color: theme.textSecondary, fontSize: 12.5, fontWeight: '600' }}>
+                    仅导入音视频（稍后再配字幕）
+                  </Text>
+                </Pressable>
+              </View>
+            ) : (
+              <View style={{ flexDirection: 'row', gap: 10, marginTop: 4 }}>
+                <Pressable
+                  onPress={studio.cancelPendingImport}
+                  style={({ pressed }) => [
+                    {
+                      flex: 1,
+                      height: 40,
+                      borderRadius: radius.pill,
+                      backgroundColor: theme.sunken,
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      opacity: pressed ? 0.85 : 1,
+                    },
+                  ]}
+                >
+                  <Text style={{ color: theme.textSecondary, fontSize: 13.5, fontWeight: '600' }}>
+                    取消
+                  </Text>
+                </Pressable>
+                <Pressable
+                  onPress={() =>
+                    void studio.confirmPendingImport({
+                      title: importTitleDraft,
+                    })
+                  }
+                  style={({ pressed }) => [
+                    {
+                      flex: 1.4,
+                      height: 40,
+                      borderRadius: radius.pill,
+                      backgroundColor: theme.mint,
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      opacity: pressed ? 0.85 : 1,
+                    },
+                  ]}
+                >
+                  <Text style={{ color: theme.onMint, fontSize: 13.5, fontWeight: '700' }}>
+                    确认导入
+                  </Text>
+                </Pressable>
+              </View>
+            )}
+          </Pressable>
+        </Pressable>
+      </Modal>
+
       <ImportOverlay message={studio.importing} />
       <ToastBanner message={studio.toast} />
     </SafeAreaView>
@@ -445,7 +732,7 @@ function PasteSheet(props: {
 }) {
   const theme = useAppTheme();
   return (
-    <Modal visible={props.visible} transparent animationType="slide" onRequestClose={props.onClose}>
+    <Modal visible={props.visible} transparent animationType="fade" onRequestClose={props.onClose}>
       <Pressable style={styles.sheetBackdrop} onPress={props.onClose}>
         <Pressable
           style={[

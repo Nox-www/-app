@@ -265,8 +265,6 @@ export default function ParroProfileScreen() {
           const days = new Set<string>();
 
           for (const p of allProgress) {
-            if (p.inVocabNotebook) nb += 1;
-
             let bucket: 'mastered' | 'known' | 'fuzzy' | 'unfamiliar' | null = null;
             if (p.colorTag === 'mastered_green') {
               bucket = 'mastered';
@@ -279,6 +277,8 @@ export default function ParroProfileScreen() {
             } else if (p.totalReviewCount > 0) {
               bucket = 'known';
             }
+
+            if (bucket !== null && bucket !== 'mastered') nb += 1;
 
             if (bucket !== null) {
               globalLearned += 1;
@@ -488,18 +488,19 @@ export default function ParroProfileScreen() {
             </View>
           </View>
 
-          {/* 大目标总进度条（点击可跳转「设置 → 学习」调整大目标词汇量） */}
-          <Pressable
-            style={[styles.goalBarWrap, { borderTopColor: theme.divider }]}
-            onPress={() => {
-              hapticSelection();
-              router.push('/settings');
-            }}
-          >
+          {/* 大目标总进度条（仅点击「XX总目标」文字跳转「设置 → 学习」调整大目标词汇量） */}
+          <View style={[styles.goalBarWrap, { borderTopColor: theme.divider }]}>
             <View style={styles.goalBarHeader}>
-              <Text style={{ color: theme.textPrimary, fontSize: 13, fontWeight: '700' }}>
-                {targetVocabGoal.label}总目标
-              </Text>
+              <Pressable
+                onPress={() => {
+                  hapticSelection();
+                  router.push('/settings');
+                }}
+              >
+                <Text style={{ color: theme.textPrimary, fontSize: 13, fontWeight: '700' }}>
+                  {targetVocabGoal.label}总目标
+                </Text>
+              </Pressable>
               <Text style={{ color: theme.textSecondary, fontSize: 12.5, fontWeight: '600' }}>
                 {totalLearnedCount} / {targetVocabGoal.count}
               </Text>
@@ -518,7 +519,7 @@ export default function ParroProfileScreen() {
                 ]}
               />
             </View>
-          </Pressable>
+          </View>
         </Card>
 
         {/* 2 个马卡龙入口格：[词书计划] / [词本] */}
@@ -565,7 +566,7 @@ export default function ParroProfileScreen() {
             </View>
             <Text style={[styles.entryTitle, { color: theme.textPrimary }]}>词本</Text>
             <Text style={[styles.entrySub, { color: theme.textSecondary }]}>
-              {notebookCount} 生词 · {tomorrowExtraCount} 加餐
+              {notebookCount} 已学 · {tomorrowExtraCount} 加餐
             </Text>
           </Pressable>
         </View>

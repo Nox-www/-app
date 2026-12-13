@@ -8,9 +8,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Release version tag (e.g. V3)'
+        description: 'Release version tag (e.g. v4.0.0)'
         required: true
-        default: 'V3'
+        default: 'v4.0.0'
 
 permissions:
   contents: write
@@ -34,7 +34,7 @@ jobs:
           else
             VERSION_NUM="${{ github.event.inputs.version }}"
             VERSION_NUM="${VERSION_NUM#[vV]}"
-            TAG_NAME="V${VERSION_NUM}"
+            TAG_NAME="v${VERSION_NUM}"
           fi
           echo "tag=${TAG_NAME}" >> "$GITHUB_OUTPUT"
           echo "version=${VERSION_NUM}" >> "$GITHUB_OUTPUT"
@@ -137,15 +137,15 @@ jobs:
           tag_name: ${{ steps.meta.outputs.tag }}
           name: "Parro ${{ steps.meta.outputs.tag }}"
           body: |
-            ## Parro ${{ steps.meta.outputs.tag }} (Android APK)
+            ## Parro ${{ steps.meta.outputs.tag }} (Android Release APK)
 
-            > 像云朵一样轻的学习台 — 全面按 v3.2「冰川奶蓝马卡龙」设计规范重塑
+            > 像云朵一样轻的全离线优先英语学习台 — 极简背词 × 原生抽轨 VAD 双语精听 × 统一 AI 深度解析
 
-            ### V3.05 核心更新
-            - **精听云端播放修复 & AI 查词提速 5~10 倍**：修复 Web/移动端云端 TTS 异步拉取后静默卡顿问题，缩短超时至 12s 并并发预取后 2 句、支持超时无感降级本地极速朗读；自动关闭硅基流动/百炼混合思考模型长思考链（`enable_thinking: false`）并收紧 Token 预算，AI 查词显著提速
-            - **「我的」主页焕新 & 大目标迁入设置**：顶部大卡片升级为「当前词书进度」（含圆环百分比、当前单元、换词书快捷入口、本书四色掌握度分布条及底部总目标条）；移除词本页重复进度条；大目标词汇量选择移至「设置 → 学习」
-            - **首页随机排序 & 词本闪卡/测试闭环**：首页 `[»]` 展开胶囊新增「随机」按钮一键打乱本组单词；词本内「生词」与「熟知词」均新增「闪卡复习」与「拼写/选择测试」入口
-            - **版本自动推送 & 跨版本数据防覆盖**：接入 GitHub Releases 启动自动检测更新弹窗与通知推送（更新前自动触发网盘同步，提供官方直链与国内镜像双通道）；内置词库升级不再覆写用户已自定义的随机序与单元词量；设置页新增 `.parro.json` 全量本地备份导出/无损恢复；工作流支持永久 Release Keystore 签名配置
+            ### v4.0.0 里程碑升级亮点
+            - **App 内音视频全流程 AI 双语字幕生成**：内置 Android 原生硬件解码抽轨模块（`MediaExtractor + MediaCodec` 直出 16kHz 单声道 WAV）+ 本地 20ms RMS 自适应声学 VAD 切片 + 3 路并发 ASR 转录与 LLM 双语翻译，导入无字幕视频/音频即可在软件内直接生成词级同步双语字幕；支持导入时自定义命名与长按素材重命名
+            - **科学词汇分类重构（消除生词/熟词重叠）**：确立「熟知词」与「已学单词（按不熟度阶梯动态衡量陌生度，支持不熟度↓ 与 A→Z 双排序）」严格互斥模型，标熟自动清零不熟度；单词收藏独立归入书签式「我的收藏」
+            - **拼写与选择测验全闭环升级**：拼写测验实现原位逐音节红字/漏字下划线比对、原行直接重拼、右下角「检查 ✓ / 下一个 ›」单键智能合并与每检必播发音；选择测验补齐英选汉/汉选英/听音选义即时绿 `✓` 红 `✕` 判分、干扰项真实词义点查与长按就地查词卡；全题型支持每轮错词随机循环重测直至全部答对
+            - **多设备协同、防误删保护与全局视觉统一**：WebDAV 同步新增 `devices.json` 多设备身份注册表（支持自定义昵称与设备名）；AI 接口与网盘配置新增防误删锁定开关；全站弹窗 100% 升级为 `ParroDialog` 马卡龙圆角弹窗，彻底告别原生割裂弹窗；保留 `com.personal.tanmiraa` 包名原位覆盖安装零数据丢失
           files: ${{ steps.meta.outputs.apk_name }}
           make_latest: true
         env:

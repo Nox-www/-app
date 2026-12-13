@@ -118,7 +118,9 @@ export default function MainWordListScreen() {
   const [displayMode, setDisplayMode] = useState<RowDisplayMode>('mask_zh');
   const [revealedIds, setRevealedIds] = useState<Record<string, boolean>>({});
   const [checkedUnitIds, setCheckedUnitIds] = useState<Record<string, boolean>>({});
-  const [bottomExpandOpen, setBottomExpandOpen] = useState(false);
+  const [unitExpandOpen, setUnitExpandOpen] = useState(false);
+  const [toolExpandOpen, setToolExpandOpen] = useState(false);
+  const bottomExpandOpen = unitExpandOpen || toolExpandOpen;
   const [toastText, setToastText] = useState<string | null>(null);
 
   const activeSwipeRef = useRef<{ wordId: string; close: () => void } | null>(null);
@@ -548,6 +550,10 @@ export default function MainWordListScreen() {
             params: {
               mode: 'zh_to_en_flashcard',
               listId: activeUnit?.list?.id ?? '',
+              wordIds:
+                !activeUnit?.list?.id && activeUnit?.wordIds?.length
+                  ? activeUnit.wordIds.join(',')
+                  : '',
               unitLabel: activeUnit?.shortLabel ?? 'List 1',
             },
           }),
@@ -561,6 +567,10 @@ export default function MainWordListScreen() {
             pathname: '/study/quiz',
             params: {
               listId: activeUnit?.list?.id ?? '',
+              wordIds:
+                !activeUnit?.list?.id && activeUnit?.wordIds?.length
+                  ? activeUnit.wordIds.join(',')
+                  : '',
             },
           }),
       },
@@ -772,7 +782,7 @@ export default function MainWordListScreen() {
             direction="right"
             capsuleHeight={36}
             options={todayUnitOptions}
-            onOpenChange={setBottomExpandOpen}
+            onOpenChange={setUnitExpandOpen}
             renderTrigger={({ open, toggle }) => (
               <Pressable
                 hitSlop={4}
@@ -799,12 +809,16 @@ export default function MainWordListScreen() {
             )}
           />
 
-          <CapsuleExpand
-            direction="right"
-            capsuleHeight={36}
-            options={toolActionOptions}
-            onOpenChange={setBottomExpandOpen}
-            renderTrigger={({ open, toggle }) => (
+          <View
+            pointerEvents={unitExpandOpen ? 'none' : 'auto'}
+            style={{ opacity: unitExpandOpen ? 0 : 1 }}
+          >
+            <CapsuleExpand
+              direction="right"
+              capsuleHeight={36}
+              options={toolActionOptions}
+              onOpenChange={setToolExpandOpen}
+              renderTrigger={({ open, toggle }) => (
               <Pressable
                 hitSlop={4}
                 onPress={toggle}
@@ -824,7 +838,8 @@ export default function MainWordListScreen() {
                 />
               </Pressable>
             )}
-          />
+            />
+          </View>
         </View>
 
         <View

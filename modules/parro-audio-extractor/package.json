@@ -1,0 +1,7 @@
+{
+  "name": "parro-audio-extractor",
+  "version": "1.0.0",
+  "description": "Hardware MediaExtractor + MediaCodec 16kHz Mono WAV extractor for Parro Miraa Studio",
+  "main": "index.ts",
+  "types": "index.ts"
+}

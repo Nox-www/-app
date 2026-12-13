@@ -308,7 +308,10 @@ export function compareSpelling(answer: string, input: string): SpellingComparis
   );
 
   return {
-    isCorrect: normalizedAnswer.length > 0 && normalizedAnswer === normalizedInput,
+    isCorrect:
+      normalizedAnswer.length > 0 &&
+      (normalizedAnswer === normalizedInput ||
+        normalizedAnswer.replace(/-/g, ' ') === normalizedInput.replace(/-/g, ' ')),
     letterMarks,
   };
 }

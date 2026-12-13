@@ -608,6 +608,29 @@ export function MiraaReaderScreen({ studio, onAttachText }: MiraaReaderScreenPro
         />
       </View>
 
+      {/* 有本地音视频且正在进行本地 VAD 抽轨 + 流式并发生成双语字幕时：实时流式进度横幅 */}
+      {episode.localUriOrUrl.length > 0 && studio.generatingSubtitles !== null && (
+        <View style={styles.trackSyncBannerWrap}>
+          <View
+            style={[
+              styles.trackSyncBanner,
+              {
+                backgroundColor: theme.accentSoft,
+                borderColor: theme.cardBorder,
+              },
+            ]}
+          >
+            <ActivityIndicator size="small" color={theme.accent} />
+            <Text
+              style={{ color: theme.accent, fontSize: 12, fontWeight: '600', flex: 1 }}
+              numberOfLines={1}
+            >
+              {studio.generatingSubtitles}
+            </Text>
+          </View>
+        </View>
+      )}
+
       {/* 无自带音视频文件时：一键生成永久本地音轨并校准词级同步条 */}
       {episode.localUriOrUrl.length === 0 && totalCues > 0 && prefs.ai.remoteTtsEnabled && (
         <View style={styles.trackSyncBannerWrap}>
@@ -684,9 +707,27 @@ export function MiraaReaderScreen({ studio, onAttachText }: MiraaReaderScreenPro
       {totalCues === 0 ? (
         <View style={styles.emptyBox}>
           <Text style={{ color: theme.textSecondary, fontSize: 14, textAlign: 'center', lineHeight: 22 }}>
-            当前音视频尚未挂载字幕或正文，粘贴后即可开启逐句精听与点词即查。
+            {studio.generatingSubtitles !== null
+              ? `${studio.generatingSubtitles}\n前几句识别完成后将即刻刷出，可边播边看双语字幕…`
+              : episode.localUriOrUrl.length > 0
+                ? '当前音视频尚未生成双语字幕，可由 AI 自动提取本地音轨并按真实声学停顿生成双语字幕。'
+                : '当前尚未挂载字幕或正文，粘贴后即可开启逐句精听与点词即查。'}
           </Text>
-          <Button label="粘贴正文 / SRT 字幕" icon="edit-3" onPress={onAttachText} style={{ marginTop: 16 }} />
+          {episode.localUriOrUrl.length > 0 && studio.generatingSubtitles === null && (
+            <Button
+              label="AI 自动生成双语字幕（本地 VAD 精准对齐）"
+              icon="zap"
+              onPress={() => void studio.generateAiSubtitlesForEpisode()}
+              style={{ marginTop: 16 }}
+            />
+          )}
+          <Button
+            label="粘贴正文 / SRT 字幕"
+            icon="edit-3"
+            variant={episode.localUriOrUrl.length > 0 ? 'secondary' : 'primary'}
+            onPress={onAttachText}
+            style={{ marginTop: 12 }}
+          />
         </View>
       ) : (
         <ScrollView

@@ -29,7 +29,7 @@ import {
   type AppTheme,
   type FontScaleMode,
 } from '@core/theme/theme';
-import { hapticSelection, hapticSuccess, hapticWarning } from '@core/ui';
+import { hapticSelection, hapticSuccess, hapticWarning, parroAlert } from '@core/ui';
 import { formatConciseMeaningLine } from '@core/utils/conciseMeaning';
 
 export type RowDisplayMode = 'show_all' | 'mask_zh' | 'mask_en';
@@ -103,10 +103,10 @@ export const TantanWordRow = React.memo(function TantanWordRow({
   const crossedThirdRef = useRef(false);
   const dismissingRef = useRef(false);
 
-  // 三个按钮宽度按卡片宽度自适应（手机端约占卡片 49.5%，大屏上限 92px/键，保证不同设备比例一致）
-  const actionBtnWidth = Math.round(Math.min(92, Math.max(58, rowWidth * 0.165)));
-  const rightActionsWidth = actionBtnWidth * 3;
-  const editRightEdge = actionBtnWidth * 2;
+  // 两个按钮宽度按卡片宽度自适应（标记-1 | 编辑），保证不同设备比例一致
+  const actionBtnWidth = Math.round(Math.min(92, Math.max(64, rowWidth * 0.185)));
+  const rightActionsWidth = actionBtnWidth * 2;
+  const editRightEdge = Math.round(actionBtnWidth * 1.15);
   const rightMetricsRef = useRef({ actionsW: rightActionsWidth, editEnd: editRightEdge });
   rightMetricsRef.current = { actionsW: rightActionsWidth, editEnd: editRightEdge };
 
@@ -187,15 +187,7 @@ export const TantanWordRow = React.memo(function TantanWordRow({
   const triggerMasterSlideOut = useCallback(() => {
     if (dismissingRef.current) return;
     const msg = `是否确定移除「${word.spelling}」？移除后其他词本计划均不出现。`;
-    if (Platform.OS === 'web' && typeof window !== 'undefined') {
-      if (window.confirm(msg)) {
-        executeMasterSlideOut();
-      } else {
-        closeSwipe();
-      }
-      return;
-    }
-    Alert.alert('确认移除单词', msg, [
+    parroAlert('确认移除单词', msg, [
       {
         text: '取消',
         style: 'cancel',
@@ -411,16 +403,6 @@ export const TantanWordRow = React.memo(function TantanWordRow({
               <LineIcon name="edit-3" size={16} color="#FFFFFF" />
               <Text style={styles.classicLabel}>编辑</Text>
             </Pressable>
-            <Pressable
-              style={[styles.classicBtn, { width: actionBtnWidth, backgroundColor: theme.swipeStar }]}
-              onPress={() => {
-                closeSwipe();
-                onToggleNotebook(word);
-              }}
-            >
-              <LineIcon name="star" size={16} filled={inNotebook} color="#FFFFFF" />
-              <Text style={styles.classicLabel}>{inNotebook ? '已生词' : '生词'}</Text>
-            </Pressable>
           </View>
         </View>
       )}
@@ -560,9 +542,6 @@ export const TantanWordRow = React.memo(function TantanWordRow({
                   >
                     {word.spelling}
                   </Text>
-                  {inNotebook ? (
-                    <LineIcon name="star" size={12} filled color={theme.semantic.lemon.fg} />
-                  ) : null}
                 </View>
                 {phoneticDisplay ? (
                   <Text

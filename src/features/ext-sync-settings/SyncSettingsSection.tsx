@@ -9,9 +9,11 @@
  *   3. 离线互传：导出 / 导入 .tansync（OPPO 互传 · 蓝牙 · 微信文件传输助手）
  */
 
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
+  Alert,
+  Platform,
   Pressable,
   StyleSheet,
   Switch,
@@ -19,6 +21,9 @@ import {
   TextInput,
   View,
 } from 'react-native';
+
+import { LineIcon } from '@core/components/LineIcon';
+import { parroAlert, parroConfirm } from '@core/ui';
 
 import { useAppTheme } from '@core/state/appStore';
 import { fontSize, radius, spacing, type AppTheme } from '@core/theme/theme';
@@ -89,13 +94,65 @@ export function SyncSettingsSection() {
 
   const [presetId, setPresetId] = useState<WebDavPresetId>(DEFAULT_PRESET_ID);
   const [passwordVisible, setPasswordVisible] = useState(false);
+  const [syncLocked, setSyncLocked] = useState<boolean>(
+    () => saved.baseUrl.trim().length > 0 || saved.password.trim().length > 0
+  );
+  const hasInitSyncLockRef = useRef(false);
 
   useEffect(() => {
     void hydrate();
   }, [hydrate]);
 
+  useEffect(() => {
+    if (!ready || hasInitSyncLockRef.current) return;
+    hasInitSyncLockRef.current = true;
+    setSyncLocked(saved.baseUrl.trim().length > 0 || saved.password.trim().length > 0);
+  }, [ready, saved.baseUrl, saved.password]);
+
   const preset = findPreset(presetId);
   const disabled = busy !== 'idle';
+  const inputLocked = disabled || syncLocked;
+
+  const confirmDestructive = useCallback(async (title: string, msg: string): Promise<boolean> => {
+    return parroConfirm({
+      title,
+      message: msg,
+      confirmText: '确认继续',
+      cancelText: '取消',
+      destructive: true,
+    });
+  }, []);
+
+  const handleSafeSave = useCallback(async () => {
+    if (syncLocked) return;
+    const hadCreds = saved.baseUrl.trim().length > 0 || saved.password.trim().length > 0;
+    const willEraseCreds =
+      hadCreds && (draft.baseUrl.trim().length === 0 || draft.password.trim().length === 0);
+    if (willEraseCreds) {
+      const ok = await confirmDestructive(
+        '防误删确认',
+        '当前网盘地址或应用密码为空，保存将会清空已存配置。确定要继续吗？'
+      );
+      if (!ok) return;
+    }
+    await save();
+    if (draft.baseUrl.trim().length > 0 || draft.password.trim().length > 0) {
+      setSyncLocked(true);
+    }
+  }, [confirmDestructive, draft.baseUrl, draft.password, save, saved.baseUrl, saved.password, syncLocked]);
+
+  const handleSafeResetCursor = useCallback(async () => {
+    if (syncLocked) {
+      parroAlert('已锁定防误删', '网盘配置当前已锁定防误删，如需重置同步游标请先点击右上角「解锁」。');
+      return;
+    }
+    const ok = await confirmDestructive(
+      '确认重置同步游标？',
+      '重置后将重新从云盘拉取全部历史增量包并按时间戳合并，确定继续吗？'
+    );
+    if (!ok) return;
+    await resetCursor();
+  }, [confirmDestructive, resetCursor, syncLocked]);
 
   const applyPreset = useCallback(
     (target: WebDavPreset) => {
@@ -111,13 +168,43 @@ export function SyncSettingsSection() {
     <View style={styles.card}>
       <View style={styles.headerRow}>
         <View style={styles.headerText}>
-          <Text style={styles.cardTitle}>🔄 双机同步 · WebDAV</Text>
+          <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+            <Text style={styles.cardTitle}>双机同步 · WebDAV</Text>
+            <Pressable
+              onPress={() => setSyncLocked((v) => !v)}
+              style={{
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: 4,
+                paddingHorizontal: 10,
+                paddingVertical: 4,
+                borderRadius: 999,
+                backgroundColor: syncLocked ? theme.semantic.mintGreen.bg : theme.semantic.lemon.bg,
+              }}
+            >
+              <LineIcon
+                name={syncLocked ? 'key' : 'edit-3'}
+                size={12}
+                color={syncLocked ? theme.semantic.mintGreen.fg : theme.semantic.lemon.fg}
+              />
+              <Text
+                style={{
+                  fontSize: 11,
+                  fontWeight: '700',
+                  color: syncLocked ? theme.semantic.mintGreen.fg : theme.semantic.lemon.fg,
+                }}
+              >
+                {syncLocked ? '已防误删锁定 · 解锁' : '编辑中 · 锁定'}
+              </Text>
+            </Pressable>
+          </View>
           <Text style={styles.cardDesc}>
-            两台安卓共用一个云盘目录，按每条记录的更新时间「最后写入优先」合并，进度一条不丢。
+            多台设备共用一个云盘目录，按每条记录的更新时间「最后写入优先」合并，进度一条不丢。
           </Text>
         </View>
         <Switch
           value={draft.enabled}
+          disabled={syncLocked}
           onValueChange={(value) => {
             patchDraft({ enabled: value });
           }}
@@ -132,7 +219,7 @@ export function SyncSettingsSection() {
           return (
             <Pressable
               key={item.id}
-              disabled={disabled}
+              disabled={inputLocked}
               onPress={() => {
                 applyPreset(item);
               }}
@@ -141,6 +228,7 @@ export function SyncSettingsSection() {
                 active
                   ? { backgroundColor: theme.accentSoft, borderColor: theme.accent }
                   : { backgroundColor: theme.sunken, borderColor: 'transparent' },
+                syncLocked ? { opacity: 0.65 } : null,
               ]}
             >
               <Text
@@ -161,12 +249,12 @@ export function SyncSettingsSection() {
         }}
         placeholder="https://dav.jianguoyun.com/dav/"
         placeholderTextColor={theme.textTertiary}
-        editable={!disabled}
+        editable={!inputLocked}
         autoCapitalize="none"
         autoCorrect={false}
         spellCheck={false}
         keyboardType="url"
-        style={styles.input}
+        style={[styles.input, syncLocked ? { opacity: 0.72 } : null]}
       />
 
       <Text style={styles.fieldLabel}>账号</Text>
@@ -177,11 +265,11 @@ export function SyncSettingsSection() {
         }}
         placeholder={preset.accountPlaceholder}
         placeholderTextColor={theme.textTertiary}
-        editable={!disabled}
+        editable={!inputLocked}
         autoCapitalize="none"
         autoCorrect={false}
         spellCheck={false}
-        style={styles.input}
+        style={[styles.input, syncLocked ? { opacity: 0.72 } : null]}
       />
 
       <Text style={styles.fieldLabel}>应用密码</Text>
@@ -193,12 +281,12 @@ export function SyncSettingsSection() {
           }}
           placeholder="坚果云请填「应用密码」，不是登录密码"
           placeholderTextColor={theme.textTertiary}
-          editable={!disabled}
+          editable={!inputLocked}
           autoCapitalize="none"
           autoCorrect={false}
           spellCheck={false}
           secureTextEntry={!passwordVisible}
-          style={[styles.input, styles.passwordInput]}
+          style={[styles.input, styles.passwordInput, syncLocked ? { opacity: 0.72 } : null]}
         />
         <Pressable
           onPress={() => {
@@ -220,11 +308,11 @@ export function SyncSettingsSection() {
         }}
         placeholder="TanMiraaSync"
         placeholderTextColor={theme.textTertiary}
-        editable={!disabled}
+        editable={!inputLocked}
         autoCapitalize="none"
         autoCorrect={false}
         spellCheck={false}
-        style={styles.input}
+        style={[styles.input, syncLocked ? { opacity: 0.72 } : null]}
       />
 
       <Text style={styles.hintText}>{preset.hint}</Text>
@@ -264,16 +352,18 @@ export function SyncSettingsSection() {
       <View style={styles.buttonRow}>
         <Pressable
           onPress={() => {
-            void save();
+            void handleSafeSave();
           }}
-          disabled={disabled}
+          disabled={inputLocked}
           style={[
             styles.button,
             styles.outlineButton,
-            disabled ? styles.buttonDisabled : null,
+            inputLocked ? styles.buttonDisabled : null,
           ]}
         >
-          <Text style={styles.outlineButtonText}>保存设置</Text>
+          <Text style={styles.outlineButtonText}>
+            {syncLocked ? '已锁定（点上方解锁）' : '保存设置'}
+          </Text>
         </Pressable>
         <Pressable
           onPress={() => {
@@ -389,7 +479,7 @@ export function SyncSettingsSection() {
 
       <Pressable
         onPress={() => {
-          void resetCursor();
+          void handleSafeResetCursor();
         }}
         disabled={disabled}
       >

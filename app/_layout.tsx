@@ -16,7 +16,7 @@ import { SafeAreaProvider } from 'react-native-safe-area-context';
 
 import { useAppStore, useAppTheme } from '@core/state/appStore';
 import { fontSize, radius, spacing } from '@core/theme/theme';
-import { PortalProvider, UnifiedWordSheetHost } from '@core/ui';
+import { ParroDialogHost, PortalProvider, UnifiedWordSheetHost } from '@core/ui';
 import { UpdateModal } from '@core/update/UpdateModal';
 import { useAppUpdateStore } from '@core/update/UpdateService';
 
@@ -68,6 +68,7 @@ export default function RootLayout() {
               </Stack>
               <UnifiedWordSheetHost />
               <UpdateModal />
+              <ParroDialogHost />
             </>
           ) : (
             <View style={[styles.splash, { backgroundColor: theme.bg }]}>

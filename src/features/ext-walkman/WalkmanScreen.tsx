@@ -263,7 +263,7 @@ export function WalkmanScreen() {
       </View>
 
       {/* 定时关闭弹窗 */}
-      <Modal visible={timerModalOpen} transparent animationType="slide" onRequestClose={() => setTimerModalOpen(false)}>
+      <Modal visible={timerModalOpen} transparent animationType="fade" onRequestClose={() => setTimerModalOpen(false)}>
         <Pressable style={styles.sheetOverlay} onPress={() => setTimerModalOpen(false)}>
           <Pressable style={[styles.sheetCard, { backgroundColor: theme.card }]} onPress={() => undefined}>
             <Text style={[styles.sheetTitle, { color: theme.textPrimary }]}>定时关闭</Text>
@@ -291,7 +291,7 @@ export function WalkmanScreen() {
       </Modal>
 
       {/* 参数设置弹窗 */}
-      <Modal visible={settingsModalOpen} transparent animationType="slide" onRequestClose={() => setSettingsModalOpen(false)}>
+      <Modal visible={settingsModalOpen} transparent animationType="fade" onRequestClose={() => setSettingsModalOpen(false)}>
         <Pressable style={styles.sheetOverlay} onPress={() => setSettingsModalOpen(false)}>
           <Pressable style={[styles.sheetCard, { backgroundColor: theme.card }]} onPress={() => undefined}>
             <Text style={[styles.sheetTitle, { color: theme.textPrimary }]}>听读参数</Text>
@@ -346,7 +346,7 @@ export function WalkmanScreen() {
       </Modal>
 
       {/* 播放列表弹窗 */}
-      <Modal visible={listModalOpen} transparent animationType="slide" onRequestClose={() => setListModalOpen(false)}>
+      <Modal visible={listModalOpen} transparent animationType="fade" onRequestClose={() => setListModalOpen(false)}>
         <Pressable style={styles.sheetOverlay} onPress={() => setListModalOpen(false)}>
           <Pressable style={[styles.listSheet, { backgroundColor: theme.card }]} onPress={() => undefined}>
             <Text style={[styles.sheetTitle, { color: theme.textPrimary }]}>

@@ -6,9 +6,9 @@
  *   - 顶栏居中放置 1 个紧凑 `(拼写 | 选择)` 分段胶囊切换题型
  */
 
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Pressable, StyleSheet, View } from 'react-native';
-import { useRouter } from 'expo-router';
+import { useLocalSearchParams, useRouter } from 'expo-router';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
 import { LineIcon } from '@core/components/LineIcon';
@@ -19,7 +19,16 @@ import { ChoiceQuizScreen, SpellingDictationScreen } from '@features/ext-quiz-sp
 export default function MergedQuizScreen() {
   const theme = useAppTheme();
   const router = useRouter();
-  const [kind, setKind] = useState<'spelling' | 'choice'>('spelling');
+  const params = useLocalSearchParams<{ tab?: string }>();
+  const [kind, setKind] = useState<'spelling' | 'choice'>(
+    params.tab === 'choice' ? 'choice' : 'spelling'
+  );
+
+  useEffect(() => {
+    if (params.tab === 'choice' || params.tab === 'spelling') {
+      setKind(params.tab);
+    }
+  }, [params.tab]);
 
   return (
     <SafeAreaView style={[styles.safe, { backgroundColor: theme.bg }]} edges={['top', 'bottom']}>

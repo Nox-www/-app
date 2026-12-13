@@ -2023,7 +2023,17 @@ export function createDefaultProgress(
 export async function upsertWordProgress(progress: WordStudyProgress): Promise<WordStudyProgress> {
   const deviceId = progress.deviceId.trim().length > 0 ? progress.deviceId : await getDeviceId();
   const stamp = nowMs();
-  const record: WordStudyProgress = { ...progress, deviceId, updatedAt: stamp };
+  // 方案 A 互斥规则：一旦单词被归为熟知词（mastered_green），自动清零不熟度并移出旧生词标记
+  const normalized: WordStudyProgress =
+    progress.colorTag === 'mastered_green'
+      ? {
+          ...progress,
+          unfamiliarCount: 0,
+          inVocabNotebook: false,
+          nextReviewDate: null,
+        }
+      : progress;
+  const record: WordStudyProgress = { ...normalized, deviceId, updatedAt: stamp };
   await withExclusiveTransaction<void>(async (txn) => {
     await writeProgressRow(txn, record);
     await appendSyncOp(txn, {

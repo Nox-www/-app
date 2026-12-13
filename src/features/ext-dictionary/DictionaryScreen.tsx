@@ -40,6 +40,7 @@ import {
 import { useAppStore, useAppTheme } from '@core/state/appStore';
 import { useUserContentStore } from '@core/state/userContentStore';
 import { radius, spacing } from '@core/theme/theme';
+import { parroAlert } from '@core/ui';
 import { formatConciseMeaningLine } from '@core/utils/conciseMeaning';
 import {
   UniversalAiWordCard,
@@ -457,7 +458,7 @@ export function DictionaryScreen() {
     if (!entry) return;
     await addExtraWordForDate(entry.word, tomorrowKey(), 'manual');
     await refreshTomorrowExtraCount();
-    Alert.alert('已加入明日额外单词', `“${entry.word}” 已同步至「我的内容 → 明日额外单词」`);
+    parroAlert('已加入明日额外单词', `“${entry.word}” 已同步至「我的内容 → 明日额外单词」`);
   };
 
   const handleCollectSnippet = async (
@@ -475,7 +476,7 @@ export function DictionaryScreen() {
       content,
       translation,
     });
-    Alert.alert('已收藏', '已收入「我的内容 → 我的收藏」');
+    parroAlert('已收藏', '已收入「我的内容 → 我的收藏」');
   };
 
   const handleSaveCustomMnemonic = async () => {

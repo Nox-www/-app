@@ -7,7 +7,7 @@
  *   - 底栏：左 ( 不熟悉度数字  - ) | 正中圆形音频播放键（按一下播发音） | 右 ✓ 校验提交
  */
 
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   KeyboardAvoidingView,
@@ -22,6 +22,7 @@ import {
 import { useLocalSearchParams, useRouter } from 'expo-router';
 
 import { audioService } from '@core/audio/AudioService';
+import { LineIcon } from '@core/components/LineIcon';
 import type { Word, WordStudyProgress } from '@core/contracts/types';
 import {
   adjustWordUnfamiliarCount,
@@ -31,18 +32,25 @@ import {
 } from '@core/database/repositories';
 import { addDaysToDateKey, todayDateKey } from '@core/scheduler/EbbinghausScheduler';
 import { useAppStore, useAppTheme } from '@core/state/appStore';
+import { useUserContentStore } from '@core/state/userContentStore';
 import { getUnfamiliarStripColors, radius, spacing } from '@core/theme/theme';
+import { hapticSelection, parroAlert } from '@core/ui';
+import { formatConciseMeaningLine } from '@core/utils/conciseMeaning';
 
 import { LetterKeyboard } from './LetterKeyboard';
-import { loadQuizData } from './quizData';
+import { loadQuizData, shuffleCopy } from './quizData';
 import { useQuizPrefsStore } from './quizPrefs';
 import { commitSpellingResult, finishQuizSession, recordSpellingError } from './progressOps';
-import { compareSpelling, normalizeSpellingInput } from './spellingUtils';
+import {
+  compareSpelling,
+  normalizeSpellingInput,
+  resolveSyllables,
+} from './spellingUtils';
 
 export function SpellingDictationScreen() {
   const theme = useAppTheme();
   const router = useRouter();
-  const params = useLocalSearchParams<{ listId?: string; source?: string }>();
+  const params = useLocalSearchParams<{ listId?: string; source?: string; wordIds?: string }>();
   const settings = useAppStore((s) => s.settings);
   const planRevision = useAppStore((s) => s.planRevision);
   const accent = settings.accent;
@@ -57,39 +65,83 @@ export function SpellingDictationScreen() {
   const [loading, setLoading] = useState(true);
 
   const [input, setInput] = useState('');
+  const [lastCheckedInput, setLastCheckedInput] = useState('');
   const [verdict, setVerdict] = useState<'idle' | 'correct' | 'wrong'>('idle');
   const [hadErrorOnWord, setHadErrorOnWord] = useState(false);
+  const [roundNumber, setRoundNumber] = useState(1);
   const [settingsOpen, setSettingsOpen] = useState(false);
 
+  const favorites = useUserContentStore((s) => s.favorites);
+  const addFavorite = useUserContentStore((s) => s.addFavorite);
+  const removeFavorite = useUserContentStore((s) => s.removeFavorite);
+
+  // 每轮错词集合 + 本轮已扣过不熟度的词集合（确保单轮测验内同一词最多只累计 1 次不熟悉度）
+  const penalizedInRoundRef = useRef<Set<string>>(new Set());
+  const roundWrongWordsRef = useRef<Word[]>([]);
+  const advanceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const inputRef = useRef<React.ComponentRef<typeof TextInput> | null>(null);
+
+  const clearAdvanceTimer = useCallback(() => {
+    if (advanceTimerRef.current !== null) {
+      clearTimeout(advanceTimerRef.current);
+      advanceTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      clearAdvanceTimer();
+    };
+  }, [clearAdvanceTimer]);
 
   useEffect(() => {
     void hydratePrefs();
     let alive = true;
     (async () => {
       setLoading(true);
+      penalizedInRoundRef.current.clear();
+      roundWrongWordsRef.current = [];
+      setRoundNumber(1);
+      setIndex(0);
+      setInput('');
+      setLastCheckedInput('');
+      setVerdict('idle');
+      setHadErrorOnWord(false);
       try {
+        const customIds =
+          typeof params.wordIds === 'string' && params.wordIds.trim().length > 0
+            ? params.wordIds
+                .split(',')
+                .map((s) => s.trim())
+                .filter((s) => s.length > 0)
+            : null;
         const resolvedSource =
-          params.source === 'notebook' || params.source === 'mastered'
-            ? params.source
-            : params.listId
-              ? 'list'
-              : 'today';
+          customIds && customIds.length > 0
+            ? 'custom'
+            : params.source === 'notebook' ||
+                params.source === 'mastered' ||
+                params.source === 'learned'
+              ? params.source
+              : params.listId
+                ? 'list'
+                : 'today';
         const res = await loadQuizData(
           {
             source: resolvedSource,
             listId: params.listId || null,
+            wordIds: customIds,
             limit: null,
           },
           {
             dateKey: todayDateKey(),
             bookId: settings.activeBookId,
             dailyNewListQuota: settings.dailyNewListQuota,
-            shuffle: resolvedSource === 'notebook' || resolvedSource === 'mastered',
+            // 强制每次测验随机打乱顺序，同一单元每次均不一样
+            shuffle: true,
           }
         );
         if (!alive) return;
-        const loadedWords = res.items.map((item) => item.word);
+        const loadedWords = shuffleCopy(res.items.map((item) => item.word));
         setWords(loadedWords);
         const prog = await listProgressByWordIds(loadedWords.map((w) => w.id));
         if (alive) setProgressMap(prog);
@@ -99,29 +151,50 @@ export function SpellingDictationScreen() {
     })();
     return () => {
       alive = false;
+      clearAdvanceTimer();
     };
-  }, [hydratePrefs, params.listId, params.source, planRevision, settings.activeBookId, settings.dailyNewListQuota]);
+  }, [
+    clearAdvanceTimer,
+    hydratePrefs,
+    params.listId,
+    params.source,
+    params.wordIds,
+    planRevision,
+    settings.activeBookId,
+    settings.dailyNewListQuota,
+  ]);
 
   const currentWord = words[index] ?? null;
   const currentProgress = currentWord ? progressMap[currentWord.id] : undefined;
   const unfamiliarCount = currentProgress?.unfamiliarCount ?? 0;
   const isMastered = currentProgress?.colorTag === 'mastered_green';
-  const inNotebook = currentProgress?.inVocabNotebook === true;
   const stripColors = getUnfamiliarStripColors(unfamiliarCount, theme.mode);
 
-  useEffect(() => {
-    if (currentWord) {
-      void audioService.speakWord(currentWord.spelling, accent);
-    }
-  }, [currentWord, accent]);
+  const savedWordFav = useMemo(
+    () =>
+      currentWord
+        ? favorites.find((f) => f.wordId === currentWord.id && f.title === '收藏单词') ?? null
+        : null,
+    [currentWord, favorites]
+  );
+  const isBookmarked = savedWordFav !== null;
 
+  const currentSyllables = useMemo(() => {
+    if (!currentWord) return [] as string[];
+    const syl = resolveSyllables(currentWord);
+    return syl.length > 0 ? syl : [currentWord.spelling];
+  }, [currentWord]);
+
+  // 首次拼写时不自动播放音频，仅在用户主动点击下方音频提示按钮时才播放
   const playCurrentAudio = useCallback(() => {
     if (!currentWord) return;
+    hapticSelection();
     void audioService.speakWord(currentWord.spelling, accent);
   }, [accent, currentWord]);
 
   const handleDecrementUnfamiliar = useCallback(() => {
     if (!currentWord) return;
+    hapticSelection();
     void adjustWordUnfamiliarCount(currentWord.id, -1).then((updated) => {
       setProgressMap((prev) => ({ ...prev, [currentWord.id]: updated }));
     });
@@ -129,6 +202,7 @@ export function SpellingDictationScreen() {
 
   const handleToggleMastered = useCallback(() => {
     if (!currentWord) return;
+    hapticSelection();
     void getOrCreateWordProgress(currentWord.id).then(async (curr) => {
       const becomingMastered = curr.colorTag !== 'mastered_green';
       const next = await upsertWordProgress({
@@ -140,80 +214,243 @@ export function SpellingDictationScreen() {
     });
   }, [currentWord]);
 
-  const handleToggleNotebook = useCallback(() => {
+  const handleToggleBookmark = useCallback(() => {
     if (!currentWord) return;
-    void getOrCreateWordProgress(currentWord.id).then(async (curr) => {
-      const next = await upsertWordProgress({
-        ...curr,
-        inVocabNotebook: !curr.inVocabNotebook,
-      });
-      setProgressMap((prev) => ({ ...prev, [currentWord.id]: next }));
+    hapticSelection();
+    if (savedWordFav) {
+      void removeFavorite(savedWordFav.id);
+      return;
+    }
+    const meaningSummary = formatConciseMeaningLine(currentWord.meanings);
+    void addFavorite({
+      wordId: currentWord.id,
+      spelling: currentWord.spelling,
+      kind: 'ai_note',
+      title: '收藏单词',
+      content: meaningSummary || currentWord.spelling,
     });
-  }, [currentWord]);
+  }, [addFavorite, currentWord, removeFavorite, savedWordFav]);
+
+  const goExit = useCallback(() => {
+    if (router.canGoBack()) router.back();
+    else router.replace('/');
+  }, [router]);
+
+  const startRetryWrongRound = useCallback((wrongWords: Word[]) => {
+    const nextDeck = shuffleCopy(wrongWords);
+    penalizedInRoundRef.current.clear();
+    roundWrongWordsRef.current = [];
+    setWords(nextDeck);
+    setRoundNumber((r) => r + 1);
+    setIndex(0);
+    setInput('');
+    setLastCheckedInput('');
+    setVerdict('idle');
+    setHadErrorOnWord(false);
+  }, []);
 
   const advanceNext = useCallback(() => {
+    clearAdvanceTimer();
     if (index + 1 < words.length) {
       setIndex((i) => i + 1);
       setInput('');
+      setLastCheckedInput('');
       setVerdict('idle');
       setHadErrorOnWord(false);
+      setTimeout(() => {
+        if (inputMode === 'system') inputRef.current?.focus();
+      }, 60);
     } else {
       finishQuizSession(words.length, todayDateKey());
-      if (router.canGoBack()) router.back();
-      else router.replace('/');
+      const wrongList = roundWrongWordsRef.current.slice();
+      if (wrongList.length > 0) {
+        parroAlert(
+          `第 ${roundNumber} 轮拼写已完成`,
+          `本轮共有 ${wrongList.length} 个拼错的单词。是否开启下一轮，把刚刚的错词重新随机拼写一遍？`,
+          [
+            { text: '退出', style: 'cancel', onPress: goExit },
+            {
+              text: '重拼错词',
+              style: 'default',
+              onPress: () => startRetryWrongRound(wrongList),
+            },
+          ]
+        );
+      } else {
+        parroAlert('恭喜全部完成！', '本轮所有单词均已拼写正确！', [
+          { text: '返回', style: 'default', onPress: goExit },
+        ]);
+      }
     }
-  }, [index, router, words.length]);
+  }, [clearAdvanceTimer, goExit, index, inputMode, roundNumber, startRetryWrongRound, words.length]);
 
   const handleSubmit = useCallback(async () => {
     if (!currentWord) return;
+    if (verdict === 'correct') {
+      advanceNext();
+      return;
+    }
     const cleaned = normalizeSpellingInput(input);
-    const isOk = compareSpelling(cleaned, currentWord.spelling);
+    // compareSpelling(标准答案, 用户输入) 返回对象，必须取 .isCorrect 才是真正的判分结果
+    const isOk = compareSpelling(currentWord.spelling, cleaned).isCorrect;
+
+    // 每次检查无论正确与否，都会播报该单词标准发音
+    void audioService.speakWord(currentWord.spelling, accent);
 
     if (isOk) {
+      clearAdvanceTimer();
       setVerdict('correct');
+      setLastCheckedInput(input);
       void audioService.playCorrect();
       await commitSpellingResult(currentWord.id, 'correct', hadErrorOnWord ? 1 : 0);
-      setTimeout(() => {
+      advanceTimerRef.current = setTimeout(() => {
         advanceNext();
       }, 750);
     } else {
+      // 检查到拼写错误：标红对比并强制重新拼写，不自动跳转
       setVerdict('wrong');
+      setLastCheckedInput(input);
+      setInput('');
       setHadErrorOnWord(true);
       void audioService.playWrong();
       await recordSpellingError(currentWord.id, cleaned);
-      const updated = await adjustWordUnfamiliarCount(currentWord.id, 1);
-      setProgressMap((prev) => ({ ...prev, [currentWord.id]: updated }));
+      // 一轮测验中每个单词即使多次拼错也仅累计 1 次不熟悉度
+      if (!penalizedInRoundRef.current.has(currentWord.id)) {
+        penalizedInRoundRef.current.add(currentWord.id);
+        roundWrongWordsRef.current.push(currentWord);
+        const updated = await adjustWordUnfamiliarCount(currentWord.id, 1);
+        setProgressMap((prev) => ({ ...prev, [currentWord.id]: updated }));
+      }
       setTimeout(() => {
-        setInput('');
-        setVerdict('idle');
-      }, 900);
+        if (inputMode === 'system') inputRef.current?.focus();
+      }, 40);
     }
-  }, [advanceNext, currentWord, hadErrorOnWord, input]);
+  }, [accent, advanceNext, clearAdvanceTimer, currentWord, hadErrorOnWord, input, inputMode, verdict]);
+
+  /** 手动点击「下一个」：跳转前先做检查并播报音频，随后跳转下一词 */
+  const handleManualNext = useCallback(async () => {
+    if (!currentWord) return;
+    hapticSelection();
+    if (verdict === 'correct') {
+      advanceNext();
+      return;
+    }
+
+    const cleaned = normalizeSpellingInput(input);
+    const isOk = compareSpelling(currentWord.spelling, cleaned).isCorrect;
+
+    // 跳转前统一执行检查，无论正确与否都播放标准发音
+    void audioService.speakWord(currentWord.spelling, accent);
+    if (isOk) {
+      await commitSpellingResult(currentWord.id, 'correct', hadErrorOnWord ? 1 : 0);
+    } else {
+      if (verdict === 'idle' || cleaned.length > 0) {
+        await recordSpellingError(currentWord.id, cleaned);
+      }
+      if (!penalizedInRoundRef.current.has(currentWord.id)) {
+        penalizedInRoundRef.current.add(currentWord.id);
+        roundWrongWordsRef.current.push(currentWord);
+        const updated = await adjustWordUnfamiliarCount(currentWord.id, 1);
+        setProgressMap((prev) => ({ ...prev, [currentWord.id]: updated }));
+      }
+    }
+    advanceNext();
+  }, [accent, advanceNext, currentWord, hadErrorOnWord, input, verdict]);
+
+  // 图4样式：逐音节比对用户输入与目标单词（对字深色、错字珊瑚红、缺失珊瑚红下划线、音节间青蓝圆点 ·）
+  const renderSyllableDiffRow = () => {
+    const typedChars = Array.from(normalizeSpellingInput(lastCheckedInput).replace(/\s+/g, ''));
+    let cursor = 0;
+    const nodes: React.ReactNode[] = [];
+    const dotColor = '#26B5C8';
+    const errColor = '#E6536C';
+
+    currentSyllables.forEach((syl, sIdx) => {
+      if (sIdx > 0) {
+        nodes.push(
+          <Text key={`dot_${sIdx}`} style={[styles.syllableDot, { color: dotColor }]}>
+            ·
+          </Text>
+        );
+      }
+      const sylChars = Array.from(syl);
+      const renderedChars: React.ReactNode[] = [];
+      let missingCount = 0;
+
+      for (let cIdx = 0; cIdx < sylChars.length; cIdx += 1) {
+        const expected = sylChars[cIdx].toLowerCase();
+        const actual = typedChars[cursor];
+        cursor += 1;
+        if (actual === undefined) {
+          missingCount += 1;
+        } else {
+          if (missingCount > 0) {
+            renderedChars.push(
+              <View
+                key={`miss_${sIdx}_${cIdx}`}
+                style={[styles.missingSlot, { width: Math.max(14, missingCount * 14), borderBottomColor: errColor }]}
+              />
+            );
+            missingCount = 0;
+          }
+          const matched = actual.toLowerCase() === expected;
+          renderedChars.push(
+            <Text
+              key={`ch_${sIdx}_${cIdx}`}
+              style={[styles.diffChar, { color: matched ? theme.textPrimary : errColor }]}
+            >
+              {actual}
+            </Text>
+          );
+        }
+      }
+      if (missingCount > 0) {
+        renderedChars.push(
+          <View
+            key={`miss_tail_${sIdx}`}
+            style={[styles.missingSlot, { width: Math.max(16, missingCount * 15), borderBottomColor: errColor }]}
+          />
+        );
+      }
+      nodes.push(
+        <View key={`syl_${sIdx}`} style={styles.diffSyllableGroup}>
+          {renderedChars}
+        </View>
+      );
+    });
+
+    if (cursor < typedChars.length) {
+      nodes.push(
+        <Text key="extra_tail" style={[styles.diffChar, { color: errColor }]}>
+          {typedChars.slice(cursor).join('')}
+        </Text>
+      );
+    }
+
+    return <View style={styles.diffRow}>{nodes}</View>;
+  };
 
   return (
     <KeyboardAvoidingView
       style={[styles.container, { backgroundColor: theme.bg }]}
       behavior={Platform.OS === 'ios' ? 'padding' : undefined}
     >
-      {/* 顶栏：< 1/N | [熟] ☆ ⚙ */}
+      {/* 子顶栏（已去除重复返回键）：1/N | 右侧 [熟] 书签 ⚙ */}
       <View style={styles.topBar}>
         <View style={styles.topLeft}>
-          <Pressable
-            style={styles.iconBtn}
-            hitSlop={8}
-            onPress={() => {
-              if (router.canGoBack()) router.back();
-              else router.replace('/');
-            }}
-          >
-            <Text style={[styles.backGlyph, { color: theme.textPrimary }]}>‹</Text>
-          </Pressable>
           <Text style={[styles.counter, { color: theme.textSecondary }]}>
             <Text style={{ color: theme.textPrimary, fontWeight: '700' }}>
               {words.length > 0 ? index + 1 : 0}
             </Text>
             /{words.length}
           </Text>
+          {roundNumber > 1 ? (
+            <View style={[styles.roundBadge, { backgroundColor: theme.semantic.peach.bg }]}>
+              <Text style={{ color: theme.semantic.peach.fg, fontSize: 11, fontWeight: '700' }}>
+                第 {roundNumber} 轮错词
+              </Text>
+            </View>
+          ) : null}
         </View>
 
         <View style={styles.topRight}>
@@ -232,71 +469,103 @@ export function SpellingDictationScreen() {
             </Text>
           </Pressable>
 
-          <Pressable style={styles.iconBtn} onPress={handleToggleNotebook}>
-            <Text style={{ color: inNotebook ? theme.swipeStar : theme.textPrimary, fontSize: 20 }}>
-              {inNotebook ? '★' : '☆'}
-            </Text>
+          <Pressable style={styles.iconBtn} onPress={handleToggleBookmark}>
+            <LineIcon
+              name="bookmark"
+              size={18}
+              filled={isBookmarked}
+              color={isBookmarked ? theme.accent : theme.textPrimary}
+            />
           </Pressable>
 
           <Pressable style={styles.iconBtn} onPress={() => setSettingsOpen(true)}>
-            <Text style={{ color: theme.textPrimary, fontSize: 19 }}>⚙</Text>
+            <LineIcon name="sliders" size={18} color={theme.textPrimary} />
           </Pressable>
         </View>
       </View>
 
-      {/* 中部横线光标输入 + 中文释义 */}
+      {/* 中部：单行原位拼写输入；拼错时原行展示红字音节比对 + 下方音节答案，开始重拼即恢复原单行输入 */}
       {loading ? (
         <View style={styles.center}>
           <ActivityIndicator color={theme.accent} />
         </View>
       ) : currentWord ? (
-        <View style={styles.center}>
-          <View style={[styles.inputUnderlineWrap, { borderBottomColor: verdict === 'wrong' ? theme.danger : verdict === 'correct' ? theme.success : theme.divider }]}>
+        <Pressable
+          style={styles.center}
+          onPress={() => {
+            if (inputMode === 'system') inputRef.current?.focus();
+          }}
+        >
+          <View
+            style={[
+              styles.inputUnderlineWrap,
+              {
+                borderBottomColor:
+                  verdict === 'correct' ? theme.success : theme.divider,
+              },
+            ]}
+          >
+            {verdict === 'wrong' && input.length === 0 ? (
+              <View pointerEvents="none" style={styles.diffOverlay}>
+                {renderSyllableDiffRow()}
+              </View>
+            ) : verdict === 'correct' ? (
+              <View pointerEvents="none" style={styles.diffOverlay}>
+                <Text style={[styles.syllableAnswer, { color: theme.success }]}>
+                  {currentSyllables.join('·')}
+                </Text>
+              </View>
+            ) : null}
+
             <TextInput
               ref={inputRef}
-              value={input}
+              value={verdict === 'correct' ? '' : input}
               onChangeText={(txt) => {
                 setInput(txt);
-                if (verdict !== 'idle') setVerdict('idle');
+                if (verdict !== 'idle' && txt.length > 0) {
+                  setVerdict('idle');
+                }
               }}
+              caretHidden={verdict !== 'idle' && input.length === 0}
               showSoftInputOnFocus={inputMode === 'system'}
               autoFocus={inputMode === 'system'}
               autoCapitalize="none"
               autoCorrect={false}
               selectionColor={theme.accent}
               placeholder=" "
+              placeholderTextColor="transparent"
+              returnKeyType="done"
               onSubmitEditing={() => void handleSubmit()}
               style={[
                 styles.spellingInput,
+                Platform.OS === 'web' ? ({ outlineStyle: 'none' } as object) : null,
                 {
                   color:
-                    verdict === 'wrong'
-                      ? theme.danger
-                      : verdict === 'correct'
-                      ? theme.success
+                    verdict !== 'idle' && input.length === 0
+                      ? 'transparent'
                       : theme.textPrimary,
                 },
               ]}
             />
           </View>
 
-          {verdict === 'wrong' && (
-            <Text style={[styles.answerHint, { color: theme.danger }]}>
-              正确拼写：{currentWord.spelling}
+          {verdict === 'wrong' && input.length === 0 ? (
+            <Text style={[styles.syllableAnswerBelow, { color: theme.textPrimary }]}>
+              {currentSyllables.join('·')}
             </Text>
-          )}
+          ) : null}
 
           <Text style={[styles.meaningText, { color: theme.textPrimary }]}>
             {currentWord.meanings.map((m) => `${m.pos}${m.zh}`).join('；') || '暂无释义'}
           </Text>
-        </View>
+        </Pressable>
       ) : (
         <View style={styles.center}>
           <Text style={{ color: theme.textSecondary }}>暂无拼写词表</Text>
         </View>
       )}
 
-      {/* 底栏：左 (1 -) | 中 圆形音频键(按一下播放音频) | 右 ✓ 提交 */}
+      {/* 底栏：左 ( 不熟悉度  - ) | 正中圆形音频提示键（仅点击才播音） | 右单键合并（检查 ✓ / 错后未重拼时变为 下一个 ›） */}
       <View style={styles.bottomRow}>
         <View style={[styles.unfamiliarPill, { backgroundColor: theme.card, borderColor: theme.cardBorder }]}>
           <View style={[styles.unfamiliarCircle, { backgroundColor: stripColors.bg }]}>
@@ -305,7 +574,7 @@ export function SpellingDictationScreen() {
             </Text>
           </View>
           <Pressable style={styles.minusBtn} hitSlop={8} onPress={handleDecrementUnfamiliar}>
-            <Text style={{ color: theme.textPrimary, fontSize: 18, fontWeight: '600' }}>−</Text>
+            <LineIcon name="minus" size={16} color={theme.textPrimary} />
           </Pressable>
         </View>
 
@@ -313,15 +582,42 @@ export function SpellingDictationScreen() {
           style={[styles.audioCircleBtn, { backgroundColor: theme.card, borderColor: theme.cardBorder }]}
           onPress={playCurrentAudio}
         >
-          <Text style={{ color: theme.textPrimary, fontSize: 22 }}>🔊</Text>
+          <LineIcon name="volume-2" size={21} color={theme.accent} />
         </Pressable>
 
-        <Pressable
-          style={[styles.checkCircleBtn, { backgroundColor: theme.card, borderColor: theme.cardBorder }]}
-          onPress={() => void handleSubmit()}
-        >
-          <Text style={{ color: theme.accent, fontSize: 20, fontWeight: '700' }}>✓</Text>
-        </Pressable>
+        {verdict === 'wrong' && input.length === 0 ? (
+          <Pressable
+            style={[
+              styles.mergedNextBtn,
+              { backgroundColor: theme.card, borderColor: theme.cardBorder },
+            ]}
+            onPress={() => void handleManualNext()}
+          >
+            <Text style={{ color: theme.accent, fontSize: 13.5, fontWeight: '700' }}>
+              下一个
+            </Text>
+            <LineIcon name="chevron-right" size={15} color={theme.accent} />
+          </Pressable>
+        ) : (
+          <Pressable
+            style={[
+              styles.checkCircleBtn,
+              {
+                backgroundColor:
+                  verdict === 'correct' ? 'rgba(46,184,138,0.14)' : theme.card,
+                borderColor:
+                  verdict === 'correct' ? theme.success : theme.cardBorder,
+              },
+            ]}
+            onPress={() => void handleSubmit()}
+          >
+            <LineIcon
+              name="check"
+              size={20}
+              color={verdict === 'correct' ? theme.success : theme.accent}
+            />
+          </Pressable>
+        )}
       </View>
 
       {/* 若选择内置字母键盘则在底部渲染 */}
@@ -330,20 +626,31 @@ export function SpellingDictationScreen() {
           <LetterKeyboard
             theme={theme}
             disabled={verdict === 'correct'}
-            canSubmit={input.trim().length > 0}
+            canSubmit
+            submitLabel={verdict === 'wrong' && input.length === 0 ? '下一个 ›' : '检查 ✓'}
             onPressLetter={(ch) => {
               void audioService.playKeyTap(ch);
+              if (verdict !== 'idle') setVerdict('idle');
               setInput((prev) => prev + ch);
             }}
-            onPressSpace={() => setInput((prev) => prev + ' ')}
+            onPressSpace={() => {
+              if (verdict !== 'idle') setVerdict('idle');
+              setInput((prev) => prev + ' ');
+            }}
             onPressBackspace={() => setInput((prev) => prev.slice(0, -1))}
-            onSubmit={() => void handleSubmit()}
+            onSubmit={() => {
+              if (verdict === 'wrong' && input.length === 0) {
+                void handleManualNext();
+              } else {
+                void handleSubmit();
+              }
+            }}
           />
         </View>
       )}
 
       {/* 设置弹窗 */}
-      <Modal visible={settingsOpen} transparent animationType="slide" onRequestClose={() => setSettingsOpen(false)}>
+      <Modal visible={settingsOpen} transparent animationType="fade" onRequestClose={() => setSettingsOpen(false)}>
         <Pressable style={styles.sheetOverlay} onPress={() => setSettingsOpen(false)}>
           <Pressable style={[styles.sheetCard, { backgroundColor: theme.card }]} onPress={() => undefined}>
             <Text style={[styles.sheetTitle, { color: theme.textPrimary }]}>拼写输入方式</Text>
@@ -413,9 +720,21 @@ const styles = StyleSheet.create({
   },
   inputUnderlineWrap: {
     width: '100%',
+    minHeight: 50,
+    justifyContent: 'center',
     borderBottomWidth: 1.5,
     paddingBottom: 6,
     alignItems: 'center',
+    position: 'relative',
+  },
+  diffOverlay: {
+    position: 'absolute',
+    left: 0,
+    right: 0,
+    top: 0,
+    bottom: 6,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   spellingInput: {
     width: '100%',
@@ -476,6 +795,16 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
+  mergedNextBtn: {
+    height: 44,
+    paddingHorizontal: 14,
+    borderRadius: 22,
+    borderWidth: StyleSheet.hairlineWidth,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 2,
+  },
   keyboardWrap: {
     paddingHorizontal: spacing.sm,
     paddingBottom: 8,
@@ -494,4 +823,61 @@ const styles = StyleSheet.create({
   sheetTitle: { fontSize: 16, fontWeight: '700', marginBottom: 14 },
   pillRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 10 },
   pill: { paddingHorizontal: 16, paddingVertical: 10, borderRadius: radius.pill },
+  roundBadge: {
+    paddingHorizontal: 8,
+    paddingVertical: 2.5,
+    borderRadius: radius.pill,
+  },
+  diffBlock: {
+    width: '100%',
+    alignItems: 'center',
+    marginBottom: 14,
+    gap: 12,
+  },
+  diffRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    alignItems: 'flex-end',
+    justifyContent: 'center',
+    gap: 3,
+  },
+  diffSyllableGroup: {
+    flexDirection: 'row',
+    alignItems: 'flex-end',
+  },
+  diffChar: {
+    fontSize: 30,
+    fontWeight: '600',
+    letterSpacing: 0.5,
+    lineHeight: 36,
+  },
+  syllableDot: {
+    fontSize: 28,
+    fontWeight: '800',
+    marginHorizontal: 3,
+    lineHeight: 36,
+  },
+  missingSlot: {
+    height: 30,
+    borderBottomWidth: 2.5,
+    marginHorizontal: 2,
+    marginBottom: 4,
+  },
+  diffDivider: {
+    width: '82%',
+    height: StyleSheet.hairlineWidth,
+  },
+  syllableAnswer: {
+    fontSize: 30,
+    fontWeight: '700',
+    letterSpacing: 0.6,
+    textAlign: 'center',
+  },
+  syllableAnswerBelow: {
+    marginTop: 14,
+    fontSize: 30,
+    fontWeight: '700',
+    letterSpacing: 0.6,
+    textAlign: 'center',
+  },
 });

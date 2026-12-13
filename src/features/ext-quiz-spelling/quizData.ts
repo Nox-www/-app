@@ -20,6 +20,7 @@ import {
   getStudyListById,
   getWordsByIds,
   listAllWordProgress,
+  listProgressByWordIds,
   listStudyListsByBook,
   listWords,
 } from '@core/database/repositories';
@@ -226,6 +227,13 @@ async function loadRandomWordsFromDb(count: number): Promise<Word[]> {
 // 3. 会话装载
 // ==========================================================
 
+async function filterUnmasteredWithFallback(words: readonly Word[]): Promise<Word[]> {
+  if (words.length === 0) return [];
+  const progMap = await listProgressByWordIds(words.map((w) => w.id));
+  const unmastered = words.filter((w) => progMap[w.id]?.colorTag !== 'mastered_green');
+  return unmastered.length > 0 ? unmastered : words.slice();
+}
+
 async function loadFromList(
   listId: string,
   request: QuizRequest,
@@ -236,15 +244,17 @@ async function loadFromList(
     throw new Error('未找到对应的 List：' + listId);
   }
 
-  const words = orderWordsByIds(list.wordIds, await getWordsByIds(list.wordIds));
+  const allWords = orderWordsByIds(list.wordIds, await getWordsByIds(list.wordIds));
+  // 与首页单元词表保持一致：自动排除已左滑标「熟」的单词（若全单元均已标熟则回退全集供复测）
+  const activeWords = await filterUnmasteredWithFallback(allWords);
   const bookPool = await loadBookPool(list.bookId);
-  const targets = applyLimit(words, request.limit, MAX_LIST_ITEMS, options.shuffle);
+  const targets = applyLimit(activeWords, request.limit, MAX_LIST_ITEMS, options.shuffle);
 
   return {
     title: list.title,
-    subtitle: '本组 ' + String(words.length) + ' 词 · 本轮 ' + String(targets.length) + ' 题',
+    subtitle: '本组 ' + String(activeWords.length) + ' 词 · 本轮 ' + String(targets.length) + ' 题',
     items: targets.map(toItem),
-    distractorPool: mergeWords(bookPool, words),
+    distractorPool: mergeWords(bookPool, allWords),
   };
 }
 
@@ -313,7 +323,8 @@ async function loadFromToday(
     pool = mergeWords(pool, await loadRandomWordsFromDb(FALLBACK_POOL_SIZE));
   }
 
-  const limited = applyLimit(dedupedTargets, request.limit, DEFAULT_TODAY_ITEMS, options.shuffle);
+  const activeTargets = await filterUnmasteredWithFallback(dedupedTargets);
+  const limited = applyLimit(activeTargets, request.limit, DEFAULT_TODAY_ITEMS, options.shuffle);
 
   return {
     title: '今日任务',
@@ -333,14 +344,39 @@ async function loadFromToday(
 }
 
 async function loadFromCollection(
-  kind: 'notebook' | 'mastered',
+  kind: 'notebook' | 'mastered' | 'learned',
   request: QuizRequest,
   options: QuizLoadOptions
 ): Promise<QuizLoadResult> {
   const allProg = await listAllWordProgress();
-  const ids = allProg
-    .filter((p) => (kind === 'notebook' ? p.inVocabNotebook : p.colorTag === 'mastered_green'))
-    .map((p) => p.wordId);
+  let ids: string[] = [];
+
+  if (kind === 'learned' && options.bookId) {
+    const bookLists = await listStudyListsByBook(options.bookId);
+    const bookIdSet = new Set<string>();
+    for (const l of bookLists) {
+      for (const wid of l.wordIds) bookIdSet.add(wid);
+    }
+    ids = allProg
+      .filter(
+        (p) =>
+          bookIdSet.has(p.wordId) &&
+          (p.colorTag !== 'unlearned' || p.totalReviewCount > 0 || (p.unfamiliarCount ?? 0) > 0)
+      )
+      .map((p) => p.wordId);
+  } else {
+    ids = allProg
+      .filter((p) =>
+        kind === 'mastered'
+          ? p.colorTag === 'mastered_green'
+          : p.colorTag !== 'mastered_green' &&
+            (p.colorTag !== 'unlearned' ||
+              p.totalReviewCount > 0 ||
+              (p.unfamiliarCount ?? 0) > 0)
+      )
+      .map((p) => p.wordId);
+  }
+
   const words = ids.length > 0 ? await getWordsByIds(ids) : [];
   const targets = applyLimit(words, request.limit, MAX_LIST_ITEMS, true);
 
@@ -354,10 +390,36 @@ async function loadFromCollection(
   }
   pool = mergeWords(pool, words);
 
-  const label = kind === 'notebook' ? '生词本' : '熟知词';
+  const label = kind === 'mastered' ? '熟知词' : kind === 'learned' ? '本书已学' : '已学单词';
   return {
     title: label,
     subtitle: `${label} ${words.length} 词 · 本轮 ${targets.length} 题`,
+    items: targets.map(toItem),
+    distractorPool: capPool(pool),
+  };
+}
+
+async function loadFromCustomWords(
+  wordIds: readonly string[],
+  request: QuizRequest,
+  options: QuizLoadOptions
+): Promise<QuizLoadResult> {
+  const orderedAll = orderWordsByIds(wordIds, await getWordsByIds(wordIds));
+  const activeWords = await filterUnmasteredWithFallback(orderedAll);
+  const targets = applyLimit(activeWords, request.limit, MAX_LIST_ITEMS, options.shuffle);
+
+  let pool: Word[] = [];
+  if (options.bookId) {
+    pool = await loadBookPool(options.bookId);
+  }
+  if (pool.length < MIN_POOL_SIZE) {
+    pool = mergeWords(pool, await loadRandomWordsFromDb(FALLBACK_POOL_SIZE));
+  }
+  pool = mergeWords(pool, orderedAll);
+
+  return {
+    title: '专项测验',
+    subtitle: `共 ${activeWords.length} 词 · 本轮 ${targets.length} 题`,
     items: targets.map(toItem),
     distractorPool: capPool(pool),
   };
@@ -371,7 +433,14 @@ export async function loadQuizData(
   request: QuizRequest,
   options: QuizLoadOptions
 ): Promise<QuizLoadResult> {
-  if (request.source === 'notebook' || request.source === 'mastered') {
+  if (request.source === 'custom' && request.wordIds && request.wordIds.length > 0) {
+    return loadFromCustomWords(request.wordIds, request, options);
+  }
+  if (
+    request.source === 'notebook' ||
+    request.source === 'mastered' ||
+    request.source === 'learned'
+  ) {
     return loadFromCollection(request.source, request, options);
   }
   if (request.source === 'list' && request.listId !== null && request.listId.trim().length > 0) {
@@ -402,14 +471,14 @@ export function buildChoiceOptions(
   const labelOf = (word: Word, meaning: WordMeaning): string =>
     kind === 'zh_to_en' ? word.spelling : meaningLabel(meaning);
 
-  const picked: string[] = [];
+  const picked: Array<{ wordId: string; label: string }> = [];
   const usedKeys = new Set<string>([correctKey]);
 
-  const tryPush = (label: string): boolean => {
+  const tryPush = (wordId: string, label: string): boolean => {
     const key = label.trim().toLowerCase();
     if (key.length === 0 || usedKeys.has(key)) return false;
     usedKeys.add(key);
-    picked.push(label);
+    picked.push({ wordId, label });
     return true;
   };
 
@@ -423,7 +492,7 @@ export function buildChoiceOptions(
       if (word.id === target.word.id) continue;
       const meaning = findMeaningByPos(word, target.meaning.pos);
       if (meaning === null) continue;
-      tryPush(labelOf(word, meaning));
+      tryPush(word.id, labelOf(word, meaning));
     }
   }
 
@@ -434,7 +503,7 @@ export function buildChoiceOptions(
       if (word.id === target.word.id) continue;
       const meaning = pickMeaningForQuiz(word);
       if (meaning.zh.trim().length === 0) continue;
-      tryPush(labelOf(word, meaning));
+      tryPush(word.id, labelOf(word, meaning));
     }
   }
 
@@ -443,15 +512,20 @@ export function buildChoiceOptions(
     for (const meaning of target.word.meanings) {
       if (picked.length >= needCount) break;
       if (meaning.zh.trim().length === 0) continue;
-      tryPush(labelOf(target.word, meaning));
+      tryPush(`${target.word.id}_alt`, labelOf(target.word, meaning));
     }
   }
 
-  const labels = shuffleCopy([correctLabel].concat(picked));
-  return labels.map((label, index) => ({
+  const entries = shuffleCopy(
+    [{ wordId: target.word.id, label: correctLabel, isCorrect: true }].concat(
+      picked.map((p) => ({ wordId: p.wordId, label: p.label, isCorrect: false }))
+    )
+  );
+  return entries.map((entry, index) => ({
     id: target.key + '_' + kind + '_' + String(index),
-    label,
-    isCorrect: label.trim().toLowerCase() === correctKey,
+    wordId: entry.wordId,
+    label: entry.label,
+    isCorrect: entry.isCorrect,
   }));
 }
 

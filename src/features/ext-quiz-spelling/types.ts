@@ -102,6 +102,8 @@ export const CHOICE_KIND_OPTIONS: ReadonlyArray<{
 
 export interface QuizChoiceOption {
   id: string;
+  /** 该选项对应的真实单词 ID（用于答题后查看对应词义/发音/长按查词） */
+  wordId: string;
   /** 选项展示文本（中文释义或英文拼写） */
   label: string;
   isCorrect: boolean;
@@ -111,12 +113,14 @@ export interface QuizChoiceOption {
 // 4. 会话装载结果
 // ==========================================================
 
-/** 本轮题目来源：指定 List / 今日任务 / 生词本 / 熟知词 */
-export type QuizSourceKind = 'list' | 'today' | 'notebook' | 'mastered';
+/** 本轮题目来源：指定 List / 今日任务 / 已学单词 / 熟知词 / 本书已学 / 自定义词集 */
+export type QuizSourceKind = 'list' | 'today' | 'notebook' | 'mastered' | 'learned' | 'custom';
 
 export interface QuizRequest {
   source: QuizSourceKind;
   listId: string | null;
+  /** 自定义词 ID 列表（如首页加餐单元、词本自定义集合） */
+  wordIds?: readonly string[] | null;
   /** 本轮最多考多少个词；null 表示用默认上限 */
   limit: number | null;
 }

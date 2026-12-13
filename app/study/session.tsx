@@ -58,6 +58,8 @@ import {
 const ALL_LEARNED_ID = '__all_learned__';
 const NOTEBOOK_UNIT_ID = '__notebook__';
 const MASTERED_UNIT_ID = '__mastered__';
+const BOOK_LEARNED_UNIT_ID = '__book_learned__';
+const CUSTOM_WORDS_UNIT_ID = '__custom_words__';
 
 function formatShortListLabel(list: StudyList, idx: number): string {
   const m = list.title.match(/\d+/);
@@ -78,20 +80,40 @@ function fisherYatesShuffle<T>(arr: readonly T[]): T[] {
 export default function StudySessionScreen() {
   const theme = useAppTheme();
   const router = useRouter();
-  const params = useLocalSearchParams<{ listId?: string; unitLabel?: string; source?: string }>();
+  const params = useLocalSearchParams<{
+    listId?: string;
+    unitLabel?: string;
+    source?: string;
+    wordIds?: string;
+  }>();
   const settings = useAppStore((state) => state.settings);
   const planRevision = useAppStore((state) => state.planRevision);
   const hydratePrefs = useStudyPrefsStore((state) => state.hydrate);
   const openWordSheet = useWordSheetStore((s) => s.openWordSheet);
 
+  const customWordIds = useMemo(
+    () =>
+      typeof params.wordIds === 'string' && params.wordIds.trim().length > 0
+        ? params.wordIds
+            .split(',')
+            .map((s) => s.trim())
+            .filter((s) => s.length > 0)
+        : [],
+    [params.wordIds]
+  );
+
   const initialUnitId =
-    params.source === 'notebook'
-      ? NOTEBOOK_UNIT_ID
-      : params.source === 'mastered'
-        ? MASTERED_UNIT_ID
-        : typeof params.listId === 'string' && params.listId.trim().length > 0
-          ? params.listId.trim()
-          : '';
+    customWordIds.length > 0
+      ? CUSTOM_WORDS_UNIT_ID
+      : params.source === 'notebook'
+        ? NOTEBOOK_UNIT_ID
+        : params.source === 'mastered'
+          ? MASTERED_UNIT_ID
+          : params.source === 'learned'
+            ? BOOK_LEARNED_UNIT_ID
+            : typeof params.listId === 'string' && params.listId.trim().length > 0
+              ? params.listId.trim()
+              : '';
 
   const [bookLists, setBookLists] = useState<StudyList[]>([]);
   const [learnedListIds, setLearnedListIds] = useState<Set<string>>(() => new Set());
@@ -164,7 +186,13 @@ export default function StudySessionScreen() {
       setBookLists(lists);
       setLearnedListIds(studiedIds);
       setSelectedUnitId((prev) => {
-        if (prev === ALL_LEARNED_ID || prev === NOTEBOOK_UNIT_ID || prev === MASTERED_UNIT_ID) {
+        if (
+          prev === ALL_LEARNED_ID ||
+          prev === NOTEBOOK_UNIT_ID ||
+          prev === MASTERED_UNIT_ID ||
+          prev === BOOK_LEARNED_UNIT_ID ||
+          prev === CUSTOM_WORDS_UNIT_ID
+        ) {
           return prev;
         }
         if (prev && lists.some((l) => l.id === prev)) return prev;
@@ -187,12 +215,41 @@ export default function StudySessionScreen() {
       let source: SessionWordItem['source'] = 'new_list';
       let resolvedListId: string | null = null;
 
-      if (unitId === NOTEBOOK_UNIT_ID || unitId === MASTERED_UNIT_ID) {
+      if (unitId === CUSTOM_WORDS_UNIT_ID) {
+        source = 'extra_word';
+        if (customWordIds.length > 0) {
+          words = await getWordsByIds(customWordIds);
+        }
+      } else if (unitId === BOOK_LEARNED_UNIT_ID) {
+        source = 'review_word';
+        const allProg = await listAllWordProgress();
+        const bookWordSet = new Set<string>();
+        for (const l of lists) {
+          for (const wid of l.wordIds) bookWordSet.add(wid);
+        }
+        const ids = allProg
+          .filter(
+            (p) =>
+              (bookWordSet.size === 0 || bookWordSet.has(p.wordId)) &&
+              (p.colorTag !== 'unlearned' ||
+                p.totalReviewCount > 0 ||
+                (p.unfamiliarCount ?? 0) > 0)
+          )
+          .map((p) => p.wordId);
+        if (ids.length > 0) {
+          words = await getWordsByIds(ids);
+        }
+      } else if (unitId === NOTEBOOK_UNIT_ID || unitId === MASTERED_UNIT_ID) {
         source = 'review_word';
         const allProg = await listAllWordProgress();
         const ids = allProg
           .filter((p) =>
-            unitId === NOTEBOOK_UNIT_ID ? p.inVocabNotebook : p.colorTag === 'mastered_green'
+            unitId === NOTEBOOK_UNIT_ID
+              ? p.colorTag !== 'mastered_green' &&
+                (p.colorTag !== 'unlearned' ||
+                  p.totalReviewCount > 0 ||
+                  (p.unfamiliarCount ?? 0) > 0)
+              : p.colorTag === 'mastered_green'
           )
           .map((p) => p.wordId);
         if (ids.length > 0) {
@@ -239,13 +296,15 @@ export default function StudySessionScreen() {
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [customWordIds]);
 
   useEffect(() => {
     const isSpecialUnit =
       selectedUnitId === ALL_LEARNED_ID ||
       selectedUnitId === NOTEBOOK_UNIT_ID ||
-      selectedUnitId === MASTERED_UNIT_ID;
+      selectedUnitId === MASTERED_UNIT_ID ||
+      selectedUnitId === BOOK_LEARNED_UNIT_ID ||
+      selectedUnitId === CUSTOM_WORDS_UNIT_ID;
     if (selectedUnitId && (bookLists.length > 0 || isSpecialUnit)) {
       void loadSelectedDeck(selectedUnitId, bookLists);
     }
@@ -257,7 +316,9 @@ export default function StudySessionScreen() {
   );
 
   const selectedUnitLabel = useMemo(() => {
-    if (selectedUnitId === NOTEBOOK_UNIT_ID) return '生词本';
+    if (selectedUnitId === CUSTOM_WORDS_UNIT_ID) return params.unitLabel || '加餐';
+    if (selectedUnitId === BOOK_LEARNED_UNIT_ID) return '本书已学';
+    if (selectedUnitId === NOTEBOOK_UNIT_ID) return '已学单词';
     if (selectedUnitId === MASTERED_UNIT_ID) return '熟知词';
     if (selectedUnitId === ALL_LEARNED_ID) return '全部已学';
     if (currentListIndex >= 0) {

@@ -43,7 +43,7 @@ export function WordLongPressSheet({
 }: WordLongPressSheetProps) {
   if (item === null) {
     return (
-      <Modal visible={false} transparent animationType="slide" onRequestClose={onClose}>
+      <Modal visible={false} transparent animationType="fade" onRequestClose={onClose}>
         <View />
       </Modal>
     );
@@ -58,7 +58,7 @@ export function WordLongPressSheet({
     progress !== null ? theme.mastery[progress.colorTag] : theme.mastery.unlearned;
 
   return (
-    <Modal visible={visible} transparent animationType="slide" onRequestClose={onClose}>
+    <Modal visible={visible} transparent animationType="fade" onRequestClose={onClose}>
       <View style={styles.backdrop}>
         <Pressable style={styles.backdropPress} onPress={onClose} />
 

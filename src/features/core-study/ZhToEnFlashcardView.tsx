@@ -11,7 +11,7 @@
  *   - 英文模式下英文面严格隐藏中文释义，防止透题
  */
 
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Modal,
   Pressable,
@@ -31,9 +31,10 @@ import { LineIcon } from '@core/components/LineIcon';
 import type { UserProficiencyProfile, Word } from '@core/contracts/types';
 import { getOrCreateWordProgress, upsertWordProgress } from '@core/database/repositories';
 import { SlotRenderer } from '@core/plugin-system/SlotRenderer';
+import { useUserContentStore } from '@core/state/userContentStore';
 import { fontSize, radius, spacing, type AppTheme } from '@core/theme/theme';
 import { hapticSelection } from '@core/ui';
-import { conciseWordMeanings } from '@core/utils/conciseMeaning';
+import { conciseWordMeanings, formatConciseMeaningLine } from '@core/utils/conciseMeaning';
 
 import { useStudyPrefsStore } from './studyPrefs';
 import {
@@ -114,32 +115,38 @@ export function ZhToEnFlashcardView({
 
   const swapTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const advanceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const [expandedInNotebook, setExpandedInNotebook] = useState(false);
+  const favorites = useUserContentStore((s) => s.favorites);
+  const addFavorite = useUserContentStore((s) => s.addFavorite);
+  const removeFavorite = useUserContentStore((s) => s.removeFavorite);
 
-  const currentWordIdForStar = displayItems[index]?.word.id ?? '';
-  useEffect(() => {
-    if (!expandedOpen || !currentWordIdForStar) return;
-    let alive = true;
-    void getOrCreateWordProgress(currentWordIdForStar)
-      .then((prog) => {
-        if (alive) setExpandedInNotebook(prog.inVocabNotebook === true);
-      })
-      .catch(() => undefined);
-    return () => {
-      alive = false;
-    };
-  }, [currentWordIdForStar, expandedOpen]);
+  const currentWordForBookmark = displayItems[index]?.word ?? null;
+  const savedCardFavorite = useMemo(
+    () =>
+      currentWordForBookmark
+        ? favorites.find(
+            (f) => f.wordId === currentWordForBookmark.id && f.title === '收藏单词'
+          ) ?? null
+        : null,
+    [currentWordForBookmark, favorites]
+  );
+  const expandedBookmarked = savedCardFavorite !== null;
 
   const handleToggleExpandedStar = useCallback(async () => {
-    if (!currentWordIdForStar) return;
+    if (!currentWordForBookmark) return;
     hapticSelection();
-    const curr = await getOrCreateWordProgress(currentWordIdForStar);
-    const updated = await upsertWordProgress({
-      ...curr,
-      inVocabNotebook: !curr.inVocabNotebook,
+    if (savedCardFavorite) {
+      await removeFavorite(savedCardFavorite.id);
+      return;
+    }
+    const concise = formatConciseMeaningLine(currentWordForBookmark.meanings);
+    await addFavorite({
+      wordId: currentWordForBookmark.id,
+      spelling: currentWordForBookmark.spelling,
+      kind: 'ai_note',
+      title: '收藏单词',
+      content: concise || currentWordForBookmark.spelling,
     });
-    setExpandedInNotebook(updated.inVocabNotebook);
-  }, [currentWordIdForStar]);
+  }, [addFavorite, currentWordForBookmark, removeFavorite, savedCardFavorite]);
 
   useEffect(() => {
     return () => {
@@ -668,16 +675,16 @@ export function ZhToEnFlashcardView({
 
               <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
                 <Pressable
-                  accessibilityLabel={expandedInNotebook ? '取消收藏' : '收藏生词'}
+                  accessibilityLabel={expandedBookmarked ? '取消收藏' : '收藏到我的收藏'}
                   hitSlop={10}
                   style={[styles.closeCircleBtn, { backgroundColor: theme.sunken }]}
                   onPress={() => void handleToggleExpandedStar()}
                 >
                   <LineIcon
-                    name="star"
+                    name="bookmark"
                     size={16}
-                    filled={expandedInNotebook}
-                    color={expandedInNotebook ? theme.semantic.lemon.fg : theme.textSecondary}
+                    filled={expandedBookmarked}
+                    color={expandedBookmarked ? theme.accent : theme.textSecondary}
                   />
                 </Pressable>
                 <Pressable

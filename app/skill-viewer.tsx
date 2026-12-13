@@ -25,6 +25,7 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 
 import { useAppTheme } from '@core/state/appStore';
 import { fontSize, radius, spacing } from '@core/theme/theme';
+import { parroAlert } from '@core/ui';
 import {
   buildRichSkillLearningState,
   buildSkillMarkdown,
@@ -74,7 +75,7 @@ export default function SkillViewerScreen() {
         setBackflowStatus(`已调起分享 ${label}（${content.length} 字），可复制或直接发送给外部 AI。`);
       }
     } catch (error: unknown) {
-      Alert.alert('复制失败', String(error));
+      parroAlert('复制失败', String(error));
     }
   };
 
@@ -115,7 +116,7 @@ export default function SkillViewerScreen() {
         a.download = filename;
         a.click();
         URL.revokeObjectURL(url);
-        Alert.alert('已导出', `已下载 ${filename}`);
+        parroAlert('已导出', `已下载 ${filename}`);
         return;
       }
       await Share.share({
@@ -123,7 +124,7 @@ export default function SkillViewerScreen() {
         message: content,
       });
     } catch (error: unknown) {
-      Alert.alert('导出失败', String(error));
+      parroAlert('导出失败', String(error));
     }
   };
 

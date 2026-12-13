@@ -23,13 +23,19 @@ import {
 import {
   clearUserCenterData,
   getUserCenterSummary,
+  loadCachedLinkedDevices,
+  loadLocalDeviceProfile,
+  saveLocalDeviceProfile,
   saveSkillCloudConfig,
+  type LinkedDeviceRecord,
+  type LocalDeviceProfile,
   type UserCenterSummary,
 } from '@core/database/userCenterRepository';
+import { webDavSyncEngine } from '@core/sync/WebDavSyncEngine';
 import { useAppStore, useAppTheme } from '@core/state/appStore';
 import { useUserContentStore } from '@core/state/userContentStore';
 import { radius } from '@core/theme/theme';
-import { hapticSelection, hapticSuccess } from '@core/ui';
+import { hapticSelection, hapticSuccess, parroAlert } from '@core/ui';
 import {
   ensureAiCoachSettingsLoaded,
   exportSkillNow,
@@ -46,6 +52,12 @@ export function UserCenterSection() {
   const hydrateUserContent = useUserContentStore((s) => s.hydrate);
 
   const [summary, setSummary] = useState<UserCenterSummary | null>(null);
+  const [deviceProfile, setDeviceProfile] = useState<LocalDeviceProfile | null>(null);
+  const [nicknameDraft, setNicknameDraft] = useState('');
+  const [deviceNameDraft, setDeviceNameDraft] = useState('');
+  const [linkedDevices, setLinkedDevices] = useState<LinkedDeviceRecord[]>([]);
+  const [refreshingDevices, setRefreshingDevices] = useState(false);
+
   const [endpointDraft, setEndpointDraft] = useState('');
   const [tokenDraft, setTokenDraft] = useState('');
   const [syncingSkill, setSyncingSkill] = useState(false);
@@ -56,11 +68,52 @@ export function UserCenterSection() {
   const [clearing, setClearing] = useState(false);
 
   const loadSummary = useCallback(async () => {
-    const data = await getUserCenterSummary();
+    const [data, profile, cachedDevices] = await Promise.all([
+      getUserCenterSummary(),
+      loadLocalDeviceProfile(),
+      loadCachedLinkedDevices(),
+    ]);
     setSummary(data);
     setEndpointDraft(data.cloudConfig.customEndpointUrl);
     setTokenDraft(data.cloudConfig.customBearerToken);
+    setDeviceProfile(profile);
+    setNicknameDraft(profile.userNickname);
+    setDeviceNameDraft(profile.deviceName);
+    setLinkedDevices(cachedDevices);
   }, []);
+
+  const handleSaveDeviceProfile = async () => {
+    hapticSelection();
+    const updated = await saveLocalDeviceProfile({
+      userNickname: nicknameDraft,
+      deviceName: deviceNameDraft,
+    });
+    setDeviceProfile(updated);
+    setNicknameDraft(updated.userNickname);
+    setDeviceNameDraft(updated.deviceName);
+    setStatusNote('设备名称与昵称已保存，下次网盘同步自动更新到关联设备列表');
+  };
+
+  const handleRefreshLinkedDevices = async () => {
+    if (refreshingDevices) return;
+    hapticSelection();
+    setRefreshingDevices(true);
+    setStatusNote('正在从 WebDAV 网盘同步已关联设备列表…');
+    try {
+      await saveLocalDeviceProfile({
+        userNickname: nicknameDraft,
+        deviceName: deviceNameDraft,
+      });
+      const devices = await webDavSyncEngine.refreshLinkedDevices();
+      setLinkedDevices(devices);
+      hapticSuccess();
+      setStatusNote(`已同步网盘设备列表，共 ${devices.length} 台关联设备`);
+    } catch (err: unknown) {
+      setStatusNote(err instanceof Error ? err.message : '刷新设备列表失败');
+    } finally {
+      setRefreshingDevices(false);
+    }
+  };
 
   useEffect(() => {
     void loadSummary();
@@ -118,14 +171,14 @@ export function UserCenterSection() {
       setClearModalOpen(false);
       setAlsoClearApiKey(false);
       hapticSuccess();
-      Alert.alert(
+      parroAlert(
         '数据已清除',
         alsoClearApiKey
           ? '已清空个人中心学习记录、自定义词书与 API Key（内置词库已保留）。'
           : '已清空个人中心学习记录与自定义词书，你的 API Key 已安全保留。'
       );
     } catch (err: unknown) {
-      Alert.alert('清除失败', err instanceof Error ? err.message : String(err));
+      parroAlert('清除失败', err instanceof Error ? err.message : String(err));
     } finally {
       setClearing(false);
     }
@@ -153,6 +206,139 @@ export function UserCenterSection() {
           </Text>
           <Text style={[styles.statLabel, { color: theme.textSecondary }]}>自定义词书</Text>
         </View>
+      </View>
+
+      {/* 本机身份与同网盘关联设备列表 */}
+      <View style={[styles.metaCard, { backgroundColor: theme.sunken, gap: 8 }]}>
+        <View style={styles.metaRow}>
+          <Text style={[styles.fieldTitle, { color: theme.textPrimary }]}>
+            本机身份与关联设备
+          </Text>
+          <Pressable
+            disabled={refreshingDevices}
+            onPress={() => void handleRefreshLinkedDevices()}
+            style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}
+          >
+            <LineIcon name="refresh-cw" size={12} color={theme.accent} />
+            <Text style={{ color: theme.accent, fontSize: 12, fontWeight: '700' }}>
+              {refreshingDevices ? '刷新中…' : '刷新设备'}
+            </Text>
+          </Pressable>
+        </View>
+        <Text style={{ color: theme.textTertiary, fontSize: 11, lineHeight: 16 }}>
+          多台设备配置同一个 WebDAV 网盘目录即自动归属同一用户（本机 ID：
+          {deviceProfile ? deviceProfile.deviceId.slice(0, 8) : '…'}）
+        </Text>
+
+        <View style={{ flexDirection: 'row', gap: 8 }}>
+          <TextInput
+            value={nicknameDraft}
+            onChangeText={setNicknameDraft}
+            placeholder="用户昵称"
+            placeholderTextColor={theme.textTertiary}
+            style={[
+              styles.input,
+              {
+                flex: 1,
+                backgroundColor: theme.card,
+                color: theme.textPrimary,
+                borderColor: theme.cardBorder,
+              },
+            ]}
+          />
+          <TextInput
+            value={deviceNameDraft}
+            onChangeText={setDeviceNameDraft}
+            placeholder="本机名称（如 主力手机）"
+            placeholderTextColor={theme.textTertiary}
+            style={[
+              styles.input,
+              {
+                flex: 1.2,
+                backgroundColor: theme.card,
+                color: theme.textPrimary,
+                borderColor: theme.cardBorder,
+              },
+            ]}
+          />
+          <Pressable
+            onPress={() => void handleSaveDeviceProfile()}
+            style={{
+              paddingHorizontal: 12,
+              borderRadius: radius.md,
+              backgroundColor: theme.mint,
+              alignItems: 'center',
+              justifyContent: 'center',
+            }}
+          >
+            <Text style={{ color: theme.onMint, fontSize: 12, fontWeight: '700' }}>保存</Text>
+          </Pressable>
+        </View>
+
+        {linkedDevices.length > 0 ? (
+          <View style={{ gap: 6, marginTop: 2 }}>
+            {linkedDevices.map((dev) => {
+              const isSelf = dev.deviceId === deviceProfile?.deviceId;
+              const platformLabel =
+                dev.platform === 'android' ? 'Android' : dev.platform === 'ios' ? 'iOS' : 'Web';
+              const syncDate =
+                dev.lastSyncAt > 0
+                  ? new Date(dev.lastSyncAt).toLocaleString('zh-CN', {
+                      month: 'numeric',
+                      day: 'numeric',
+                      hour: '2-digit',
+                      minute: '2-digit',
+                    })
+                  : '未同步';
+              return (
+                <View
+                  key={dev.deviceId}
+                  style={{
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    paddingHorizontal: 10,
+                    paddingVertical: 7,
+                    borderRadius: radius.sm,
+                    backgroundColor: theme.card,
+                    borderWidth: StyleSheet.hairlineWidth,
+                    borderColor: isSelf ? theme.accent : theme.cardBorder,
+                  }}
+                >
+                  <View style={{ flex: 1 }}>
+                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                      <Text style={{ color: theme.textPrimary, fontSize: 12.5, fontWeight: '700' }}>
+                        {dev.deviceName}
+                      </Text>
+                      {isSelf ? (
+                        <View
+                          style={{
+                            paddingHorizontal: 5,
+                            paddingVertical: 1,
+                            borderRadius: 999,
+                            backgroundColor: theme.mint,
+                          }}
+                        >
+                          <Text style={{ color: theme.onMint, fontSize: 10, fontWeight: '700' }}>
+                            本机
+                          </Text>
+                        </View>
+                      ) : null}
+                    </View>
+                    <Text style={{ color: theme.textTertiary, fontSize: 11, marginTop: 1 }}>
+                      {dev.userNickname} · {platformLabel} · v{dev.appVersion}
+                    </Text>
+                  </View>
+                  <Text style={{ color: theme.textSecondary, fontSize: 11 }}>{syncDate}</Text>
+                </View>
+              );
+            })}
+          </View>
+        ) : (
+          <Text style={{ color: theme.textTertiary, fontSize: 11 }}>
+            当前仅显示本机（{deviceProfile?.deviceName ?? '本机'}）；配置 WebDAV 同步一次后即可列出全部同账号设备。
+          </Text>
+        )}
       </View>
 
       {/* API Key 与 Skill 状态 */}

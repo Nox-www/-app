@@ -40,6 +40,7 @@ import {
 import type { UserProficiencyProfile, Word } from '@core/contracts/types';
 import { useAppTheme } from '@core/state/appStore';
 import { fontSize, radius, spacing, type AppTheme } from '@core/theme/theme';
+import { parroAlert } from '@core/ui';
 
 import { describeAiError } from './AiClient';
 import {
@@ -370,7 +371,7 @@ export function UniversalAiWordCard({
   );
 
   const handleClearHistory = useCallback(() => {
-    Alert.alert(
+    parroAlert(
       '清空这个单词的追问笔记？',
       '只删除追问对话，不影响已经缓存的 AI 词卡，也不影响学习进度。',
       [

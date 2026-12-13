@@ -32,19 +32,43 @@ export default function PluginRouteScreen() {
     .find((featureRoute) => normalizePath(featureRoute.path) === path);
 
   const Component = matched?.Component ?? null;
+  const isQuizPluginRoute = path === 'spelling-dictation' || path === 'choice-quiz';
   const isSelfManagedFullScreen =
     matched?.fullScreen === true ||
     path === 'dictionary' ||
     path === 'miraa' ||
     path === 'ai-tutor' ||
     path === 'walkman' ||
-    path === 'pdf-export' ||
-    path === 'spelling-dictation' ||
-    path === 'choice-quiz';
+    path === 'pdf-export';
 
   if (Component !== null && isSelfManagedFullScreen) {
     return (
       <SafeAreaView style={[styles.safe, { backgroundColor: theme.bg }]} edges={['top', 'bottom']}>
+        <View style={styles.safe}>
+          <Component />
+        </View>
+      </SafeAreaView>
+    );
+  }
+
+  if (Component !== null && isQuizPluginRoute) {
+    return (
+      <SafeAreaView style={[styles.safe, { backgroundColor: theme.bg }]} edges={['top', 'bottom']}>
+        <View style={[styles.header, { borderBottomColor: theme.divider }]}>
+          <Pressable
+            hitSlop={8}
+            onPress={() => {
+              if (router.canGoBack()) router.back();
+              else router.replace('/');
+            }}
+          >
+            <Text style={[styles.backText, { color: theme.accent }]}>‹ 返回</Text>
+          </Pressable>
+          <Text style={[styles.headerTitle, { color: theme.textPrimary }]} numberOfLines={1}>
+            {matched?.title ?? '测验'}
+          </Text>
+          <View style={styles.headerSpacer} />
+        </View>
         <View style={styles.safe}>
           <Component />
         </View>

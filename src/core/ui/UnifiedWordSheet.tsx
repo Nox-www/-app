@@ -104,6 +104,9 @@ export function UnifiedWordSheetHost() {
 
   const customMeanings = useUserContentStore((s) => s.customMeanings);
   const setCustomMeaning = useUserContentStore((s) => s.setCustomMeaning);
+  const favorites = useUserContentStore((s) => s.favorites);
+  const addFavorite = useUserContentStore((s) => s.addFavorite);
+  const removeFavorite = useUserContentStore((s) => s.removeFavorite);
 
   const payload = useWordSheetStore((s) => s.payload);
   const closeWordSheet = useWordSheetStore((s) => s.closeWordSheet);
@@ -311,16 +314,32 @@ export function UnifiedWordSheetHost() {
 
   const hasCustomMeaning = Boolean(wordId && customMeanings[wordId]?.trim());
 
+  const savedWordFavorite = useMemo(
+    () => favorites.find((f) => f.wordId === wordId && f.title === '收藏单词') ?? null,
+    [favorites, wordId]
+  );
+  const isWordBookmarked = savedWordFavorite !== null;
+
   const handleToggleStar = useCallback(async () => {
-    if (!wordId) return;
+    if (!wordId || !spelling) return;
     hapticSelection();
-    const curr = await getOrCreateWordProgress(wordId);
-    const next = await upsertWordProgress({
-      ...curr,
-      inVocabNotebook: !curr.inVocabNotebook,
+    if (savedWordFavorite) {
+      await removeFavorite(savedWordFavorite.id);
+      return;
+    }
+    const meaningSummary = formatConciseMeaningLine(
+      dictMeanings,
+      customMeanings[wordId]
+    );
+    await addFavorite({
+      wordId,
+      spelling,
+      kind: 'ai_note',
+      title: '收藏单词',
+      content: meaningSummary || spelling,
     });
-    setInNotebook(next.inVocabNotebook);
-  }, [wordId]);
+    hapticSuccess();
+  }, [addFavorite, customMeanings, dictMeanings, removeFavorite, savedWordFavorite, spelling, wordId]);
 
   const handleAddTomorrow = useCallback(async () => {
     if (!activePayload || !spelling || addedTomorrow) return;
@@ -511,10 +530,10 @@ export function UnifiedWordSheetHost() {
                 <View style={styles.headRight}>
                   <Pressable hitSlop={8} style={styles.iconBtn} onPress={() => void handleToggleStar()}>
                     <LineIcon
-                      name="star"
-                      size={20}
-                      filled={inNotebook}
-                      color={inNotebook ? theme.semantic.lemon.fg : theme.textTertiary}
+                      name="bookmark"
+                      size={19}
+                      filled={isWordBookmarked}
+                      color={isWordBookmarked ? theme.accent : theme.textTertiary}
                     />
                   </Pressable>
                   <Pressable hitSlop={8} style={styles.iconBtn} onPress={closeWordSheet}>

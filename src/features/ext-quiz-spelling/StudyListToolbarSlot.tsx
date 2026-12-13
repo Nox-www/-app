@@ -12,11 +12,10 @@ import React, { useCallback } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 import { useRouter } from 'expo-router';
 
+import { LineIcon } from '@core/components/LineIcon';
 import type { StudyList, Word } from '@core/contracts/types';
 import { useAppTheme } from '@core/state/appStore';
 import { fontSize, radius, spacing } from '@core/theme/theme';
-
-import { CHOICE_ROUTE_PATH, SPELLING_ROUTE_PATH } from './types';
 
 export interface StudyListToolbarSlotProps {
   list: StudyList;
@@ -30,11 +29,11 @@ export function StudyListToolbarSlot({ list, words }: StudyListToolbarSlotProps)
   const count = words.length > 0 ? words.length : list.wordIds.length;
 
   const goSpelling = useCallback(() => {
-    router.push({ pathname: '/plugin/' + SPELLING_ROUTE_PATH, params: { listId: list.id } });
+    router.push({ pathname: '/study/quiz', params: { listId: list.id, tab: 'spelling' } });
   }, [router, list.id]);
 
   const goChoice = useCallback(() => {
-    router.push({ pathname: '/plugin/' + CHOICE_ROUTE_PATH, params: { listId: list.id } });
+    router.push({ pathname: '/study/quiz', params: { listId: list.id, tab: 'choice' } });
   }, [router, list.id]);
 
   if (count <= 0) return null;
@@ -49,8 +48,9 @@ export function StudyListToolbarSlot({ list, words }: StudyListToolbarSlotProps)
         ]}
         onPress={goSpelling}
       >
+        <LineIcon name="edit-3" size={13} color={theme.accent} />
         <Text style={[styles.pillText, { color: theme.accent }]}>
-          ✍ 本组默写 · {String(count)}
+          本组默写 · {String(count)}
         </Text>
       </Pressable>
 
@@ -62,8 +62,9 @@ export function StudyListToolbarSlot({ list, words }: StudyListToolbarSlotProps)
         ]}
         onPress={goChoice}
       >
+        <LineIcon name="check-circle" size={13} color={theme.textSecondary} />
         <Text style={[styles.pillText, { color: theme.textSecondary }]}>
-          ⚡ 本组互选 · {String(count)}
+          本组互选 · {String(count)}
         </Text>
       </Pressable>
     </View>
@@ -78,6 +79,9 @@ const styles = StyleSheet.create({
     paddingBottom: spacing.sm,
   },
   pill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
     borderWidth: 1,
     borderRadius: radius.pill,
     paddingHorizontal: spacing.md,

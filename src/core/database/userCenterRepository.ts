@@ -7,13 +7,17 @@
  *   - 提供「清除数据」能力，支持显式勾选「是否同时清除 API Key」
  */
 
+import { Platform } from 'react-native';
+
 import { PluginKVStore } from './PluginKVStore';
-import { initDatabase, withExclusiveTransaction } from './schema';
+import { getDeviceId, initDatabase, withExclusiveTransaction } from './schema';
 
 export const USER_CENTER_PLUGIN_ID = 'user_center';
 const CLOUD_CONFIG_KEY = 'skill_cloud_config_v1';
 const SKILL_ARCHIVE_KEY = 'skill_archive_v1';
 const API_VAULT_KEY = 'api_key_vault_v1';
+const DEVICE_PROFILE_KEY = 'device_profile_v1';
+const LINKED_DEVICES_KEY = 'linked_devices_cache_v1';
 
 const BUILTIN_BOOK_IDS = new Set([
   'book_cet4_core',
@@ -514,4 +518,87 @@ export async function importFullPersonalBackupJson(rawJson: string): Promise<{
     kv: pluginKv.length,
     extras: extraWords.length,
   };
+}
+
+// ==========================================================
+// 多设备身份档案与云端设备列表缓存（配合 WebDAV devices.json）
+// ==========================================================
+
+export interface LocalDeviceProfile {
+  deviceId: string;
+  deviceName: string;
+  userNickname: string;
+  platform: 'android' | 'ios' | 'web';
+}
+
+export interface LinkedDeviceRecord {
+  deviceId: string;
+  deviceName: string;
+  userNickname: string;
+  platform: 'android' | 'ios' | 'web';
+  appVersion: string;
+  lastSyncAt: number;
+}
+
+function defaultDeviceName(): string {
+  if (Platform.OS === 'android') return 'Android 设备';
+  if (Platform.OS === 'ios') return 'iOS 设备';
+  return '电脑浏览器';
+}
+
+function currentPlatformTag(): 'android' | 'ios' | 'web' {
+  if (Platform.OS === 'android') return 'android';
+  if (Platform.OS === 'ios') return 'ios';
+  return 'web';
+}
+
+export async function loadLocalDeviceProfile(): Promise<LocalDeviceProfile> {
+  const deviceId = await getDeviceId();
+  const stored = await PluginKVStore.get<Partial<LocalDeviceProfile>>(
+    USER_CENTER_PLUGIN_ID,
+    DEVICE_PROFILE_KEY
+  );
+  return {
+    deviceId,
+    deviceName:
+      typeof stored?.deviceName === 'string' && stored.deviceName.trim().length > 0
+        ? stored.deviceName.trim()
+        : defaultDeviceName(),
+    userNickname:
+      typeof stored?.userNickname === 'string' && stored.userNickname.trim().length > 0
+        ? stored.userNickname.trim()
+        : 'Parro 学习者',
+    platform: currentPlatformTag(),
+  };
+}
+
+export async function saveLocalDeviceProfile(
+  patch: Partial<Pick<LocalDeviceProfile, 'deviceName' | 'userNickname'>>
+): Promise<LocalDeviceProfile> {
+  const curr = await loadLocalDeviceProfile();
+  const next: LocalDeviceProfile = {
+    ...curr,
+    deviceName:
+      typeof patch.deviceName === 'string' && patch.deviceName.trim().length > 0
+        ? patch.deviceName.trim().slice(0, 32)
+        : curr.deviceName,
+    userNickname:
+      typeof patch.userNickname === 'string' && patch.userNickname.trim().length > 0
+        ? patch.userNickname.trim().slice(0, 24)
+        : curr.userNickname,
+  };
+  await PluginKVStore.set(USER_CENTER_PLUGIN_ID, DEVICE_PROFILE_KEY, next);
+  return next;
+}
+
+export async function loadCachedLinkedDevices(): Promise<LinkedDeviceRecord[]> {
+  const raw = await PluginKVStore.get<LinkedDeviceRecord[]>(
+    USER_CENTER_PLUGIN_ID,
+    LINKED_DEVICES_KEY
+  );
+  return Array.isArray(raw) ? raw : [];
+}
+
+export async function saveCachedLinkedDevices(devices: LinkedDeviceRecord[]): Promise<void> {
+  await PluginKVStore.set(USER_CENTER_PLUGIN_ID, LINKED_DEVICES_KEY, devices);
 }

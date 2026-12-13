@@ -12,7 +12,6 @@
  */
 
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Alert } from 'react-native';
 import {
   createAudioPlayer,
   RecordingPresets,
@@ -30,6 +29,7 @@ import type { EchoPracticeRecord, MediaEpisode, SubtitleCue } from '@core/contra
 import { eventBus } from '@core/event-bus/EventBus';
 import { addExtraWordForDate, tomorrowKey } from '@core/database/repositories';
 import { useAppStore } from '@core/state/appStore';
+import { parroAlert } from '@core/ui';
 import {
   loadAiCoachSettings,
   useAiCoachSettingsStore,
@@ -48,18 +48,25 @@ import {
 } from './engine';
 import {
   attachTextToEpisode,
+  defaultTitleFromAssetName,
   deleteEpisode as deleteEpisodeData,
   echoRecordingFile,
-  importDocumentFlow,
+  finalizeDocumentImport,
+  finalizeMediaImport,
   importImageOcrFlow,
-  importMediaFlow,
   importPastedText,
   listEpisodeSummaries,
   loadEchoRecords,
   loadEpisode,
+  pickDocumentAsset,
+  pickMediaAsset,
+  renameEpisodeData,
   saveEpisode,
   upsertEchoRecord,
+  type MediaSubtitleImportMode,
+  type PickedAsset,
 } from './importer';
+import { generateAiSubtitlesWithLocalVad } from './vadSubtitlePipeline';
 import {
   DEFAULT_STUDIO_PREFS,
   INITIAL_ECHO_STATE,
@@ -86,13 +93,10 @@ export interface WordSheetState {
   loading: boolean;
 }
 
-function confirmSubtitleDialog(): Promise<boolean> {
-  return new Promise<boolean>((resolve) => {
-    Alert.alert('挂载字幕？', '是否为这段音视频选择 SRT / VTT 字幕文件？（也可稍后粘贴正文）', [
-      { text: '暂不', style: 'cancel', onPress: () => resolve(false) },
-      { text: '选择字幕', onPress: () => resolve(true) },
-    ]);
-  });
+export interface PendingStudioImport {
+  kind: 'media' | 'doc';
+  asset: PickedAsset;
+  defaultTitle: string;
 }
 
 function audioClockOf(player: AudioPlayer): MediaClock {
@@ -145,6 +149,9 @@ export function useMiraaStudio() {
   const [echo, setEcho] = useState<EchoState>(INITIAL_ECHO_STATE);
   const [allEchoRecords, setAllEchoRecords] = useState<EchoPracticeRecord[]>([]);
   const [importing, setImporting] = useState<string | null>(null);
+  const [pendingImport, setPendingImport] = useState<PendingStudioImport | null>(null);
+  const [generatingSubtitles, setGeneratingSubtitles] = useState<string | null>(null);
+  const subtitleSignalRef = useRef<{ cancelled: boolean }>({ cancelled: false });
   const [preparingTrack, setPreparingTrack] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const [wordSheet, setWordSheet] = useState<WordSheetState | null>(null);
@@ -365,15 +372,145 @@ export function useMiraaStudio() {
     [openEpisode, refreshEpisodes, showToast]
   );
 
+  const generateAiSubtitlesForEpisode = useCallback(
+    async (targetEpisode?: MediaEpisode) => {
+      const ep = targetEpisode ?? episodeRef.current;
+      if (ep === null || ep.localUriOrUrl.length === 0) {
+        showToast('当前素材没有本地音视频文件');
+        return;
+      }
+      if (generatingSubtitles !== null) return;
+
+      const signal = { cancelled: false };
+      subtitleSignalRef.current = signal;
+      setGeneratingSubtitles('准备本地硬件抽轨与声学 VAD 切片…');
+
+      try {
+        const finalCues = await generateAiSubtitlesWithLocalVad({
+          mediaUri: ep.localUriOrUrl,
+          fallbackAiConfig: prefsRef.current.ai,
+          signal,
+          onProgress: (msg) => {
+            if (!signal.cancelled) setGeneratingSubtitles(msg);
+          },
+          onPartialCues: async (partialCues) => {
+            if (signal.cancelled) return;
+            const latestBase = episodeRef.current?.id === ep.id ? episodeRef.current : ep;
+            const saved = await saveEpisode({ ...latestBase, cues: partialCues });
+            if (episodeRef.current?.id === ep.id) {
+              episodeRef.current = saved;
+              setEpisode(saved);
+              engine.updateEpisode(saved);
+            }
+          },
+        });
+        if (!signal.cancelled && finalCues.length > 0) {
+          await refreshEpisodes();
+          showToast(`AI 双语字幕已全部生成并精准对齐（共 ${finalCues.length} 句）`);
+        }
+      } catch (error: unknown) {
+        if (!signal.cancelled) {
+          showToast(error instanceof Error ? error.message : String(error));
+        }
+      } finally {
+        if (subtitleSignalRef.current === signal) {
+          setGeneratingSubtitles(null);
+        }
+      }
+    },
+    [engine, generatingSubtitles, refreshEpisodes, showToast]
+  );
+
   const importMedia = useCallback(() => {
-    void runImport((onProgress) =>
-      importMediaFlow({ confirmSubtitle: confirmSubtitleDialog, onProgress })
-    );
-  }, [runImport]);
+    void (async () => {
+      try {
+        const asset = await pickMediaAsset();
+        if (!asset) return;
+        setPendingImport({
+          kind: 'media',
+          asset,
+          defaultTitle: defaultTitleFromAssetName(asset.name),
+        });
+      } catch (error: unknown) {
+        showToast(error instanceof Error ? error.message : String(error));
+      }
+    })();
+  }, [showToast]);
 
   const importDocument = useCallback(() => {
-    void runImport((onProgress) => importDocumentFlow(onProgress, prefsRef.current.ai));
-  }, [runImport]);
+    void (async () => {
+      try {
+        const asset = await pickDocumentAsset();
+        if (!asset) return;
+        setPendingImport({
+          kind: 'doc',
+          asset,
+          defaultTitle: defaultTitleFromAssetName(asset.name),
+        });
+      } catch (error: unknown) {
+        showToast(error instanceof Error ? error.message : String(error));
+      }
+    })();
+  }, [showToast]);
+
+  const cancelPendingImport = useCallback(() => {
+    setPendingImport(null);
+  }, []);
+
+  const confirmPendingImport = useCallback(
+    async (params: { title: string; subtitleMode?: MediaSubtitleImportMode }) => {
+      const pending = pendingImport;
+      if (!pending) return;
+      setPendingImport(null);
+
+      let importedEp: MediaEpisode | null = null;
+      const wantAiVad = pending.kind === 'media' && params.subtitleMode === 'ai_vad';
+
+      await runImport(async (onProgress) => {
+        if (pending.kind === 'media') {
+          const out = await finalizeMediaImport(pending.asset, {
+            customTitle: params.title,
+            subtitleMode: params.subtitleMode ?? 'ai_vad',
+            onProgress,
+          });
+          importedEp = out.episode;
+          return out;
+        }
+        const out = await finalizeDocumentImport(pending.asset, {
+          customTitle: params.title,
+          onProgress,
+          aiCfg: prefsRef.current.ai,
+        });
+        importedEp = out.episode;
+        return out;
+      });
+
+      if (wantAiVad && importedEp !== null) {
+        void generateAiSubtitlesForEpisode(importedEp);
+      }
+    },
+    [generateAiSubtitlesForEpisode, pendingImport, runImport]
+  );
+
+  const renameEpisode = useCallback(
+    async (id: string, newTitle: string) => {
+      const trimmed = newTitle.trim();
+      if (!trimmed) {
+        showToast('请输入有效的素材名称');
+        return;
+      }
+      const updated = await renameEpisodeData(id, trimmed);
+      if (updated) {
+        await refreshEpisodes();
+        if (episodeRef.current?.id === id) {
+          episodeRef.current = updated;
+          setEpisode(updated);
+        }
+        showToast('名称已修改');
+      }
+    },
+    [refreshEpisodes, showToast]
+  );
 
   const importImageOcr = useCallback(() => {
     void runImport((onProgress) => importImageOcrFlow(prefsRef.current.ai, onProgress));
@@ -440,13 +577,15 @@ export function useMiraaStudio() {
 
   const removeEpisode = useCallback(
     (id: string) => {
-      Alert.alert('删除本篇？', '媒体文件、正文与跟读记录都会移除（不影响已加入的生词）。', [
+      parroAlert('删除该素材？', '媒体文件、双语字幕与跟读记录都会移除（不影响已加入词本的生词）。', [
         { text: '取消', style: 'cancel' },
         {
-          text: '删除',
+          text: '删除素材',
           style: 'destructive',
           onPress: () => {
             void (async () => {
+              subtitleSignalRef.current.cancelled = true;
+              setGeneratingSubtitles(null);
               if (episodeRef.current?.id === id) closeEpisode();
               await deleteEpisodeData(id);
               await refreshEpisodes();
@@ -695,6 +834,8 @@ export function useMiraaStudio() {
     echo,
     allEchoRecords,
     importing,
+    pendingImport,
+    generatingSubtitles,
     preparingTrack,
     toast,
     wordSheet,
@@ -709,6 +850,10 @@ export function useMiraaStudio() {
     // 导入 / 书库
     importMedia,
     importDocument,
+    cancelPendingImport,
+    confirmPendingImport,
+    renameEpisode,
+    generateAiSubtitlesForEpisode,
     importImageOcr,
     importText,
     attachText,

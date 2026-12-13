@@ -27,7 +27,14 @@
  *     永不进入同步包：既不覆盖对方设备ID，也不把云盘密码上传到云盘。
  */
 
+import Constants from 'expo-constants';
 import { Platform } from 'react-native';
+
+import {
+  loadLocalDeviceProfile,
+  saveCachedLinkedDevices,
+  type LinkedDeviceRecord,
+} from '@core/database/userCenterRepository';
 import * as DocumentPicker from 'expo-document-picker';
 import { File, Paths } from 'expo-file-system';
 import * as Sharing from 'expo-sharing';
@@ -739,7 +746,7 @@ class WebDavClient {
     return this.baseUrl + '/' + parts.join('/') + '/';
   }
 
-  private fileUrl(name: string): string {
+  public fileUrl(name: string): string {
     return this.dirUrl() + encodeURIComponent(name);
   }
 
@@ -1595,6 +1602,13 @@ export class WebDavSyncEngine {
       }
     }
 
+    // 静默登记并拉取同网盘下的已关联设备列表（devices.json），不影响主同步结果
+    try {
+      await this.syncDeviceRegistryWithClient(client, deviceId);
+    } catch (error: unknown) {
+      console.warn('[WebDavSyncEngine] 更新设备登记表失败（不影响同步结果）：', error);
+    }
+
     const finishedAt = nowMs();
     const message = buildResultMessage(push.records, push.files.length, pull.files, pull.records, pull.merge);
     const result: SyncResult = {
@@ -1628,6 +1642,65 @@ export class WebDavSyncEngine {
     });
 
     return result;
+  }
+
+  /** 读取并更新同网盘目录下的 devices.json，登记本机身份并返回全部已关联设备 */
+  private async syncDeviceRegistryWithClient(
+    client: WebDavClient,
+    deviceId: string
+  ): Promise<LinkedDeviceRecord[]> {
+    const profile = await loadLocalDeviceProfile();
+    const appVersion =
+      typeof Constants.expoConfig?.version === 'string' && Constants.expoConfig.version.trim()
+        ? Constants.expoConfig.version.trim()
+        : '3.0.5';
+
+    let existing: LinkedDeviceRecord[] = [];
+    try {
+      const raw = await client.getText(client.fileUrl('devices.json'));
+      const parsed = JSON.parse(stripBom(raw)) as { devices?: LinkedDeviceRecord[] } | LinkedDeviceRecord[];
+      if (Array.isArray(parsed)) existing = parsed;
+      else if (parsed && Array.isArray(parsed.devices)) existing = parsed.devices;
+    } catch {
+      existing = [];
+    }
+
+    const byId = new Map<string, LinkedDeviceRecord>();
+    for (const item of existing) {
+      if (item && typeof item.deviceId === 'string' && item.deviceId.trim().length > 0) {
+        byId.set(item.deviceId, item);
+      }
+    }
+
+    const now = nowMs();
+    byId.set(deviceId, {
+      deviceId,
+      deviceName: profile.deviceName,
+      userNickname: profile.userNickname,
+      platform: profile.platform,
+      appVersion,
+      lastSyncAt: now,
+    });
+
+    const merged = Array.from(byId.values()).sort((a, b) => (b.lastSyncAt ?? 0) - (a.lastSyncAt ?? 0));
+    await client.putJson(
+      'devices.json',
+      JSON.stringify({ schemaVersion: 1, updatedAt: now, devices: merged }, null, 2)
+    );
+    await saveCachedLinkedDevices(merged);
+    return merged;
+  }
+
+  /** 手动刷新并上报本机设备到网盘 devices.json（供个人中心调用） */
+  async refreshLinkedDevices(): Promise<LinkedDeviceRecord[]> {
+    const config = await this.loadConfig();
+    if (!config.enabled || config.baseUrl.trim().length === 0) {
+      throw new SyncError('config', '尚未开启或配置 WebDAV 网盘同步');
+    }
+    const deviceId = await getDeviceId();
+    const client = new WebDavClient(config);
+    await client.ensureRemoteDir();
+    return this.syncDeviceRegistryWithClient(client, deviceId);
   }
 
   // --------------------------------------------------------

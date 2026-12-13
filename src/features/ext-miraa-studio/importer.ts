@@ -84,7 +84,26 @@ export function echoRecordingFile(episodeId: string, cueId: string): File {
 // 1. 文件选择与媒体探测
 // ==========================================================
 
-type PickedAsset = DocumentPicker.DocumentPickerAsset;
+export type PickedAsset = DocumentPicker.DocumentPickerAsset;
+
+export function defaultTitleFromAssetName(name: string): string {
+  return titleOf(name);
+}
+
+export async function pickMediaAsset(): Promise<PickedAsset | null> {
+  return pickOne(['audio/*', 'video/*']);
+}
+
+export async function pickDocumentAsset(): Promise<PickedAsset | null> {
+  return pickOne([
+    'application/pdf',
+    'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    'text/plain',
+    'image/jpeg',
+    'image/png',
+    'image/webp',
+  ]);
+}
 
 async function pickOne(type: string | string[]): Promise<PickedAsset | null> {
   const result = await DocumentPicker.getDocumentAsync({
@@ -115,20 +134,59 @@ function detectMediaType(asset: PickedAsset): 'audio' | 'video' {
   return VIDEO_EXTENSIONS.has(extensionOf(asset.name)) ? 'video' : 'audio';
 }
 
-/** 把选中的媒体拷贝进持久媒体库（cache 会被系统清理，必须落 document） */
-async function copyMediaToLibrary(asset: PickedAsset): Promise<File> {
+/** 把选中的媒体拷贝进持久媒体库（Native 落 document 目录；Web 转为高速 Blob URL） */
+async function copyMediaToLibraryUri(asset: PickedAsset): Promise<string> {
+  if (Platform.OS === 'web') {
+    if (asset.uri.startsWith('blob:')) return asset.uri;
+    try {
+      const resp = await fetch(asset.uri);
+      const blob = await resp.blob();
+      return URL.createObjectURL(blob);
+    } catch {
+      return asset.uri;
+    }
+  }
   const ext = extensionOf(asset.name) || '.bin';
   const dest = new File(getMediaDir(), makeId('media') + ext);
   await new File(asset.uri).copy(dest);
-  return dest;
+  return dest.uri;
+}
+
+async function readPickedTextUri(uri: string): Promise<string> {
+  if (Platform.OS === 'web') {
+    const resp = await fetch(uri);
+    return resp.text();
+  }
+  return new File(uri).text();
 }
 
 async function wait(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-/** 用 expo-audio / expo-video 探测媒体时长（严禁 expo-av） */
+/** 用 HTML5 Media (Web) 或 expo-audio / expo-video (Native) 探测媒体时长（严禁 expo-av） */
 async function probeDurationMs(uri: string, mediaType: 'audio' | 'video'): Promise<number> {
+  if (Platform.OS === 'web' && typeof document !== 'undefined') {
+    return new Promise<number>((resolve) => {
+      const el = document.createElement(mediaType);
+      let done = false;
+      const finish = (ms: number) => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        el.removeAttribute('src');
+        resolve(ms);
+      };
+      const timer = setTimeout(() => finish(0), 5000);
+      el.preload = 'metadata';
+      el.onloadedmetadata = () => {
+        const d = Number.isFinite(el.duration) && el.duration > 0 ? Math.round(el.duration * 1000) : 0;
+        finish(d);
+      };
+      el.onerror = () => finish(0);
+      el.src = uri;
+    });
+  }
   const deadline = Date.now() + 10000;
   if (mediaType === 'audio') {
     const player = createAudioPlayer({ uri });
@@ -261,6 +319,14 @@ export async function deleteEpisode(id: string): Promise<void> {
   await writeIndex(summaries.filter((item) => item.id !== id));
 }
 
+export async function renameEpisodeData(id: string, newTitle: string): Promise<MediaEpisode | null> {
+  const ep = await loadEpisode(id);
+  if (ep === null) return null;
+  const cleaned = newTitle.trim();
+  if (!cleaned) return ep;
+  return saveEpisode({ ...ep, title: cleaned });
+}
+
 // ==========================================================
 // 3. Echo 跟读记录持久化
 // ==========================================================
@@ -302,52 +368,55 @@ export function cuesFromAnyText(rawText: string): SubtitleCue[] {
   return cuesFromArticle(rawText);
 }
 
-/**
- * 🎬 音视频导入（MP3/MP4 + 可选 SRT/VTT）。
- * confirmSubtitle 由 UI 提供（Alert 二选一），保持 importer 无 UI 依赖。
- */
-export async function importMediaFlow(options: {
-  confirmSubtitle: () => Promise<boolean>;
-  onProgress: ImportProgress;
-}): Promise<ImportOutcome | null> {
-  const asset = await pickOne(['audio/*', 'video/*']);
-  if (asset === null) return null;
+export type MediaSubtitleImportMode = 'ai_vad' | 'srt_file' | 'none';
 
+/**
+ * 🎬 音视频导入（支持自定义命名 + 三种字幕模式：AI 本地 VAD 自动生成 / 选择 SRT 文件 / 仅导入媒体）
+ */
+export async function finalizeMediaImport(
+  asset: PickedAsset,
+  options: {
+    customTitle?: string;
+    subtitleMode: MediaSubtitleImportMode;
+    onProgress: ImportProgress;
+  }
+): Promise<ImportOutcome> {
   const mediaType = detectMediaType(asset);
   options.onProgress('拷贝媒体到素材库…');
-  const mediaFile = await copyMediaToLibrary(asset);
+  const mediaUri = await copyMediaToLibraryUri(asset);
   options.onProgress('读取媒体时长…');
-  const durationMs = await probeDurationMs(mediaFile.uri, mediaType);
+  const durationMs = await probeDurationMs(mediaUri, mediaType);
 
   let cues: SubtitleCue[] = [];
   let warning: string | null = null;
-  const wantSubtitle = await options.confirmSubtitle();
-  if (wantSubtitle) {
+  if (options.subtitleMode === 'srt_file') {
     options.onProgress('选择 SRT / VTT 字幕文件…');
     const subAsset = await pickOne('*/*');
     if (subAsset !== null) {
       try {
-        const subText = await new File(subAsset.uri).text();
+        const subText = await readPickedTextUri(subAsset.uri);
         cues = parseSubtitle(subText);
         if (cues.length === 0) {
-          warning = '字幕文件没有解析出英文句子，可稍后在阅读器里粘贴正文补齐。';
+          warning = '字幕文件没有解析出英文句子，可在播放器内点「AI 生成双语字幕」自动生成。';
         }
       } catch (error: unknown) {
         warning = '字幕读取失败：' + (error instanceof Error ? error.message : String(error));
       }
     }
   }
-  if (cues.length === 0 && warning === null) {
-    warning = '未挂载字幕：可在阅读器里粘贴英文正文，自动按词长估算对齐到音频。';
-  }
 
-  options.onProgress('生成文章流…');
+  const finalTitle =
+    typeof options.customTitle === 'string' && options.customTitle.trim().length > 0
+      ? options.customTitle.trim()
+      : titleOf(asset.name);
+
+  options.onProgress('生成精听素材…');
   const episode = await saveEpisode(
     buildEpisode({
-      title: titleOf(asset.name),
+      title: finalTitle,
       mediaType,
       sourceType: mediaType,
-      localUriOrUrl: mediaFile.uri,
+      localUriOrUrl: mediaUri,
       durationMs,
       cues,
     })
@@ -355,20 +424,34 @@ export async function importMediaFlow(options: {
   return { episode, warning };
 }
 
-/** 📄 PDF / Word(.docx) / TXT / 图片(.jpg/.png) 导入 */
-export async function importDocumentFlow(
-  onProgress: ImportProgress,
-  aiCfg?: AiApiConfig
-): Promise<ImportOutcome | null> {
-  const asset = await pickOne([
-    'application/pdf',
-    'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-    'text/plain',
-    'image/jpeg',
-    'image/png',
-    'image/webp',
-  ]);
+/** 保留旧签名兼容 */
+export async function importMediaFlow(options: {
+  confirmSubtitle: () => Promise<boolean>;
+  onProgress: ImportProgress;
+}): Promise<ImportOutcome | null> {
+  const asset = await pickMediaAsset();
   if (asset === null) return null;
+  const wantSub = await options.confirmSubtitle();
+  return finalizeMediaImport(asset, {
+    subtitleMode: wantSub ? 'srt_file' : 'none',
+    onProgress: options.onProgress,
+  });
+}
+
+/** 📄 PDF / Word(.docx) / TXT / 图片(.jpg/.png) 导入（支持自定义命名） */
+export async function finalizeDocumentImport(
+  asset: PickedAsset,
+  options: {
+    customTitle?: string;
+    onProgress: ImportProgress;
+    aiCfg?: AiApiConfig;
+  }
+): Promise<ImportOutcome> {
+  const { onProgress, aiCfg } = options;
+  const finalTitle =
+    typeof options.customTitle === 'string' && options.customTitle.trim().length > 0
+      ? options.customTitle.trim()
+      : titleOf(asset.name);
 
   const ext = extensionOf(asset.name);
   const isImage =
@@ -390,7 +473,7 @@ export async function importDocumentFlow(
     }
     const episode = await saveEpisode(
       buildEpisode({
-        title: titleOf(asset.name),
+        title: finalTitle,
         mediaType: 'audio',
         sourceType: 'image_ocr',
         localUriOrUrl: '',
@@ -410,7 +493,7 @@ export async function importDocumentFlow(
   onProgress('切分句子与词级对齐…');
   const episode = await saveEpisode(
     buildEpisode({
-      title: titleOf(asset.name),
+      title: finalTitle,
       mediaType: 'audio',
       sourceType: extracted.sourceType,
       localUriOrUrl: '',
@@ -419,6 +502,15 @@ export async function importDocumentFlow(
     })
   );
   return { episode, warning: null };
+}
+
+export async function importDocumentFlow(
+  onProgress: ImportProgress,
+  aiCfg?: AiApiConfig
+): Promise<ImportOutcome | null> {
+  const asset = await pickDocumentAsset();
+  if (asset === null) return null;
+  return finalizeDocumentImport(asset, { onProgress, aiCfg });
 }
 
 /** 🖼️ 图片 OCR 导入（真题/外刊截图 -> 多模态视觉 API 提取英文正文） */

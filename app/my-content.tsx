@@ -49,7 +49,7 @@ import {
 import { useAppStore, useAppTheme } from '@core/state/appStore';
 import { useUserContentStore } from '@core/state/userContentStore';
 import { fontSize, radius, spacing, type AppTheme } from '@core/theme/theme';
-import { hapticSelection, hapticSuccess } from '@core/ui';
+import { hapticSelection, hapticSuccess, parroAlert } from '@core/ui';
 import { formatConciseMeaningLine } from '@core/utils/conciseMeaning';
 
 type DrawerKind =
@@ -70,6 +70,7 @@ interface ExtraWordItem {
 function SwipeableVocabWordRow({
   word,
   theme,
+  unfamiliarCount = 0,
   canSwipeRemove,
   onPress,
   onLongPress,
@@ -78,6 +79,7 @@ function SwipeableVocabWordRow({
 }: {
   word: Word;
   theme: AppTheme;
+  unfamiliarCount?: number;
   canSwipeRemove: boolean;
   onPress: () => void;
   onLongPress: () => void;
@@ -172,9 +174,25 @@ function SwipeableVocabWordRow({
           }}
           onLongPress={onLongPress}
         >
-          <Text style={{ color: theme.textPrimary, fontSize: 16, fontWeight: '600' }}>
-            {word.spelling}
-          </Text>
+          <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
+            <Text style={{ color: theme.textPrimary, fontSize: 16, fontWeight: '600' }}>
+              {word.spelling}
+            </Text>
+            {unfamiliarCount > 0 ? (
+              <View
+                style={{
+                  paddingHorizontal: 7,
+                  paddingVertical: 2,
+                  borderRadius: 999,
+                  backgroundColor: theme.semantic.pink.bg,
+                }}
+              >
+                <Text style={{ color: theme.semantic.pink.fg, fontSize: 11, fontWeight: '700' }}>
+                  不熟 {unfamiliarCount}
+                </Text>
+              </View>
+            ) : null}
+          </View>
           <Text style={{ color: theme.textSecondary, fontSize: 13, marginTop: 4 }}>
             {formatConciseMeaningLine(word.meanings)}
           </Text>
@@ -201,6 +219,8 @@ export default function MyContentScreen() {
   const [totalLearnedAllBooks, setTotalLearnedAllBooks] = useState(0);
   const [notebookIds, setNotebookIds] = useState<string[]>([]);
   const [masteredIds, setMasteredIds] = useState<string[]>([]);
+  const [unfamiliarByWordId, setUnfamiliarByWordId] = useState<Record<string, number>>({});
+  const [learnedSortMode, setLearnedSortMode] = useState<'unfamiliar' | 'az'>('unfamiliar');
 
   const [drawerKind, setDrawerKind] = useState<DrawerKind>(null);
   const [drawerWords, setDrawerWords] = useState<Word[]>([]);
@@ -235,7 +255,18 @@ export default function MyContentScreen() {
     );
     setTotalLearnedAllBooks(learnedGlobal.length);
 
-    setNotebookIds(allProgress.filter((p) => p.inVocabNotebook).map((p) => p.wordId));
+    const unfamMap: Record<string, number> = {};
+    for (const p of allProgress) {
+      unfamMap[p.wordId] = p.unfamiliarCount ?? 0;
+    }
+    setUnfamiliarByWordId(unfamMap);
+
+    // 方案 A：原「生词」栏升级为「已学单词」（全部学过且非熟知词，与熟知词严格互斥）
+    setNotebookIds(
+      learnedGlobal
+        .filter((p) => p.colorTag !== 'mastered_green')
+        .map((p) => p.wordId)
+    );
     setMasteredIds(
       allProgress.filter((p) => p.colorTag === 'mastered_green').map((p) => p.wordId)
     );
@@ -309,7 +340,7 @@ export default function MyContentScreen() {
   const handleAddTomorrowWords = async () => {
     const count = await addExtraWordsForTomorrow(extraDraft);
     if (count <= 0) {
-      Alert.alert('请输入英文单词', '支持单个单词或空格、换行、逗号批量粘贴。');
+      parroAlert('请输入英文单词', '支持单个单词或空格、换行、逗号批量粘贴。');
       return;
     }
     setExtraDraft('');
@@ -326,10 +357,25 @@ export default function MyContentScreen() {
     learned: `本书已学 (${bookLearnedIds.length} 词)`,
     pending: `本书待学 (${bookPendingIds.length} 词)`,
     extra_tomorrow: `明日额外单词 (${tomorrowExtras.length} 词)`,
-    notebook: `生词 (${notebookIds.length} 词)`,
+    notebook: `已学单词 (${notebookIds.length} 词)`,
     mastered: `熟知词 (${masteredIds.length} 词)`,
     favorites: `我的收藏 (${favorites.length} 条)`,
   };
+
+  const sortedDrawerWords = useMemo(() => {
+    if (drawerKind !== 'notebook') return drawerWords;
+    const copy = drawerWords.slice();
+    if (learnedSortMode === 'az') {
+      copy.sort((a, b) => a.spelling.localeCompare(b.spelling, 'en', { sensitivity: 'base' }));
+    } else {
+      copy.sort((a, b) => {
+        const diff = (unfamiliarByWordId[b.id] ?? 0) - (unfamiliarByWordId[a.id] ?? 0);
+        if (diff !== 0) return diff;
+        return a.spelling.localeCompare(b.spelling, 'en', { sensitivity: 'base' });
+      });
+    }
+    return copy;
+  }, [drawerKind, drawerWords, learnedSortMode, unfamiliarByWordId]);
 
   return (
     <SafeAreaView style={[styles.safe, { backgroundColor: theme.bg }]} edges={['top', 'bottom']}>
@@ -434,15 +480,15 @@ export default function MyContentScreen() {
           </Text>
         </View>
 
-        {/* 第二组：生词 / 熟知词 */}
+        {/* 第二组：已学单词 / 熟知词（严格互斥） */}
         <View style={[styles.groupCard, { backgroundColor: theme.card, borderColor: theme.cardBorder }]}>
           <Pressable
             style={[styles.row, { borderBottomColor: theme.divider }]}
             onPress={() => void openWordDrawer('notebook', notebookIds)}
           >
             <View style={styles.rowLeft}>
-              <LineIcon name="star" size={18} filled color={theme.swipeStar} />
-              <Text style={[styles.rowTitle, { color: theme.textPrimary }]}>生词</Text>
+              <LineIcon name="layers" size={18} color={theme.accent} />
+              <Text style={[styles.rowTitle, { color: theme.textPrimary }]}>已学单词</Text>
             </View>
             <View style={styles.rowRight}>
               <Text style={[styles.rowCount, { color: theme.textSecondary }]}>
@@ -663,13 +709,15 @@ export default function MyContentScreen() {
             />
           ) : (
             <FlatList<Word>
-              data={drawerWords}
+              data={sortedDrawerWords}
               keyExtractor={(item) => item.id}
               contentContainerStyle={styles.drawerList}
               ListHeaderComponent={
-                drawerKind === 'notebook' || drawerKind === 'mastered' ? (
+                drawerKind === 'notebook' ||
+                drawerKind === 'mastered' ||
+                drawerKind === 'learned' ? (
                   <View style={{ marginBottom: 12, gap: 10 }}>
-                    {drawerWords.length > 0 && (
+                    {sortedDrawerWords.length > 0 && (
                       <View style={{ flexDirection: 'row', gap: 10 }}>
                         <Pressable
                           style={({ pressed }) => [
@@ -696,14 +744,19 @@ export default function MyContentScreen() {
                               params: {
                                 mode: 'zh_to_en_flashcard',
                                 source: src,
-                                unitLabel: src === 'notebook' ? '生词本' : '熟知词',
+                                unitLabel:
+                                  src === 'notebook'
+                                    ? '已学单词'
+                                    : src === 'learned'
+                                      ? '本书已学'
+                                      : '熟知词',
                               },
                             });
                           }}
                         >
                           <LineIcon name="layers" size={16} color={theme.accent} />
                           <Text style={{ color: theme.textPrimary, fontSize: 14, fontWeight: '700' }}>
-                            闪卡复习 ({drawerWords.length})
+                            闪卡复习 ({sortedDrawerWords.length})
                           </Text>
                         </Pressable>
 
@@ -742,9 +795,55 @@ export default function MyContentScreen() {
                         </Pressable>
                       </View>
                     )}
-                    <Text style={{ color: theme.textTertiary, fontSize: 12 }}>
-                      向左滑动单词可移出并恢复为普通词（保留原不熟度）
-                    </Text>
+
+                    {drawerKind === 'notebook' && (
+                      <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
+                        <Text style={{ color: theme.textTertiary, fontSize: 12 }}>
+                          排序方式（不含熟知词）
+                        </Text>
+                        <View style={{ flexDirection: 'row', gap: 6 }}>
+                          {(
+                            [
+                              { key: 'unfamiliar', label: '不熟度↓' },
+                              { key: 'az', label: 'A → Z' },
+                            ] as const
+                          ).map((opt) => {
+                            const active = learnedSortMode === opt.key;
+                            return (
+                              <Pressable
+                                key={opt.key}
+                                onPress={() => {
+                                  hapticSelection();
+                                  setLearnedSortMode(opt.key);
+                                }}
+                                style={{
+                                  paddingHorizontal: 10,
+                                  paddingVertical: 4,
+                                  borderRadius: radius.pill,
+                                  backgroundColor: active ? theme.mint : theme.sunken,
+                                }}
+                              >
+                                <Text
+                                  style={{
+                                    color: active ? theme.onMint : theme.textSecondary,
+                                    fontSize: 11.5,
+                                    fontWeight: active ? '700' : '600',
+                                  }}
+                                >
+                                  {opt.label}
+                                </Text>
+                              </Pressable>
+                            );
+                          })}
+                        </View>
+                      </View>
+                    )}
+
+                    {drawerKind === 'mastered' && (
+                      <Text style={{ color: theme.textTertiary, fontSize: 12 }}>
+                        向左滑动单词可移出熟知词并恢复为学习中
+                      </Text>
+                    )}
                   </View>
                 ) : undefined
               }
@@ -752,7 +851,8 @@ export default function MyContentScreen() {
                 <SwipeableVocabWordRow
                   word={item}
                   theme={theme}
-                  canSwipeRemove={drawerKind === 'notebook' || drawerKind === 'mastered'}
+                  unfamiliarCount={drawerKind === 'notebook' ? (unfamiliarByWordId[item.id] ?? 0) : 0}
+                  canSwipeRemove={drawerKind === 'mastered'}
                   onPress={() => {
                     hapticSelection();
                     void audioService.speakWord(item.spelling, settings.accent);

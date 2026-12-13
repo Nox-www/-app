@@ -59,7 +59,7 @@ import {
 } from '@core/scheduler/reviewScheduleConfig';
 import { useAppStore, useAppTheme } from '@core/state/appStore';
 import { fontSize, radius, spacing, type AppTheme } from '@core/theme/theme';
-import { ToastBanner, hapticImpactMedium, hapticSelection, hapticSuccess } from '@core/ui';
+import { ToastBanner, hapticImpactMedium, hapticSelection, hapticSuccess, parroAlert } from '@core/ui';
 
 const FAVORITE_BOOKS_KV_KEY = 'favorite_wordbook_ids_v1';
 const PRESET_OFFSETS = PRESET_REVIEW_OFFSETS;
@@ -276,8 +276,8 @@ function SwipeableBookRow({
           }}
           delayLongPress={280}
         >
-          <View style={{ flex: 1, marginRight: 8 }}>
-            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5 }}>
+          <View style={{ flex: 1, minWidth: 0, marginRight: 8 }}>
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
               {favorited && <LineIcon name="star" size={13} filled color={theme.semantic.lemon.fg} />}
               <Text
                 style={{
@@ -290,6 +290,19 @@ function SwipeableBookRow({
               >
                 {book.title}
               </Text>
+              {selected && (
+                <View
+                  style={{
+                    paddingHorizontal: 6,
+                    paddingVertical: 1.5,
+                    borderRadius: 999,
+                    backgroundColor: theme.mint,
+                    flexShrink: 0,
+                  }}
+                >
+                  <Text style={{ color: theme.onMint, fontWeight: '700', fontSize: 10.5 }}>当前</Text>
+                </View>
+              )}
             </View>
             <Text
               style={{ color: theme.textSecondary, fontSize: 12, marginTop: 2 }}
@@ -298,7 +311,7 @@ function SwipeableBookRow({
               共 {book.totalWords} 词 · 每单元 {book.wordsPerList} 词 · {book.isShuffle ? '随机序' : '原书序'}
             </Text>
           </View>
-          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+          <View style={{ flexDirection: 'row', alignItems: 'center', flexShrink: 0 }}>
             <Pressable
               hitSlop={6}
               onPress={(e) => {
@@ -320,9 +333,6 @@ function SwipeableBookRow({
               <LineIcon name="sliders" size={11} color={theme.accent} />
               <Text style={{ color: theme.accent, fontSize: 11, fontWeight: '700' }}>排版</Text>
             </Pressable>
-            {selected && (
-              <Text style={{ color: theme.accent, fontWeight: '700', fontSize: 12 }}>当前</Text>
-            )}
           </View>
         </Pressable>
       </Animated.View>
@@ -566,7 +576,7 @@ export default function StudyPlanScreen() {
 
   const handleDeleteBook = (book: WordBook) => {
     if (books.length <= 1) {
-      Alert.alert('无法删除', '至少需要保留 1 本在学词书。');
+      parroAlert('无法删除', '至少需要保留 1 本在学词书。');
       return;
     }
     const performDelete = async () => {
@@ -586,13 +596,9 @@ export default function StudyPlanScreen() {
     };
 
     const msg = `确定删除词书《${book.title}》吗？删除后该词书及其单元分组将被移除（已学单词进度会保留）。`;
-    if (Platform.OS === 'web' && typeof window !== 'undefined') {
-      if (window.confirm(msg)) void performDelete();
-      return;
-    }
-    Alert.alert('删除词书', msg, [
+    parroAlert('删除词书', msg, [
       { text: '取消', style: 'cancel' },
-      { text: '删除', style: 'destructive', onPress: () => void performDelete() },
+      { text: '删除词书', style: 'destructive', onPress: () => void performDelete() },
     ]);
   };
 
@@ -620,12 +626,12 @@ export default function StudyPlanScreen() {
         outcome.unmatchedCount > 0
           ? `\n另有 ${outcome.unmatchedCount} 词未填写释义且词库暂无匹配`
           : '';
-      Alert.alert(
+      parroAlert(
         'Excel 导入成功',
         `已创建《${outcome.result.book.title}》，共 ${outcome.result.book.totalWords} 词${fillNote}${missNote}`
       );
     } catch (error: unknown) {
-      Alert.alert('导入失败', error instanceof Error ? error.message : String(error));
+      parroAlert('导入失败', error instanceof Error ? error.message : String(error));
     } finally {
       setImportingExcel(false);
     }
@@ -633,7 +639,7 @@ export default function StudyPlanScreen() {
 
   const handleImportText = async () => {
     if (!importBody.trim()) {
-      Alert.alert('请输入词表内容', '每行一个单词，例如：abandon v. 放弃（不填释义则自动匹配内置词库）');
+      parroAlert('请输入词表内容', '每行一个单词，例如：abandon v. 放弃（不填释义则自动匹配内置词库）');
       return;
     }
     try {
@@ -649,9 +655,9 @@ export default function StudyPlanScreen() {
       setSwitcherOpen(false);
       await loadPlan();
       void refreshToday();
-      Alert.alert('导入成功', `已创建《${res.book.title}》，共 ${res.book.totalWords} 词`);
+      parroAlert('导入成功', `已创建《${res.book.title}》，共 ${res.book.totalWords} 词`);
     } catch (error: unknown) {
-      Alert.alert('导入失败', error instanceof Error ? error.message : String(error));
+      parroAlert('导入失败', error instanceof Error ? error.message : String(error));
     }
   };
 
@@ -877,11 +883,11 @@ export default function StudyPlanScreen() {
         </ScrollView>
       </View>
 
-      {/* 修改/切换在学词书 & 自定义复习节奏弹窗 */}
+      {/* 修改/切换在学词书 & 自定义复习节奏弹窗（背景原地渐暗，避免整块黑底从下方上抬） */}
       <Modal
         visible={switcherOpen}
         transparent
-        animationType="slide"
+        animationType="fade"
         onRequestClose={() => setSwitcherOpen(false)}
       >
         <Pressable style={styles.sheetOverlay} onPress={() => setSwitcherOpen(false)}>
@@ -893,15 +899,18 @@ export default function StudyPlanScreen() {
             onPress={() => undefined}
           >
             <View style={styles.sheetHeaderRow}>
-              <View>
-                <Text style={[styles.sheetTitle, { color: theme.textPrimary }]}>
+              <View style={{ flex: 1, minWidth: 0, marginRight: 10 }}>
+                <Text style={[styles.sheetTitle, { color: theme.textPrimary }]} numberOfLines={1}>
                   切换在学词书 ({books.length})
                 </Text>
-                <Text style={{ color: theme.textTertiary, fontSize: 11, marginTop: 2 }}>
-                  左滑收藏/删除 · 长按词书修改每单元词量与原书序/随机序
+                <Text
+                  style={{ color: theme.textTertiary, fontSize: 11, marginTop: 2 }}
+                  numberOfLines={2}
+                >
+                  左滑收藏/删除 · 长按修改每单元词量与排序
                 </Text>
               </View>
-              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 14 }}>
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 12, flexShrink: 0 }}>
                 <Pressable
                   onPress={() => {
                     hapticSelection();
