@@ -32,6 +32,7 @@ const FRAME_MS = 20;
 const SAMPLES_PER_FRAME = (TARGET_SAMPLE_RATE * FRAME_MS) / 1000; // 320 samples
 const ASR_CONCURRENCY = 3;
 const ASR_TIMEOUT_MS = 25000;
+const SENSE_VOICE = 'FunAudioLLM/SenseVoiceSmall';
 
 interface SpeechIsland {
   startMs: number;
@@ -53,6 +54,7 @@ export interface VadPipelineOptions {
   fallbackAiConfig?: AiApiConfig;
   signal?: { cancelled: boolean };
   onProgress?: (statusText: string) => void;
+  onIncomplete?: (failed: number, reason: string) => void;
   /** 每完成一批识别/翻译实时回调，驱动播放器边听边刷出字幕并增量落库 */
   onPartialCues?: (cues: SubtitleCue[], doneCount: number, totalCount: number) => Promise<void> | void;
 }
@@ -72,10 +74,12 @@ async function resolveAsrCredentials(fallback?: AiApiConfig): Promise<ResolvedAs
   const apiKey = (unified.apiKey || fallback?.apiKey || '').trim();
   const baseUrl = (unified.baseUrl || fallback?.baseUrl || '').trim().replace(/\/+$/, '');
   const isSilicon = /siliconflow/i.test(baseUrl);
-  const sttModel = (
-    unified.sttModel ||
-    (isSilicon ? 'FunAudioLLM/SenseVoiceSmall' : 'whisper-1')
-  ).trim();
+  const configured = unified.sttModel.trim();
+  // Older settings may contain only the publisher name or the model suffix.
+  const useSenseVoice = isSilicon && (
+    !configured || /^(?:FunAudioLLM(?:\/SenseVoiceSmall)?|SenseVoiceSmall)$/i.test(configured)
+  );
+  const sttModel = useSenseVoice ? SENSE_VOICE : configured || 'whisper-1';
 
   if (!apiKey || !baseUrl) {
     throw new Error('请先在「我的 → 设置 → 统一 AI 接口中心」填写 API Key 与 BaseURL');
@@ -84,7 +88,8 @@ async function resolveAsrCredentials(fallback?: AiApiConfig): Promise<ResolvedAs
 }
 
 function resolveTranscriptionsEndpoint(baseUrl: string): string {
-  const clean = baseUrl.replace(/\/+$/, '').replace(/\/chat\/completions$/i, '');
+  const url = /^https?:\/\//i.test(baseUrl) ? baseUrl : 'https://' + baseUrl;
+  const clean = url.replace(/\/+$/, '').replace(/\/chat\/completions$/i, '');
   if (/\/audio\/transcriptions$/i.test(clean)) return clean;
   if (/\/v\d+(\.\d+)?$/i.test(clean)) return clean + '/audio/transcriptions';
   return clean + '/v1/audio/transcriptions';
@@ -141,8 +146,7 @@ async function decodeMediaTo16kPcmNative(mediaUri: string): Promise<Int16Array> 
     }
     const pcmByteLen = bytes.byteLength - 44;
     const sampleCount = Math.floor(pcmByteLen / 2);
-    const alignedCopy = bytes.slice(44, 44 + sampleCount * 2);
-    return new Int16Array(alignedCopy.buffer, alignedCopy.byteOffset, sampleCount);
+    return new Int16Array(bytes.buffer, bytes.byteOffset + 44, sampleCount);
   } finally {
     try {
       if (tempWav.exists) tempWav.delete();
@@ -374,72 +378,79 @@ function cleanSenseVoiceText(raw: string): string {
     .trim();
 }
 
+class AsrRequestError extends Error {
+  constructor(readonly status: number, message: string) {
+    super(`语音识别 HTTP ${status}：${message}`);
+  }
+}
+
+async function requestTranscript(
+  file: File | Blob,
+  creds: ResolvedAsrCredentials,
+  timeoutMs: number
+): Promise<string> {
+  const endpoint = resolveTranscriptionsEndpoint(creds.baseUrl);
+  const models = /siliconflow/i.test(creds.baseUrl)
+    ? [...new Set([creds.sttModel, SENSE_VOICE, 'TeleAI/TeleSpeechASR'])]
+    : [creds.sttModel];
+
+  for (const model of models) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const form = new FormData();
+      form.append('model', model);
+      // Expo 58 fetch reads File.bytes(). A plain { uri, type, name } fails before HTTP.
+      if (Platform.OS === 'web') form.append('file', file, 'segment.wav');
+      else form.append('file', file);
+      const resp = await fetch(endpoint, {
+        method: 'POST',
+        headers: { Authorization: 'Bearer ' + creds.apiKey },
+        body: form,
+        signal: controller.signal,
+      });
+      if (!resp.ok) {
+        const status = resp.status;
+        if ([400, 404, 422].includes(status) && model !== models[models.length - 1]) continue;
+        const message = status === 401 || status === 403
+          ? '请检查统一 AI 接口中心的 API Key 和语音识别权限'
+          : status === 429 ? '请求过于频繁或额度不足，请稍后重试'
+          : status === 413 ? '文件过大，请使用较短的音视频'
+          : status >= 500 ? '服务暂时不可用，请稍后重试'
+          : `请检查接口是否支持 /audio/transcriptions 和模型 ${model}`;
+        throw new AsrRequestError(status, message);
+      }
+      const data = await resp.json() as { text?: string } | null;
+      if (typeof data?.text !== 'string') throw new Error('语音识别接口未返回 text 字段，请检查模型与接口地址');
+      return cleanSenseVoiceText(data.text);
+    } catch (error) {
+      if (controller.signal.aborted) throw new Error('语音识别请求超时，请检查网络后重试');
+      throw error;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  throw new Error('未配置语音识别模型');
+}
+
 async function transcribeWavSlice(
   wavBytes: Uint8Array,
   workerSlot: number,
   creds: ResolvedAsrCredentials
 ): Promise<string> {
-  const endpoint = resolveTranscriptionsEndpoint(creds.baseUrl);
-  const isSilicon = /siliconflow/i.test(creds.baseUrl);
-  const candidateModels = isSilicon
-    ? Array.from(new Set([creds.sttModel, 'FunAudioLLM/SenseVoiceSmall', 'TeleAI/TeleSpeechASR']))
-    : [creds.sttModel || 'whisper-1'];
-
-  let tempFile: File | null = null;
-  if (Platform.OS !== 'web') {
-    tempFile = new File(Paths.cache, `parro_vad_seg_${workerSlot}_${Date.now()}.wav`);
-    await tempFile.write(wavBytes);
+  if (Platform.OS === 'web') {
+    const blob = new Blob([new Uint8Array(wavBytes)], { type: 'audio/wav' });
+    return requestTranscript(blob, creds, ASR_TIMEOUT_MS);
   }
-
+  const tempFile = new File(Paths.cache, `parro_vad_seg_${workerSlot}_${Date.now()}.wav`);
   try {
-    let lastErr: unknown = null;
-    for (const model of candidateModels) {
-      if (!model) continue;
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), ASR_TIMEOUT_MS);
-      try {
-        const form = new FormData();
-        if (Platform.OS === 'web') {
-          const copy = new Uint8Array(wavBytes.byteLength);
-          copy.set(wavBytes);
-          form.append('file', new Blob([copy.buffer], { type: 'audio/wav' }), 'segment.wav');
-        } else if (tempFile) {
-          form.append('file', {
-            uri: tempFile.uri,
-            name: 'segment.wav',
-            type: 'audio/wav',
-          } as unknown as Blob);
-        }
-        form.append('model', model);
-
-        const resp = await fetch(endpoint, {
-          method: 'POST',
-          headers: {
-            Authorization: 'Bearer ' + creds.apiKey,
-          },
-          body: form,
-          signal: controller.signal,
-        });
-        if (!resp.ok) {
-          const detail = (await resp.text().catch(() => '')).slice(0, 200);
-          throw new Error(`[ASR ${resp.status}] ${detail}`);
-        }
-        const json = (await resp.json()) as { text?: string };
-        return cleanSenseVoiceText(typeof json.text === 'string' ? json.text : '');
-      } catch (err: unknown) {
-        lastErr = err;
-      } finally {
-        clearTimeout(timer);
-      }
-    }
-    throw lastErr instanceof Error ? lastErr : new Error('语音识别请求失败');
+    await tempFile.write(wavBytes);
+    return await requestTranscript(tempFile, creds, ASR_TIMEOUT_MS);
   } finally {
-    if (tempFile) {
-      try {
-        if (tempFile.exists) tempFile.delete();
-      } catch {
-        // ignore
-      }
+    try {
+      if (tempFile.exists) tempFile.delete();
+    } catch {
+      // Cleanup must not mask the transcription result.
     }
   }
 }
@@ -543,27 +554,14 @@ async function fallbackWholeFileTranscribe(
   creds: ResolvedAsrCredentials,
   onProgress?: (msg: string) => void
 ): Promise<SubtitleCue[]> {
-  onProgress?.('正在上传音轨至 AI 识别英文全文…');
-  const endpoint = resolveTranscriptionsEndpoint(creds.baseUrl);
-  const form = new FormData();
-  form.append('file', {
-    uri: mediaUri,
-    name: 'media.mp4',
-    type: 'audio/mp4',
-  } as unknown as Blob);
-  form.append('model', creds.sttModel || 'FunAudioLLM/SenseVoiceSmall');
-
-  const resp = await fetch(endpoint, {
-    method: 'POST',
-    headers: { Authorization: 'Bearer ' + creds.apiKey },
-    body: form,
-  });
-  if (!resp.ok) {
-    const detail = (await resp.text().catch(() => '')).slice(0, 200);
-    throw new Error(`语音识别失败（HTTP ${resp.status}）：${detail}`);
+  const media = new File(mediaUri);
+  if (!media.exists) throw new Error('本机找不到媒体文件，请重新导入');
+  // Expo serializes the entire multipart body in memory when no extractor is available.
+  if (media.size > 25 * 1024 * 1024) {
+    throw new Error('当前环境未加载音轨提取模块，无法直接上传大文件。请使用含原生模块的 Android 安装包');
   }
-  const data = (await resp.json()) as { text?: string };
-  const text = cleanSenseVoiceText(data.text ?? '');
+  onProgress?.('未加载抽轨模块，正在上传完整媒体文件识别字幕…');
+  const text = await requestTranscript(media, creds, 90000);
   if (!text) throw new Error('未从音视频中识别到有效英文语音');
 
   const sentences = text
@@ -622,13 +620,26 @@ export async function generateAiSubtitlesWithLocalVad(
   let completedAsr = 0;
   let nextChunkCursor = 0;
 
-  const emitSnapshot = async () => {
-    const currentCues = cueSlots
-      .filter((c): c is SubtitleCue => c !== null)
-      .map((c, seqIdx) => ({ ...c, index: seqIdx }));
-    if (currentCues.length > 0) {
-      await options.onPartialCues?.(currentCues, completedAsr, chunks.length);
-    }
+  let firstError: Error | undefined;
+  let failed = 0;
+  let stop = false;
+  let saveError: Error | undefined;
+  let saveQueue = Promise.resolve();
+  const snapshot = () => cueSlots
+    .filter((c): c is SubtitleCue => c !== null)
+    .map((c, index) => ({ ...c, index }));
+
+  // Each save updates both the episode and its index. Serialize writes from the ASR workers.
+  const emitSnapshot = () => {
+    saveQueue = saveQueue.then(async () => {
+      if (options.signal?.cancelled || saveError) return;
+      const cues = snapshot();
+      if (cues.length) await options.onPartialCues?.(cues, completedAsr, chunks.length);
+    }).catch((error: unknown) => {
+      saveError = new Error('字幕保存失败：' + (error instanceof Error ? error.message : String(error)));
+      stop = true;
+    });
+    return saveQueue;
   };
 
   const translatePendingReadyCues = async (forceAll: boolean) => {
@@ -642,7 +653,7 @@ export async function generateAiSubtitlesWithLocalVad(
     const batchThreshold = translatedIds.size === 0 ? 2 : 4;
     if (!forceAll && pending.length < batchThreshold) return;
 
-    while (pending.length > 0) {
+    while (pending.length > 0 && !options.signal?.cancelled && !saveError) {
       const batch = pending.splice(0, 6);
       for (const b of batch) translatedIds.add(b.id);
       const zhMap = await translateCueBatchToChinese(batch);
@@ -662,7 +673,7 @@ export async function generateAiSubtitlesWithLocalVad(
   // 启动 3 路并发流式识别 Worker
   const workerCount = Math.min(ASR_CONCURRENCY, chunks.length);
   const workers = Array.from({ length: workerCount }, async (_, workerSlot) => {
-    while (!options.signal?.cancelled) {
+    while (!stop && !options.signal?.cancelled) {
       const myIdx = nextChunkCursor;
       if (myIdx >= chunks.length) break;
       nextChunkCursor += 1;
@@ -670,48 +681,45 @@ export async function generateAiSubtitlesWithLocalVad(
       const chunk = chunks[myIdx];
       const wavBytes = encodePcmSliceToWavBytes(pcm, chunk.startSample, chunk.endSample);
 
+      let rawEn = '';
       try {
-        const rawEn = await transcribeWavSlice(wavBytes, workerSlot, creds);
-        completedAsr += 1;
-        options.onProgress?.(`流式识别双语字幕 ${completedAsr} / ${chunks.length} 句…`);
-
-        if (rawEn.length > 0 && /[A-Za-z\u4e00-\u9fa5]/.test(rawEn)) {
-          const cueId = makeId('vad_' + chunk.index);
-          cueSlots[myIdx] = {
-            id: cueId,
-            index: chunk.index,
-            startMs: chunk.startMs,
-            endMs: chunk.endMs,
-            enText: rawEn,
-            zhText: undefined,
-            wordTokens: buildAbsoluteWordTokens(
-              rawEn,
-              chunk.startMs,
-              chunk.endMs,
-              chunk.relativeIslands
-            ),
-          };
-          await emitSnapshot();
-          await translatePendingReadyCues(false);
-        }
-      } catch (err: unknown) {
-        completedAsr += 1;
-        console.warn('[vadSubtitlePipeline] 单切片识别跳过：', chunk.index, err);
+        rawEn = await transcribeWavSlice(wavBytes, workerSlot, creds);
+      } catch (error) {
+        failed += 1;
+        firstError ??= error instanceof Error ? error : new Error(String(error));
+        // Don't keep sending an entire film to an unavailable or unauthorized endpoint.
+        if ((error instanceof AsrRequestError && [401, 403, 404, 429].includes(error.status))
+          || (failed >= ASR_CONCURRENCY && !cueSlots.some(Boolean))) stop = true;
       }
+      if (options.signal?.cancelled || saveError) return;
+      completedAsr += 1;
+      options.onProgress?.(`语音识别 ${completedAsr} / ${chunks.length} 段${failed ? '，失败 ' + failed + ' 段' : ''}`);
+      if (!rawEn) continue;
+
+      cueSlots[myIdx] = {
+        id: makeId('vad_' + chunk.index),
+        index: chunk.index,
+        startMs: chunk.startMs,
+        endMs: chunk.endMs,
+        enText: rawEn,
+        wordTokens: buildAbsoluteWordTokens(rawEn, chunk.startMs, chunk.endMs, chunk.relativeIslands),
+      };
+      await emitSnapshot();
+      await translatePendingReadyCues(false);
     }
   });
 
   await Promise.all(workers);
 
-  if (!options.signal?.cancelled) {
-    options.onProgress?.('正在补齐剩余句子中文翻译…');
-    await translatePendingReadyCues(true);
-    await emitSnapshot();
+  if (options.signal?.cancelled) return [];
+  if (saveError) throw saveError;
+  if (!cueSlots.some(Boolean)) {
+    throw firstError ?? new Error('没有识别到台词，请确认音视频中有人声');
   }
-
-  const finalCues = cueSlots.filter((c): c is SubtitleCue => c !== null);
-  if (finalCues.length === 0) {
-    throw new Error('语音识别未提取到有效英文台词，请检查 API Key 或音视频音质');
-  }
-  return finalCues;
+  options.onProgress?.('正在补齐剩余句子中文翻译…');
+  await translatePendingReadyCues(true);
+  if (saveError) throw saveError;
+  if (options.signal?.cancelled) return [];
+  if (firstError) options.onIncomplete?.(failed + chunks.length - completedAsr, firstError.message);
+  return snapshot();
 }

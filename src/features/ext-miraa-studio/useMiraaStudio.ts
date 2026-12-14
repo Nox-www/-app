@@ -386,7 +386,11 @@ export function useMiraaStudio() {
       setGeneratingSubtitles('准备本地硬件抽轨与声学 VAD 切片…');
 
       try {
+        let incomplete = '';
         const finalCues = await generateAiSubtitlesWithLocalVad({
+          onIncomplete: (count, reason) => {
+            incomplete = `有 ${count} 段未完成。\n${reason}`;
+          },
           mediaUri: ep.localUriOrUrl,
           fallbackAiConfig: prefsRef.current.ai,
           signal,
@@ -406,11 +410,15 @@ export function useMiraaStudio() {
         });
         if (!signal.cancelled && finalCues.length > 0) {
           await refreshEpisodes();
-          showToast(`AI 双语字幕已全部生成并精准对齐（共 ${finalCues.length} 句）`);
+          const missingZh = finalCues.filter(cue => !cue.zhText).length;
+          const summary = `已生成 ${finalCues.length} 句字幕`;
+          if (incomplete) parroAlert(summary, incomplete);
+          else if (missingZh) showToast(`${summary}，其中 ${missingZh} 句暂无中文翻译`);
+          else showToast(`已生成 ${finalCues.length} 句双语字幕`);
         }
       } catch (error: unknown) {
         if (!signal.cancelled) {
-          showToast(error instanceof Error ? error.message : String(error));
+          parroAlert('生成字幕失败', error instanceof Error ? error.message : String(error));
         }
       } finally {
         if (subtitleSignalRef.current === signal) {
