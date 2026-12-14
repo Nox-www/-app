@@ -10,7 +10,7 @@ on:
       version:
         description: 'Release version tag (e.g. v4.0.0)'
         required: true
-        default: 'v4.0.1'
+        default: 'v4.0.2'
 
 permissions:
   contents: write
@@ -114,15 +114,13 @@ jobs:
           tag_name: ${{ steps.meta.outputs.tag }}
           name: "Parro ${{ steps.meta.outputs.tag }}"
           body: |
-            ## Parro ${{ steps.meta.outputs.tag }} (Android Release APK)
+            **旧版用户请先导出备份，确认备份可用后再卸载。**
+            本版首次使用 Parro 正式签名，无法覆盖使用旧调试签名的 v4.0.1 和 v4.0.0。
+            1. 在旧版「设置 → 版本更新与本地备份 → 导出备份」中保存 .parro.json 到应用外，并另存原始音视频等本地文件。
+            2. 确认备份已保存后，卸载旧版，安装本页 APK。
+            3. 在同一设置页点击「导入恢复」，核对词库和进度。必要时重新导入媒体。
 
-            > 像云朵一样轻的全离线优先英语学习台 — 极简背词 × 原生抽轨 VAD 双语精听 × 统一 AI 深度解析
-
-            ### 视频 AI 字幕修复
-            - 修复 Android 提取音轨后无法上传音频、误报音质问题的故障。
-            - 硅基流动 STT 支持自动补全 FunAudioLLM/SenseVoiceSmall 模型名。
-            - 按顺序保存并发生成的字幕，保留已成功识别的片段。鉴权失败、限流、翻译缺失和保存失败分别提示。
-            - 更新后，打开没有字幕的本地视频，点击「AI 自动生成双语字幕」重新识别。
+            发布前自动校验证书指纹。保留 v4.0.1 的视频字幕上传和硅基流动模型兼容修复。
           files: ${{ steps.meta.outputs.apk_name }}
           make_latest: true
         env:
