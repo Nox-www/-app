@@ -99,7 +99,7 @@ jobs:
           report="$("$signer" verify --verbose --print-certs "$APK_NAME")"
           echo "$report"
           grep -Fxq 'Number of signers: 1' <<< "$report"
-          grep -Fxiq "Signer #1 certificate SHA-256 digest: $EXPECTED_SHA256" <<< "$report"
+          grep -Eiq "^(Signer #1|V[0-9.]+ Signer:) certificate SHA-256 digest: $EXPECTED_SHA256$" <<< "$report"
 
       - name: Upload APK to Workflow Artifacts
         uses: actions/upload-artifact@v4
