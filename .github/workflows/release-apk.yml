@@ -66,43 +66,6 @@ jobs:
           EXPO_NO_TELEMETRY: '1'
         run: npx expo prebuild --platform android --clean --non-interactive
 
-      - name: Configure persistent Android Release Keystore (when Secrets are set)
-        env:
-          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-        run: |
-          if [ -n "$ANDROID_KEYSTORE_BASE64" ] && [ -n "$ANDROID_KEYSTORE_PASSWORD" ] && [ -n "$ANDROID_KEY_ALIAS" ]; then
-            echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > android/app/parro-release.keystore
-            KEY_PASS="${ANDROID_KEY_PASSWORD:-$ANDROID_KEYSTORE_PASSWORD}"
-            cat <<EOF >> android/gradle.properties
-          PARRO_RELEASE_STORE_FILE=parro-release.keystore
-          PARRO_RELEASE_STORE_PASSWORD=$ANDROID_KEYSTORE_PASSWORD
-          PARRO_RELEASE_KEY_ALIAS=$ANDROID_KEY_ALIAS
-          PARRO_RELEASE_KEY_PASSWORD=$KEY_PASS
-          EOF
-            node -e '
-              const fs = require("fs");
-              const p = "android/app/build.gradle";
-              let src = fs.readFileSync(p, "utf8");
-              if (!src.includes("PARRO_RELEASE_STORE_FILE")) {
-                src = src.replace(
-                  /signingConfigs\s*\{/,
-                  `signingConfigs {\n        release {\n            storeFile file(PARRO_RELEASE_STORE_FILE)\n            storePassword PARRO_RELEASE_STORE_PASSWORD\n            keyAlias PARRO_RELEASE_KEY_ALIAS\n            keyPassword PARRO_RELEASE_KEY_PASSWORD\n        }`
-                );
-                src = src.replace(
-                  /(release\s*\{[\s\S]*?)signingConfig\s+signingConfigs\.debug/,
-                  "$1signingConfig signingConfigs.release"
-                );
-                fs.writeFileSync(p, src, "utf8");
-              }
-            '
-            echo "✅ Applied persistent Release Keystore signing"
-          else
-            echo "ℹ️ Using Expo SDK 58 default keystore (configure ANDROID_KEYSTORE_* Secrets to pin a permanent custom keystore)"
-          fi
-
       - name: Build Android Release APK
         working-directory: android
         env:
@@ -113,16 +76,30 @@ jobs:
           chmod +x gradlew
           ./gradlew assembleRelease --no-daemon --stacktrace
 
-      - name: Prepare APK artifact
+      - name: Sign and verify Parro release APK
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          APK_NAME: ${{ steps.meta.outputs.apk_name }}
+          EXPECTED_SHA256: '6a3814d4ba4ee061e192d96daa2ff94cce48d6d0141a08ece08785c2f2f580e6'
         run: |
-          APK_SRC="android/app/build/outputs/apk/release/app-release.apk"
-          if [ ! -f "$APK_SRC" ]; then
-            echo "Release APK not found at $APK_SRC"
-            find android/app/build/outputs -type f
-            exit 1
-          fi
-          cp "$APK_SRC" "${{ steps.meta.outputs.apk_name }}"
-          ls -lh "${{ steps.meta.outputs.apk_name }}"
+          set -euo pipefail
+          : "${ANDROID_KEYSTORE_BASE64:?Missing release keystore}"
+          : "${ANDROID_KEYSTORE_PASSWORD:?Missing keystore password}"
+          umask 077
+          store="$(mktemp "$RUNNER_TEMP/parro.XXXXXX")"
+          trap 'rm -f "$store"' EXIT
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$store"
+          unset ANDROID_KEYSTORE_BASE64
+          signer="$(find "$ANDROID_HOME/build-tools" -type f -name apksigner | sort -V | tail -1)"
+          test -x "$signer"
+          "$signer" sign --ks "$store" --ks-key-alias parro-release \
+            --ks-pass env:ANDROID_KEYSTORE_PASSWORD --key-pass env:ANDROID_KEYSTORE_PASSWORD \
+            --out "$APK_NAME" android/app/build/outputs/apk/release/app-release.apk
+          report="$("$signer" verify --verbose --print-certs "$APK_NAME")"
+          echo "$report"
+          grep -Fxq 'Number of signers: 1' <<< "$report"
+          grep -Fxiq "Signer #1 certificate SHA-256 digest: $EXPECTED_SHA256" <<< "$report"
 
       - name: Upload APK to Workflow Artifacts
         uses: actions/upload-artifact@v4
