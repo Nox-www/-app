@@ -79,6 +79,7 @@ export function SyncSettingsSection() {
   const pendingCount = useSyncSettingsStore((state) => state.pendingCount);
   const lastSyncAt = useSyncSettingsStore((state) => state.lastSyncAt);
   const lastMessage = useSyncSettingsStore((state) => state.lastMessage);
+  const mediaProgress = useSyncSettingsStore((state) => state.mediaProgress);
   const errorMessage = useSyncSettingsStore((state) => state.errorMessage);
   const ready = useSyncSettingsStore((state) => state.ready);
   const busy = useSyncSettingsStore((state) => state.busy);
@@ -317,6 +318,24 @@ export function SyncSettingsSection() {
 
       <Text style={styles.hintText}>{preset.hint}</Text>
 
+      {Platform.OS !== 'web' && (
+        <View style={styles.switchRow}>
+          <View style={styles.switchText}>
+            <Text style={styles.rowTitle}>同步精听音视频</Text>
+            <Text style={styles.rowHint}>
+              手动同步时传输全部导入的音视频原件，会占用网盘空间和流量。两端开启后，先在有原件的设备点「立即同步两台设备」，完成后再同步另一台。建议使用 Wi-Fi。
+            </Text>
+          </View>
+          <Switch
+            value={draft.syncMedia}
+            disabled={disabled}
+            onValueChange={syncMedia => patchDraft({ syncMedia })}
+            trackColor={{ false: theme.sunken, true: theme.accent }}
+            thumbColor={theme.card}
+          />
+        </View>
+      )}
+
       <View style={styles.switchRow}>
         <View style={styles.switchText}>
           <Text style={styles.rowTitle}>背完一轮自动同步</Text>
@@ -418,7 +437,7 @@ export function SyncSettingsSection() {
       {busy !== 'idle' ? (
         <View style={styles.busyRow}>
           <ActivityIndicator color={theme.accent} />
-          <Text style={styles.busyText}>{BUSY_LABEL[busy]}</Text>
+          <Text style={styles.busyText}>{busy === 'sync' && mediaProgress ? mediaProgress : BUSY_LABEL[busy]}</Text>
         </View>
       ) : null}
 

@@ -12,7 +12,7 @@
  *   - 点 (跟读) 在播放坞正上方浮出等高「跟读状态胶囊」（原音 → 录音 → 回放对比），不弹大窗
  */
 
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   BackHandler,
@@ -25,6 +25,7 @@ import {
   type ScrollViewInstance,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
+import { useFocusEffect, useNavigation } from 'expo-router';
 import { VideoView } from 'expo-video';
 
 import { LineIcon } from '@core/components/LineIcon';
@@ -49,6 +50,7 @@ import {
   useAiCoachSettingsStore,
 } from '@features/ext-ai-coach';
 
+import { ReaderProgress } from './ReaderProgress';
 import { formatMs, normalizeTokenWord, tokenizeWithSpans } from './textUtils';
 import type { MiraaStudioController } from './useMiraaStudio';
 
@@ -121,11 +123,13 @@ export interface MiraaReaderScreenProps {
 // ==========================================================
 
 function PlayerScrubBar({
-  rightLabel,
+  durationMs,
+  cueLabel,
   progressRatio,
   onScrubToRatio,
 }: {
-  rightLabel: string;
+  durationMs: number;
+  cueLabel: string;
   progressRatio: number;
   onScrubToRatio: (ratio: number) => void;
 }) {
@@ -136,6 +140,8 @@ function PlayerScrubBar({
 
   const shownRatio = Math.min(1, Math.max(0, draggingRatio ?? progressRatio));
 
+  const seekRef = useRef(onScrubToRatio);
+  seekRef.current = onScrubToRatio;
   const panResponder = useMemo(
     () =>
       PanResponder.create({
@@ -156,14 +162,20 @@ function PlayerScrubBar({
           const w = Math.max(1, widthRef.current);
           const r = Math.min(1, Math.max(0, startRatioRef.current + gs.dx / w));
           setDraggingRatio(null);
-          onScrubToRatio(r);
+          seekRef.current(r);
         },
+        onPanResponderTerminate: () => setDraggingRatio(null),
       }),
-    [onScrubToRatio]
+    []
   );
 
   return (
     <View style={styles.scrubRow}>
+      <Text maxFontSizeMultiplier={1.2} numberOfLines={1} style={[styles.timeText, { color: theme.textSecondary }]}>
+        {durationMs > 0
+          ? formatMs(Math.round(shownRatio * durationMs)) + ' / ' + formatMs(durationMs)
+          : cueLabel}
+      </Text>
       <View
         style={styles.scrubTouchWrap}
         onLayout={(e) => {
@@ -172,7 +184,7 @@ function PlayerScrubBar({
         }}
         {...panResponder.panHandlers}
       >
-        <View style={[styles.scrubTrack, { backgroundColor: theme.sunken }]}>
+        <View pointerEvents="none" style={[styles.scrubTrack, { backgroundColor: theme.sunken }]}>
           <View
             style={[
               styles.scrubFill,
@@ -192,7 +204,6 @@ function PlayerScrubBar({
           ]}
         />
       </View>
-      <Text style={[styles.timeText, { color: theme.textSecondary }]}>{rightLabel}</Text>
     </View>
   );
 }
@@ -207,7 +218,35 @@ export function MiraaReaderScreen({ studio, onAttachText }: MiraaReaderScreenPro
   const openWordSheet = useWordSheetStore((s) => s.openWordSheet);
   const addFavorite = useUserContentStore((s) => s.addFavorite);
 
-  const { episode, prefs, snapshot } = studio;
+  const { episode, prefs, snapshot, videoPlayer, syncVideoPlayer } = studio;
+  const navigation = useNavigation();
+  useLayoutEffect(() => {
+    navigation.setOptions({ tabBarStyle: { display: 'none' } });
+    return () => navigation.setOptions({ tabBarStyle: undefined });
+  }, [navigation]);
+
+  // Keep the time display in sync with native video controls and fullscreen seeks.
+  useLayoutEffect(() => {
+    if (!videoPlayer) return;
+    const originalInterval = videoPlayer.timeUpdateEventInterval;
+    const onPlaying = videoPlayer.addListener('playingChange', ({ isPlaying }) => syncVideoPlayer(isPlaying));
+    const onLoad = videoPlayer.addListener('sourceLoad', () => syncVideoPlayer(videoPlayer.playing));
+    const onTime = videoPlayer.addListener('timeUpdate', () => {
+      if (!videoPlayer.playing) syncVideoPlayer(false);
+    });
+    videoPlayer.timeUpdateEventInterval = 0.5;
+    syncVideoPlayer(videoPlayer.playing);
+    return () => {
+      try {
+        onPlaying.remove();
+        onLoad.remove();
+        onTime.remove();
+        videoPlayer.timeUpdateEventInterval = originalInterval;
+      } catch {
+        // Closing the episode can release the native player before React unmounts this view.
+      }
+    };
+  }, [videoPlayer, syncVideoPlayer]);
 
   const [captionMode, setCaptionMode] = useState<CaptionMode>(() =>
     prefs.showTranslation ? 'bilingual' : 'en'
@@ -230,14 +269,30 @@ export function MiraaReaderScreen({ studio, onAttachText }: MiraaReaderScreenPro
   // 暂停状态下点击句子中的单词时同样保持高亮显示
   const activeTokenIndex = snapshot.activeTokenIndex;
 
-  // 三级菜单（播放器）返回二级菜单（素材库）：Android 硬件返回键 + 左边缘右滑手势
-  useEffect(() => {
-    const sub = BackHandler.addEventListener('hardwareBackPress', () => {
-      studio.closeEpisode();
-      return true;
-    });
-    return () => sub.remove();
-  }, [studio]);
+  // 精听二级页（播放器）返回素材库：稳定引用避免播放刷帧反复解绑 BackHandler，并同步拦截 navigation beforeRemove
+  const closeEpisodeRef = useRef(studio.closeEpisode);
+  closeEpisodeRef.current = studio.closeEpisode;
+  const actionCueIdRef = useRef(actionCueId);
+  actionCueIdRef.current = actionCueId;
+
+  useFocusEffect(
+    useCallback(() => {
+      const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+        const sheet = useWordSheetStore.getState();
+        if (sheet.payload !== null) {
+          sheet.closeWordSheet();
+          return true;
+        }
+        if (actionCueIdRef.current !== null) {
+          setActionCueId(null);
+          return true;
+        }
+        closeEpisodeRef.current();
+        return true;
+      });
+      return () => sub.remove();
+    }, [])
+  );
 
   const edgeBackResponder = useMemo(
     () =>
@@ -250,11 +305,11 @@ export function MiraaReaderScreen({ studio, onAttachText }: MiraaReaderScreenPro
         onPanResponderRelease: (_evt, gs) => {
           if (gs.dx > 56 && Math.abs(gs.dx) > Math.abs(gs.dy) * 1.4) {
             hapticSelection();
-            studio.closeEpisode();
+            closeEpisodeRef.current();
           }
         },
       }),
-    [studio]
+    []
   );
 
   // 加载今日待背/生词表，以 lemon 底标出
@@ -305,6 +360,7 @@ export function MiraaReaderScreen({ studio, onAttachText }: MiraaReaderScreenPro
       // 切换为「英+中」：若已有译文直接开启，否则自动调用统一 AI 批量翻译落库
       studio.updatePrefs({ showTranslation: true });
       if (!episode || episode.cues.length === 0) return;
+      if (studio.subtitleProgress?.active) return;
       const hasAnyZh = episode.cues.some((c) => (c.zhText ?? '').trim().length > 0);
       if (hasAnyZh) {
         studio.showToast('已开启双语字幕');
@@ -531,9 +587,9 @@ export function MiraaReaderScreen({ studio, onAttachText }: MiraaReaderScreenPro
   if (episode === null) return null;
 
   const hasMediaDuration = snapshot.sourceKind === 'media' && snapshot.durationMs > 0;
-  const rightTimeLabel = hasMediaDuration
-    ? formatMs(snapshot.durationMs)
-    : `${Math.min(activeCueIdx + 1, Math.max(1, totalCues))}/${totalCues}`;
+  const cueLabel = snapshot.sourceKind === 'media'
+    ? formatMs(snapshot.positionMs) + ' / --:--'
+    : (totalCues ? activeCueIdx + 1 : 0) + ' / ' + totalCues;
   const progressRatio = hasMediaDuration
     ? snapshot.positionMs / Math.max(1, snapshot.durationMs)
     : totalCues > 1
@@ -555,7 +611,7 @@ export function MiraaReaderScreen({ studio, onAttachText }: MiraaReaderScreenPro
     <SafeAreaView
       {...edgeBackResponder.panHandlers}
       style={[styles.safe, { backgroundColor: theme.bg }]}
-      edges={['top']}
+      edges={['top', 'bottom', 'left', 'right']}
     >
       {/* ================= 顶栏固定高 48px：← | 标题 | [英+中 ⌄] ================= */}
       <View style={styles.topBar}>
@@ -567,6 +623,7 @@ export function MiraaReaderScreen({ studio, onAttachText }: MiraaReaderScreenPro
           {episode.title}
         </Text>
 
+        <ReaderProgress studio={studio} aligned={isLocalTrackAligned} translating={translating} />
         <CapsuleExpand
           direction="down"
           dropdownWidth={126}
@@ -608,72 +665,6 @@ export function MiraaReaderScreen({ studio, onAttachText }: MiraaReaderScreenPro
         />
       </View>
 
-      {/* 有本地音视频且正在进行本地 VAD 抽轨 + 流式并发生成双语字幕时：实时流式进度横幅 */}
-      {episode.localUriOrUrl.length > 0 && studio.generatingSubtitles !== null && (
-        <View style={styles.trackSyncBannerWrap}>
-          <View
-            style={[
-              styles.trackSyncBanner,
-              {
-                backgroundColor: theme.accentSoft,
-                borderColor: theme.cardBorder,
-              },
-            ]}
-          >
-            <ActivityIndicator size="small" color={theme.accent} />
-            <Text
-              style={{ color: theme.accent, fontSize: 12, fontWeight: '600', flex: 1 }}
-              numberOfLines={1}
-            >
-              {studio.generatingSubtitles}
-            </Text>
-          </View>
-        </View>
-      )}
-
-      {/* 无自带音视频文件时：一键生成永久本地音轨并校准词级同步条 */}
-      {episode.localUriOrUrl.length === 0 && totalCues > 0 && prefs.ai.remoteTtsEnabled && (
-        <View style={styles.trackSyncBannerWrap}>
-          <Pressable
-            disabled={studio.preparingTrack !== null}
-            onPress={() => {
-              hapticSelection();
-              void studio.prepareLocalAudioTrack();
-            }}
-            style={[
-              styles.trackSyncBanner,
-              {
-                backgroundColor: isLocalTrackAligned ? theme.semantic.mintGreen.bg : theme.accentSoft,
-                borderColor: isLocalTrackAligned ? theme.semantic.mintGreen.border : theme.cardBorder,
-              },
-            ]}
-          >
-            {studio.preparingTrack !== null ? (
-              <ActivityIndicator size="small" color={theme.accent} />
-            ) : (
-              <LineIcon
-                name={isLocalTrackAligned ? 'check-circle' : 'download-cloud'}
-                size={14}
-                color={isLocalTrackAligned ? theme.semantic.mintGreen.fg : theme.accent}
-              />
-            )}
-            <Text
-              style={{
-                color: isLocalTrackAligned ? theme.semantic.mintGreen.fg : theme.accent,
-                fontSize: 12,
-                fontWeight: '600',
-              }}
-              numberOfLines={1}
-            >
-              {studio.preparingTrack ??
-                (isLocalTrackAligned
-                  ? '本地音轨已永久缓存并完成词级对齐 · 重开秒播'
-                  : '一键生成永久本地音轨并自动校准音画同步')}
-            </Text>
-          </Pressable>
-        </View>
-      )}
-
       {/* 可折叠视频画面（仅视频素材） */}
       {episode.mediaType === 'video' && studio.videoPlayer !== null && (
         <View style={styles.videoSection}>
@@ -705,17 +696,17 @@ export function MiraaReaderScreen({ studio, onAttachText }: MiraaReaderScreenPro
 
       {/* ================= 字幕流（点句跳播 / 点词查词 / 长按浮出跟读问AI收藏） ================= */}
       {totalCues === 0 ? (
-        <View style={styles.emptyBox}>
+        <ScrollView contentContainerStyle={styles.emptyBox}>
           <Text style={{ color: theme.textSecondary, fontSize: 14, textAlign: 'center', lineHeight: 22 }}>
-            {studio.generatingSubtitles !== null
-              ? `${studio.generatingSubtitles}\n前几句识别完成后将即刻刷出，可边播边看双语字幕…`
+            {studio.subtitleProgress?.active
+              ? '正在生成字幕，轻点右上方圆环查看进度。'
               : episode.localUriOrUrl.length > 0
                 ? '当前音视频尚未生成双语字幕，可由 AI 自动提取本地音轨并按真实声学停顿生成双语字幕。'
                 : '当前尚未挂载字幕或正文，粘贴后即可开启逐句精听与点词即查。'}
           </Text>
-          {episode.localUriOrUrl.length > 0 && studio.generatingSubtitles === null && (
+          {episode.localUriOrUrl.length > 0 && !studio.subtitleProgress?.active && (
             <Button
-              label="AI 自动生成双语字幕（本地 VAD 精准对齐）"
+              label="AI 自动生成双语字幕"
               icon="zap"
               onPress={() => void studio.generateAiSubtitlesForEpisode()}
               style={{ marginTop: 16 }}
@@ -728,7 +719,7 @@ export function MiraaReaderScreen({ studio, onAttachText }: MiraaReaderScreenPro
             onPress={onAttachText}
             style={{ marginTop: 12 }}
           />
-        </View>
+        </ScrollView>
       ) : (
         <ScrollView
           ref={scrollRef}
@@ -1019,7 +1010,7 @@ export function MiraaReaderScreen({ studio, onAttachText }: MiraaReaderScreenPro
       )}
 
       {/* ================= 固定高度悬浮播放坞（5 键 + 进度条，向上浮层外展胶囊） ================= */}
-      {totalCues > 0 && (
+      {(totalCues > 0 || snapshot.sourceKind === 'media') && (
         <View
           style={[
             styles.playerDock,
@@ -1070,13 +1061,14 @@ export function MiraaReaderScreen({ studio, onAttachText }: MiraaReaderScreenPro
             {/* 2. 上一句 */}
             <Pressable
               hitSlop={6}
+              disabled={!totalCues}
               style={styles.dockBtn}
               onPress={() => {
                 hapticSelection();
                 studio.prevCue();
               }}
             >
-              <LineIcon name="skip-back" size={19} color={theme.textPrimary} />
+              <LineIcon name="skip-back" size={19} color={totalCues ? theme.textPrimary : theme.textTertiary} />
             </Pressable>
 
             {/* 3. 主播放 / 暂停（mint 浅马卡龙底 + onMint 深色图标） */}
@@ -1105,13 +1097,14 @@ export function MiraaReaderScreen({ studio, onAttachText }: MiraaReaderScreenPro
             {/* 4. 下一句 */}
             <Pressable
               hitSlop={6}
+              disabled={!totalCues}
               style={styles.dockBtn}
               onPress={() => {
                 hapticSelection();
                 studio.nextCue();
               }}
             >
-              <LineIcon name="skip-forward" size={19} color={theme.textPrimary} />
+              <LineIcon name="skip-forward" size={19} color={totalCues ? theme.textPrimary : theme.textTertiary} />
             </Pressable>
 
             {/* 5. 倍速（与循环完全等大的 64×34 胶囊，三位数 x.xx x，向上弹出统一尺寸选项） */}
@@ -1144,15 +1137,13 @@ export function MiraaReaderScreen({ studio, onAttachText }: MiraaReaderScreenPro
           </View>
 
           <PlayerScrubBar
-            rightLabel={rightTimeLabel}
+            durationMs={hasMediaDuration ? snapshot.durationMs : 0}
+            cueLabel={cueLabel}
             progressRatio={progressRatio}
             onScrubToRatio={(r) => {
-              const targetIdx = Math.min(
-                totalCues - 1,
-                Math.max(0, Math.round(r * (totalCues - 1)))
-              );
-              studio.setMode('listen');
-              studio.seekToCue(targetIdx);
+              if (prefs.mode !== 'listen') studio.setMode('listen');
+              if (hasMediaDuration) studio.seekToTime(r * snapshot.durationMs);
+              else if (totalCues) studio.seekToCue(Math.round(r * (totalCues - 1)));
             }}
           />
         </View>
@@ -1196,20 +1187,6 @@ const styles = StyleSheet.create({
     fontSize: 13,
     fontWeight: '600',
   },
-  trackSyncBannerWrap: {
-    paddingHorizontal: 18,
-    paddingBottom: 6,
-  },
-  trackSyncBanner: {
-    height: 32,
-    borderRadius: radius.pill,
-    borderWidth: StyleSheet.hairlineWidth,
-    paddingHorizontal: 12,
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 6,
-  },
   videoSection: {
     paddingHorizontal: 20,
     paddingBottom: 6,
@@ -1235,7 +1212,7 @@ const styles = StyleSheet.create({
     gap: 4,
   },
   emptyBox: {
-    flex: 1,
+    flexGrow: 1,
     alignItems: 'center',
     justifyContent: 'center',
     padding: 28,
@@ -1243,7 +1220,7 @@ const styles = StyleSheet.create({
   transcriptScroll: {
     paddingHorizontal: 20,
     paddingTop: 8,
-    paddingBottom: 150,
+    paddingBottom: 20,
     gap: 12,
   },
   cueActionRow: {
@@ -1338,10 +1315,8 @@ const styles = StyleSheet.create({
     alignItems: 'center',
   },
   echoCapsule: {
-    position: 'absolute',
-    left: 20,
-    right: 20,
-    bottom: 112,
+    marginHorizontal: 20,
+    marginTop: 6,
     height: 46,
     borderRadius: radius.pill,
     borderWidth: 1,
@@ -1371,10 +1346,9 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   playerDock: {
-    position: 'absolute',
-    left: 20,
-    right: 20,
-    bottom: 10,
+    marginHorizontal: 16,
+    marginTop: 8,
+    marginBottom: 10,
     height: 94,
     borderRadius: radius.xl,
     borderWidth: 1,
@@ -1419,6 +1393,7 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   scrubRow: {
+    paddingRight: 7,
     flexDirection: 'row',
     alignItems: 'center',
     gap: 10,
@@ -1450,7 +1425,6 @@ const styles = StyleSheet.create({
   timeText: {
     fontSize: 12,
     fontWeight: '600',
-    minWidth: 38,
-    textAlign: 'right',
+    fontVariant: ['tabular-nums'],
   },
 });

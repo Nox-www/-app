@@ -35,11 +35,12 @@ interface SyncSettingsState {
   pendingCount: number;
   lastSyncAt: number;
   lastMessage: string;
+  mediaProgress: string;
   errorMessage: string | null;
   ready: boolean;
   busy: SyncBusy;
 
-  hydrate: () => Promise<void>;
+  hydrate: (force?: boolean) => Promise<void>;
   patchDraft: (patch: Partial<WebDavConfig>) => void;
   save: () => Promise<void>;
   testConnection: () => Promise<void>;
@@ -58,6 +59,7 @@ const EMPTY_CONFIG: WebDavConfig = {
   password: '',
   remoteDir: 'TanMiraaSync',
   autoSyncOnSessionFinish: true,
+  syncMedia: false,
   autoCleanupRemote: false,
   remoteRetentionDays: 60,
 };
@@ -89,12 +91,13 @@ export const useSyncSettingsStore = create<SyncSettingsState>()((set, get) => ({
   pendingCount: 0,
   lastSyncAt: 0,
   lastMessage: '',
+  mediaProgress: '',
   errorMessage: null,
   ready: false,
   busy: 'idle',
 
-  hydrate: async () => {
-    if (get().ready || get().busy === 'hydrate') return;
+  hydrate: async (force = false) => {
+    if ((!force && get().ready) || get().busy === 'hydrate') return;
     set({ busy: 'hydrate', errorMessage: null });
     try {
       const config = await webDavSyncEngine.getConfig();
@@ -155,15 +158,22 @@ export const useSyncSettingsStore = create<SyncSettingsState>()((set, get) => ({
 
   syncNow: async () => {
     if (get().busy !== 'idle') return;
-    set({ busy: 'sync', errorMessage: null });
+    set({ busy: 'sync', errorMessage: null, mediaProgress: '' });
     try {
-      // 先把界面上正在编辑的配置落库，避免"改了地址但同步还在用旧地址"
-      const saved = await webDavSyncEngine.saveConfig(get().draft);
+      const { draft, ready } = get();
+      if (!ready) throw new Error('请等网盘配置加载完成后再同步。');
+      const current = await webDavSyncEngine.getConfig();
+      if ((current.password && !draft.password.trim()) ||
+          (current.username && !draft.username.trim()) ||
+          (current.baseUrl && !draft.baseUrl.trim())) {
+        throw new Error('网盘信息不完整，已保留原配置。如需清空，请使用「保存设置」确认。');
+      }
+      const saved = await webDavSyncEngine.saveConfig(draft);
       set({ saved, draft: saved });
       if (!saved.enabled) {
         throw new SyncError('disabled', '请先打开「启用双机同步」开关，再点立即同步。');
       }
-      const result = await webDavSyncEngine.syncNow('manual');
+      const result = await webDavSyncEngine.syncNow('manual', mediaProgress => set({ mediaProgress }));
       set({ lastMessage: result.message, lastSyncAt: result.finishedAt });
       const pendingCount = await webDavSyncEngine.countPendingOps();
       set({ pendingCount });

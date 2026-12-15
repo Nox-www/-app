@@ -236,6 +236,7 @@ export interface SkillExportMeta {
   stateJsonUri: string;
   counts: SkillExportCounts;
   synced: boolean;
+  syncStatus?: string;
   syncError?: string;
 }
 

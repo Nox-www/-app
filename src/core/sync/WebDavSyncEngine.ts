@@ -39,12 +39,14 @@ import * as DocumentPicker from 'expo-document-picker';
 import { File, Paths } from 'expo-file-system';
 import * as Sharing from 'expo-sharing';
 import type { SQLiteDatabase } from 'expo-sqlite';
+import { STUDIO_PLUGIN, mergedStudioEpisode, refreshStudioIndex, syncStudioMedia, type MediaRemote } from './studioMedia';
 
 import type {
   BookCategory,
   ExtraScheduledWord,
   ExtraWordSource,
   MasteryColorTag,
+  MediaEpisode,
   PracticeMode,
   StudyList,
   Word,
@@ -77,6 +79,7 @@ import {
   type WordRow,
 } from '../database/schema';
 import { eventBus } from '../event-bus/EventBus';
+import { isLocalSetting } from '../database/localSettings';
 
 // ==========================================================
 // 0. 常量
@@ -140,6 +143,8 @@ export interface WebDavConfig {
   remoteDir: string;
   /** 背完一轮（session:finished）自动同步 */
   autoSyncOnSessionFinish: boolean;
+  /** Only a manual sync may transfer imported audio/video files. */
+  syncMedia: boolean;
   /** 自动清理已经被本机合并过的旧增量包（默认关闭，保守策略） */
   autoCleanupRemote: boolean;
   /** 旧增量包保留天数 */
@@ -153,6 +158,7 @@ export const DEFAULT_WEBDAV_CONFIG: WebDavConfig = {
   password: '',
   remoteDir: DEFAULT_REMOTE_DIR,
   autoSyncOnSessionFinish: true,
+  syncMedia: false,
   autoCleanupRemote: false,
   remoteRetentionDays: 60,
 };
@@ -337,11 +343,6 @@ function chunkArray<T>(items: readonly T[], size: number): T[][] {
   return chunks;
 }
 
-/** 以 "__" 开头的命名空间属于内核私密数据，永不参与同步 */
-function isReservedPluginId(pluginId: string): boolean {
-  return pluginId.startsWith('__');
-}
-
 export function normalizeBaseUrl(raw: string): string {
   const trimmed = raw.trim();
   if (trimmed.length === 0) return '';
@@ -373,6 +374,7 @@ export function sanitizeConfig(raw: Partial<WebDavConfig> | null | undefined): W
       typeof raw.autoSyncOnSessionFinish === 'boolean'
         ? raw.autoSyncOnSessionFinish
         : DEFAULT_WEBDAV_CONFIG.autoSyncOnSessionFinish,
+    syncMedia: raw.syncMedia === true,
     autoCleanupRemote:
       typeof raw.autoCleanupRemote === 'boolean'
         ? raw.autoCleanupRemote
@@ -842,6 +844,55 @@ class WebDavClient {
     const status = response.status;
     if (status === 200 || status === 201 || status === 204) return;
     throw httpErrorOf('上传增量包', status);
+  }
+
+  mediaRemote(): MediaRemote {
+    const root = this.dirUrl() + 'media-v1/';
+    const mkdir = async (url: string) => {
+      const res = await this.request('MKCOL', url, {body: ''});
+      if (!res.ok && res.status !== 405) throw httpErrorOf('创建媒体目录', res.status);
+    };
+    // Keep the timeout active through response body consumption, not just the headers.
+    const part = async (path: string, body?: ArrayBuffer) => {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 120000);
+      try {
+        const response = await fetch(root + path, {
+          method: body ? 'PUT' : 'GET', body, signal: controller.signal,
+          headers: this.headersOf(body ? { 'Content-Type': 'application/octet-stream' } : {}),
+        });
+        if (!response.ok) throw httpErrorOf(body ? '上传媒体分片' : '下载媒体分片', response.status);
+        return body ? new ArrayBuffer(0) : await response.arrayBuffer();
+      } finally {
+        clearTimeout(timeout);
+      }
+    };
+    return {
+      prepare: () => mkdir(root),
+      async read(path) { return part(path); },
+      async write(path, data) { await part(path, data); },
+      manifest: async name => {
+        const response = await this.request('GET', root + name + '.json');
+        if (response.status === 404) return null;
+        if (!response.ok) throw httpErrorOf('读取媒体清单', response.status);
+        return response.text();
+      },
+      publish: async (name, body) => {
+        const res = await this.request('PUT', root + name + '.json', {
+          headers: { 'Content-Type': 'application/json', 'If-None-Match': '*' }, body,
+        });
+        if (!res.ok) throw httpErrorOf('发布媒体清单', res.status);
+      },
+      existingParts: async hash => {
+        const url = root + hash + '/';
+        await mkdir(url);
+        const res = await this.request('PROPFIND', url, {
+          headers: { Depth: '1', 'Content-Type': 'application/xml' }, body: PROPFIND_BODY,
+        });
+        if (!res.ok) throw httpErrorOf('检查媒体分片', res.status);
+        return new Map(parsePropfind(await res.text(), this.baseUrl).map(f => [f.name, f.size]));
+      },
+    };
   }
 
   async putSkillPackage(skillMd: string, stateJson: string): Promise<void> {
@@ -1370,21 +1421,35 @@ async function mergePluginKv(
     return;
   }
   // 内核私密命名空间（device_id / WebDAV 密码）永不跨设备
-  if (isReservedPluginId(pluginId)) {
+  if (isLocalSetting(pluginId, key)) {
     stats.skipped += 1;
     return;
   }
 
-  const local = await db.getFirstAsync<{ updated_at: number }>(
-    'SELECT updated_at FROM plugin_kv WHERE plugin_id = ? AND key = ?;',
+  if (pluginId === STUDIO_PLUGIN && key === 'episode_index') return;
+  const episode = pluginId === STUDIO_PLUGIN && key.startsWith('ep:');
+  const local = await db.getFirstAsync<{ updated_at: number; json_value?: string }>(
+    'SELECT updated_at' + (episode ? ', json_value' : '') + ' FROM plugin_kv WHERE plugin_id = ? AND key = ?;',
     [pluginId, key]
   );
-  if (!shouldApply(record.updatedAt, local !== null ? local.updated_at : undefined)) {
+  if (episode && !local) {
+    const deleted = await db.getFirstAsync<{ updated_at: number }>(
+      'SELECT updated_at FROM plugin_kv WHERE plugin_id = ? AND key = ?;', [SYNC_PLUGIN_ID, 'deleted:' + key]
+    );
+    if (deleted && deleted.updated_at >= record.updatedAt) {
+      stats.skipped++;
+      return;
+    }
+  }
+  const newer = shouldApply(record.updatedAt, local?.updated_at);
+  if (!newer && !(episode && !record.isDeleted)) {
     stats.skipped += 1;
     return;
   }
 
   if (record.isDeleted) {
+    if (episode) await db.runAsync(SQL_UPSERT_PLUGIN_KV,
+      [SYNC_PLUGIN_ID, 'deleted:' + key, String(record.updatedAt), record.updatedAt]);
     if (local === null) {
       stats.skipped += 1;
       return;
@@ -1399,11 +1464,27 @@ async function mergePluginKv(
     return;
   }
 
+  let value = payload.value;
+  if (episode) {
+    const incoming = value as MediaEpisode;
+    if (!incoming || !Array.isArray(incoming.cues) || 'ep:' + incoming.id !== key) {
+      stats.skipped++;
+      return;
+    }
+    const saved = parseJsonValue<MediaEpisode>(local?.json_value);
+    value = !newer && saved
+      ? mergedStudioEpisode(saved, incoming)
+      : mergedStudioEpisode(incoming, saved ?? undefined);
+    if (!newer && toJsonString(value) === local?.json_value) {
+      stats.skipped++;
+      return;
+    }
+  }
   await db.runAsync(SQL_UPSERT_PLUGIN_KV, [
     pluginId,
     key,
-    toJsonString(payload.value),
-    record.updatedAt,
+    toJsonString(value),
+    Math.max(record.updatedAt, local?.updated_at ?? 0),
   ]);
   bumpStats(stats, 'plugin_kv', local !== null ? 'updated' : 'created');
 }
@@ -1442,7 +1523,6 @@ async function mergeOneRecord(
 // ==========================================================
 
 export class WebDavSyncEngine {
-  private configCache: WebDavConfig | null = null;
   private stateCache: SyncState | null = null;
   private running: Promise<SyncResult> | null = null;
   private unsubscribeSession: (() => void) | null = null;
@@ -1483,17 +1563,13 @@ export class WebDavSyncEngine {
   }
 
   async loadConfig(): Promise<WebDavConfig> {
-    if (this.configCache !== null) return { ...this.configCache };
     const raw = await PluginKVStore.get<Partial<WebDavConfig>>(SYNC_PLUGIN_ID, CONFIG_KEY);
-    const config = sanitizeConfig(raw);
-    this.configCache = config;
-    return { ...config };
+    return sanitizeConfig(raw);
   }
 
   async saveConfig(patch: Partial<WebDavConfig>): Promise<WebDavConfig> {
     const current = await this.loadConfig();
     const next = sanitizeConfig({ ...current, ...patch });
-    this.configCache = next;
     await PluginKVStore.set(SYNC_PLUGIN_ID, CONFIG_KEY, next);
     return { ...next };
   }
@@ -1507,11 +1583,12 @@ export class WebDavSyncEngine {
   }
 
   /** 将最新生成的外部 AI Skill 文件同步推送至 WebDAV 远程 vocab-memory-coach/ 目录 */
-  async uploadSkillFilesIfEnabled(skillMd: string, stateJson: string): Promise<void> {
+  async uploadSkillFilesIfEnabled(skillMd: string, stateJson: string): Promise<boolean> {
     const config = await this.loadConfig();
-    if (!config.enabled || config.baseUrl.length === 0) return;
+    if (!config.enabled || config.baseUrl.length === 0) return false;
     const client = new WebDavClient(config);
     await client.putSkillPackage(skillMd, stateJson);
+    return true;
   }
 
   /** 还未上传的本地增量条数（按记录去重，已过滤永不同步的内核 KV） */
@@ -1563,11 +1640,15 @@ export class WebDavSyncEngine {
    * 一键双向同步：推送本机增量 → 拉取对方增量 → 事务内 LWW 合并。
    * 并发调用会复用在途任务，避免两台手机狂点导致重复上传。
    */
-  async syncNow(trigger: SyncTrigger = 'manual'): Promise<SyncResult> {
+  async syncNow(trigger: SyncTrigger = 'manual', onProgress?: (message: string) => void): Promise<SyncResult> {
     const existing = this.running;
-    if (existing !== null) return existing;
+    if (existing !== null) {
+      const result = await existing;
+      if (trigger !== 'manual' || result.trigger === 'manual') return result;
+      return this.syncNow(trigger, onProgress);
+    }
 
-    const task = this.runSync(trigger);
+    const task = this.runSync(trigger, onProgress);
     this.running = task;
     try {
       return await task;
@@ -1576,7 +1657,7 @@ export class WebDavSyncEngine {
     }
   }
 
-  private async runSync(trigger: SyncTrigger): Promise<SyncResult> {
+  private async runSync(trigger: SyncTrigger, onProgress?: (message: string) => void): Promise<SyncResult> {
     const startedAt = nowMs();
     const config = await this.loadConfig();
     if (!config.enabled) {
@@ -1609,8 +1690,20 @@ export class WebDavSyncEngine {
       console.warn('[WebDavSyncEngine] 更新设备登记表失败（不影响同步结果）：', error);
     }
 
+    let media = '';
+    if (trigger === 'manual') {
+      const uris = await withExclusiveTransaction(refreshStudioIndex);
+      if (config.syncMedia) {
+        try {
+          media = await syncStudioMedia(client.mediaRemote(), uris, onProgress);
+        } catch (error) {
+          const detail = error instanceof Error ? error.message : String(error);
+          media = ' 精听原件未同步完成，请再次手动同步续传。' + detail;
+        }
+      } else if (uris.length) media = ' 音视频原件未传输，两端开启「同步精听音视频」后可手动同步。';
+    }
     const finishedAt = nowMs();
-    const message = buildResultMessage(push.records, push.files.length, pull.files, pull.records, pull.merge);
+    const message = buildResultMessage(push.records, push.files.length, pull.files, pull.records, pull.merge) + media;
     const result: SyncResult = {
       trigger,
       at: finishedAt,
@@ -1879,6 +1972,9 @@ export class WebDavSyncEngine {
           );
         }
       }
+      if (deduped.some(r => r.tableName === 'plugin_kv' && r.recordId.startsWith(STUDIO_PLUGIN + '::ep'))) {
+        await refreshStudioIndex(db);
+      }
     });
 
     return stats;
@@ -1975,7 +2071,7 @@ export class WebDavSyncEngine {
       'SELECT * FROM plugin_kv ORDER BY plugin_id ASC, key ASC;'
     );
     for (const row of kvRows) {
-      if (isReservedPluginId(row.plugin_id)) continue;
+      if (isLocalSetting(row.plugin_id, row.key)) continue;
       records.push({
         tableName: 'plugin_kv',
         recordId: row.plugin_id + '::' + row.key,
@@ -2115,12 +2211,12 @@ export class WebDavSyncEngine {
 
 function shouldSyncRecord(record: TansyncRecord): boolean {
   if (record.tableName !== 'plugin_kv') return true;
-  if (record.recordId.startsWith('__')) return false;
   const payload = asRecord(record.payload);
-  if (payload === null) return true;
+  if (!payload) return false;
   const pluginId = readString(payload, 'pluginId');
-  if (pluginId === undefined) return true;
-  return !isReservedPluginId(pluginId);
+  const key = readString(payload, 'key');
+  return !!pluginId && !!key && !isLocalSetting(pluginId, key) &&
+    record.recordId === pluginId + '::' + key;
 }
 
 function rowToRecord(row: SyncOpLogRow): TansyncRecord | null {

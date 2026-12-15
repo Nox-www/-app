@@ -58,6 +58,9 @@ import {
   listEpisodeSummaries,
   loadEchoRecords,
   loadEpisode,
+  isMissingStudioMedia,
+  probeDurationMs,
+  getMediaDir,
   pickDocumentAsset,
   pickMediaAsset,
   renameEpisodeData,
@@ -151,7 +154,12 @@ export function useMiraaStudio() {
   const [importing, setImporting] = useState<string | null>(null);
   const [pendingImport, setPendingImport] = useState<PendingStudioImport | null>(null);
   const [generatingSubtitles, setGeneratingSubtitles] = useState<string | null>(null);
-  const subtitleSignalRef = useRef<{ cancelled: boolean }>({ cancelled: false });
+  const subtitleSignalRef = useRef<{ cancelled: boolean; episodeId: string } | null>(null);
+  const [task, setTask] = useState<(NonNullable<MediaEpisode['subtitleProgress']> & {
+    episodeId: string; active: boolean;
+  }) | null>(null);
+  const subtitleProgress = episode && task?.episodeId === episode.id
+    ? task : episode?.subtitleProgress ? { ...episode.subtitleProgress, active: false } : null;
   const [preparingTrack, setPreparingTrack] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const [wordSheet, setWordSheet] = useState<WordSheetState | null>(null);
@@ -200,6 +208,7 @@ export function useMiraaStudio() {
     if (video !== null) {
       try {
         video.pause();
+        video.release();
       } catch {
         // 已回收
       }
@@ -207,8 +216,38 @@ export function useMiraaStudio() {
     setVideoPlayer(null);
   }, [engine]);
 
+  const offerRelink = useCallback((ep: MediaEpisode, reopen: () => Promise<void>) => {
+    parroAlert('本机缺少音视频文件',
+      '字幕已保存。可选择本机的同一份原文件，或在两端开启「同步精听音视频」，先从原设备同步，再在本机同步。',
+      [
+        { text: '先看字幕', style: 'cancel' },
+        { text: '关联本机文件', onPress: () => {
+          void (async () => {
+            try {
+              const asset = await pickMediaAsset();
+              if (!asset) return;
+              const name = ep.localUriOrUrl.split('/').pop() ?? '';
+              if (!/^media_[a-z0-9_-]+\.[a-z0-9]+$/i.test(name)) throw new Error('无法定位原文件，请重新导入');
+              const dest = new File(getMediaDir(), name);
+              if (!dest.exists) {
+                const duration = await probeDurationMs(asset.uri, ep.mediaType);
+                if (!duration || (ep.durationMs && Math.abs(duration - ep.durationMs) > 1500)) {
+                  throw new Error('无法确认时长一致，请选择生成这些字幕时的原文件');
+                }
+                await new File(asset.uri).copy(dest);
+              }
+              if (episodeRef.current?.id === ep.id) await reopen();
+              showToast('已重新关联本机文件');
+            } catch (error) {
+              showToast(error instanceof Error ? error.message : '关联失败');
+            }
+          })();
+        } },
+      ]);
+  }, [showToast]);
+
   const openEpisode = useCallback(
-    async (id: string) => {
+    async function open(id: string): Promise<void> {
       const ep = await loadEpisode(id);
       if (ep === null) {
         showToast('文章数据不存在或已损坏');
@@ -224,6 +263,10 @@ export function useMiraaStudio() {
       setAllEchoRecords(await loadEchoRecords(ep.id));
 
       if (ep.localUriOrUrl.length > 0) {
+        if (isMissingStudioMedia(ep.localUriOrUrl)) {
+          offerRelink(ep, () => open(ep.id));
+          return;
+        }
         if (ep.mediaType === 'video') {
           const player = createVideoPlayer(ep.localUriOrUrl);
           player.loop = false;
@@ -237,7 +280,7 @@ export function useMiraaStudio() {
         }
       }
     },
-    [engine, refreshEpisodes, releasePlayers, showToast]
+    [engine, refreshEpisodes, releasePlayers, showToast, offerRelink]
   );
 
   const closeEpisode = useCallback(() => {
@@ -281,6 +324,7 @@ export function useMiraaStudio() {
     })();
     return () => {
       unsubscribe();
+      if (subtitleSignalRef.current) subtitleSignalRef.current.cancelled = true;
       engine.stopAllSound();
       engine.dispose();
       releasePlayers();
@@ -379,11 +423,25 @@ export function useMiraaStudio() {
         showToast('当前素材没有本地音视频文件');
         return;
       }
-      if (generatingSubtitles !== null) return;
-
-      const signal = { cancelled: false };
+      if (subtitleSignalRef.current) {
+        showToast('已有字幕任务正在进行，请稍后再试');
+        return;
+      }
+      if (isMissingStudioMedia(ep.localUriOrUrl)) {
+        offerRelink(ep, () => openEpisode(ep.id));
+        return;
+      }
+      const signal = { cancelled: false, episodeId: ep.id };
       subtitleSignalRef.current = signal;
-      setGeneratingSubtitles('准备本地硬件抽轨与声学 VAD 切片…');
+      let progress = { done: ep.cues.length, total: ep.subtitleProgress?.total ?? 0,
+        failed: 0, message: '准备提取音轨…' };
+      const publish = (message: string, active = true) => {
+        if (signal.cancelled) return;
+        progress = { ...progress, message };
+        setGeneratingSubtitles(active ? message : null);
+        setTask({ ...progress, episodeId: ep.id, active });
+      };
+      publish(progress.message);
 
       try {
         let incomplete = '';
@@ -392,16 +450,17 @@ export function useMiraaStudio() {
             incomplete = `有 ${count} 段未完成。\n${reason}`;
           },
           mediaUri: ep.localUriOrUrl,
+          previousCues: ep.cues,
+          onCount: (done, total, failed) => { progress = { ...progress, done, total, failed }; },
           fallbackAiConfig: prefsRef.current.ai,
           signal,
-          onProgress: (msg) => {
-            if (!signal.cancelled) setGeneratingSubtitles(msg);
-          },
+          onProgress: publish,
           onPartialCues: async (partialCues) => {
             if (signal.cancelled) return;
-            const latestBase = episodeRef.current?.id === ep.id ? episodeRef.current : ep;
-            const saved = await saveEpisode({ ...latestBase, cues: partialCues });
-            if (episodeRef.current?.id === ep.id) {
+            const latestBase = episodeRef.current?.id === ep.id ? episodeRef.current : await loadEpisode(ep.id);
+            if (!latestBase || signal.cancelled) return;
+            const saved = await saveEpisode({ ...latestBase, cues: partialCues, subtitleProgress: progress });
+            if (!signal.cancelled && episodeRef.current?.id === ep.id) {
               episodeRef.current = saved;
               setEpisode(saved);
               engine.updateEpisode(saved);
@@ -418,15 +477,19 @@ export function useMiraaStudio() {
         }
       } catch (error: unknown) {
         if (!signal.cancelled) {
-          parroAlert('生成字幕失败', error instanceof Error ? error.message : String(error));
+          const reason = error instanceof Error ? error.message : String(error);
+          progress.failed = Math.max(1, progress.total - progress.done);
+          publish(reason, false);
+          parroAlert('生成字幕失败', reason);
         }
       } finally {
         if (subtitleSignalRef.current === signal) {
-          setGeneratingSubtitles(null);
+          subtitleSignalRef.current = null;
+          publish(progress.message, false);
         }
       }
     },
-    [engine, generatingSubtitles, refreshEpisodes, showToast]
+    [engine, refreshEpisodes, showToast, offerRelink, openEpisode]
   );
 
   const importMedia = useCallback(() => {
@@ -536,6 +599,10 @@ export function useMiraaStudio() {
       const ep = episodeRef.current;
       if (ep === null) return;
       try {
+        if (subtitleSignalRef.current?.episodeId === ep.id) {
+          showToast('请等待字幕任务结束后再更换正文');
+          return;
+        }
         const updated = await attachTextToEpisode(ep, rawText);
         episodeRef.current = updated;
         setEpisode(updated);
@@ -592,8 +659,12 @@ export function useMiraaStudio() {
           style: 'destructive',
           onPress: () => {
             void (async () => {
-              subtitleSignalRef.current.cancelled = true;
-              setGeneratingSubtitles(null);
+              if (subtitleSignalRef.current?.episodeId === id) {
+                subtitleSignalRef.current.cancelled = true;
+                subtitleSignalRef.current = null;
+                setGeneratingSubtitles(null);
+                setTask(null);
+              }
               if (episodeRef.current?.id === id) closeEpisode();
               await deleteEpisodeData(id);
               await refreshEpisodes();
@@ -613,6 +684,8 @@ export function useMiraaStudio() {
     else engine.play();
   }, [engine]);
 
+  const seekToTime = useCallback((ms: number) => engine.seekToTime(ms), [engine]);
+  const syncVideoPlayer = useCallback((playing: boolean) => engine.syncVideoPlayer(playing), [engine]);
   const seekToCue = useCallback((index: number) => engine.seekToCue(index), [engine]);
   const seekToWord = useCallback(
     (cueIndex: number, tokenIndex: number, autoPlay?: boolean) =>
@@ -844,6 +917,9 @@ export function useMiraaStudio() {
     importing,
     pendingImport,
     generatingSubtitles,
+    subtitleProgress,
+    seekToTime,
+    syncVideoPlayer,
     preparingTrack,
     toast,
     wordSheet,

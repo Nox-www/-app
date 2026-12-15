@@ -102,15 +102,14 @@ export function getSkillFileUris(): SkillFileUris {
   };
 }
 
-function writeSkillFiles(skillMd: string, stateJson: string): SkillFileUris {
+async function writeSkillFiles(skillMd: string, stateJson: string): Promise<SkillFileUris> {
   const directory = getSkillDirectory();
   if (!directory.exists) {
     directory.create({ intermediates: true });
   }
   const skillFile = new File(directory, AI_SKILL_MD_NAME);
   const stateFile = new File(directory, AI_SKILL_STATE_NAME);
-  skillFile.write(skillMd);
-  stateFile.write(stateJson);
+  await Promise.all([skillFile.write(skillMd), stateFile.write(stateJson)]);
   return {
     directoryUri: directory.uri,
     skillMdUri: skillFile.uri,
@@ -651,18 +650,20 @@ export function exportSkillNow(
 
     let uris: SkillFileUris = getSkillFileUris();
     try {
-      uris = writeSkillFiles(skillMd, stateJson);
+      uris = await writeSkillFiles(skillMd, stateJson);
     } catch (error: unknown) {
       console.warn('[ext-ai-coach] 本地文件写入跳过（Web 端走个人中心云同步）：', error);
     }
 
-    let synced = false;
+    let customUploaded = false;
+    let webDavUploaded = false;
+    let webDavFailed = false;
     let syncError: string | undefined;
 
     // 1. 归档到「个人中心」仓库并自动上传至云服务器（如已配置）
     try {
       const cloudRes = await archiveAndUploadSkill(skillMd, stateJson);
-      if (cloudRes.uploadedToCustomCloud) synced = true;
+      customUploaded = cloudRes.uploadedToCustomCloud;
     } catch (error: unknown) {
       syncError = error instanceof Error ? error.message : String(error);
     }
@@ -670,14 +671,18 @@ export function exportSkillNow(
     // 2. 经 WebDAV 适配器自动上传到云盘
     if (syncAdapter !== null) {
       try {
-        await syncAdapter.pushChanges([], { skillMd, stateJson });
-        synced = true;
+        webDavUploaded = (await syncAdapter.pushChanges([], { skillMd, stateJson })) !== false;
       } catch (error: unknown) {
+        webDavFailed = true;
         syncError = error instanceof Error ? error.message : String(error);
-        console.warn('[ext-ai-coach] Skill 文件同步失败，等待下次补发：', error);
       }
     }
 
+    const synced = webDavUploaded || customUploaded;
+    const syncStatus = (webDavUploaded
+      ? '已上传 WebDAV · vocab-memory-coach/'
+      : webDavFailed ? 'WebDAV 上传失败，请检查网盘设置后重试' : 'WebDAV 未启用')
+      + (customUploaded ? ' · 已上传自定义云' : '');
     const meta: SkillExportMeta = {
       generatedAtIso: state.generatedAtIso,
       date: state.todayDate,
@@ -686,13 +691,14 @@ export function exportSkillNow(
       stateJsonUri: uris.stateJsonUri,
       counts: state.counts,
       synced,
+      syncStatus,
       syncError,
     };
 
     try {
       await PluginKVStore.set(AI_COACH_PLUGIN_ID, EXPORT_META_KEY, meta);
       await PluginKVStore.set(AI_COACH_PLUGIN_ID, SYNC_PENDING_KEY, {
-        pending: !synced,
+        pending: webDavFailed || syncAdapter === null,
         at: state.generatedAtIso,
       });
     } catch (error: unknown) {
@@ -729,8 +735,8 @@ export async function flushPendingSkillSync(): Promise<boolean> {
       SYNC_PENDING_KEY
     );
     if (pending === null || pending.pending !== true) return false;
-    await exportSkillNow({ trigger: 'sync_flush' });
-    return true;
+    const result = await exportSkillNow({ trigger: 'sync_flush' });
+    return !!result?.synced;
   } catch (error: unknown) {
     console.warn('[ext-ai-coach] 补发 Skill 同步失败：', error);
     return false;

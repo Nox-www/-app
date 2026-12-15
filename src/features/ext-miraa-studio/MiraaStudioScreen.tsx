@@ -8,10 +8,11 @@
  *   - 全程复用全局 useAppTheme() 冰川奶蓝马卡龙动态主题与唯一合法导入预览 Sheet
  */
 
-import React, { useCallback, useMemo, useState } from 'react';
+import React, { useCallback, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
+  BackHandler,
   Modal,
   Pressable,
   ScrollView,
@@ -20,6 +21,7 @@ import {
   TextInput,
   View,
 } from 'react-native';
+import { useFocusEffect, useRouter } from 'expo-router';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
 import { LineIcon, type LineIconName } from '@core/components/LineIcon';
@@ -129,6 +131,7 @@ function coverIconFor(ep: EpisodeSummary): LineIconName {
 
 export function MiraaStudioScreen() {
   const theme = useAppTheme();
+  const router = useRouter();
   const studio = useMiraaStudio();
 
   const [filter, setFilter] = useState<FilterKind>('all');
@@ -145,6 +148,51 @@ export function MiraaStudioScreen() {
   const [importTitleDraft, setImportTitleDraft] = useState('');
 
   const { episode, pendingImport } = studio;
+
+  // Android 侧边返回统一兜底：优先关闭打开的弹窗或正在阅读的精听二级页，否则切回首页「背词」而非直接退出应用
+  const backStateRef = useRef({
+    episode,
+    pendingImport,
+    pasteVisible,
+    manageTarget,
+    closeEpisode: studio.closeEpisode,
+    cancelPendingImport: studio.cancelPendingImport,
+  });
+  backStateRef.current = {
+    episode,
+    pendingImport,
+    pasteVisible,
+    manageTarget,
+    closeEpisode: studio.closeEpisode,
+    cancelPendingImport: studio.cancelPendingImport,
+  };
+
+  useFocusEffect(
+    useCallback(() => {
+      const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+        const s = backStateRef.current;
+        if (s.pasteVisible) {
+          setPasteVisible(false);
+          return true;
+        }
+        if (s.manageTarget !== null) {
+          setManageTarget(null);
+          return true;
+        }
+        if (s.pendingImport !== null) {
+          s.cancelPendingImport();
+          return true;
+        }
+        if (s.episode !== null) {
+          s.closeEpisode();
+          return true;
+        }
+        router.navigate('/(tabs)');
+        return true;
+      });
+      return () => sub.remove();
+    }, [router])
+  );
 
   React.useEffect(() => {
     if (pendingImport) {

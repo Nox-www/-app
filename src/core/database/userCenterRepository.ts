@@ -10,6 +10,7 @@
 import { Platform } from 'react-native';
 
 import { PluginKVStore } from './PluginKVStore';
+import { isConnectionSetting, isDeviceOnly, preserveLocalConnection } from './localSettings';
 import { getDeviceId, initDatabase, withExclusiveTransaction } from './schema';
 
 export const USER_CENTER_PLUGIN_ID = 'user_center';
@@ -275,12 +276,8 @@ export async function clearUserCenterData(options: { clearApiKey: boolean }): Pr
       ) {
         continue;
       }
-      // 不清除 API Key 时，保留 AI 接口配置与个人中心 API 保险库
-      if (
-        !options.clearApiKey &&
-        ((row.plugin_id === 'ext-ai-coach' && row.key === 'ai_coach_settings_v1') ||
-          (row.plugin_id === USER_CENTER_PLUGIN_ID && row.key === API_VAULT_KEY))
-      ) {
+      if (isConnectionSetting(row.plugin_id, row.key) &&
+          (!options.clearApiKey || row.plugin_id === '__sync__' || row.key === CLOUD_CONFIG_KEY)) {
         continue;
       }
       await txn.runAsync('DELETE FROM plugin_kv WHERE plugin_id = ? AND key = ?;', [
@@ -398,6 +395,7 @@ export async function importFullPersonalBackupJson(rawJson: string): Promise<{
   const extraWords = Array.isArray(parsed.extra_scheduled_words) ? parsed.extra_scheduled_words : [];
   const pluginKv = Array.isArray(parsed.plugin_kv) ? parsed.plugin_kv : [];
   const customWords = Array.isArray(parsed.custom_words) ? parsed.custom_words : [];
+  let restoredKv = 0;
 
   await withExclusiveTransaction<void>(async (txn) => {
     for (const w of customWords) {
@@ -499,12 +497,24 @@ export async function importFullPersonalBackupJson(rawJson: string): Promise<{
     }
 
     for (const kv of pluginKv) {
+      const pluginId = String(kv.plugin_id ?? '');
+      const key = String(kv.key ?? '');
+      // Device identity and sync cursors belong to this installation.
+      if (isDeviceOnly(pluginId, key)) continue;
+      if (isConnectionSetting(pluginId, key)) {
+        const local = await txn.getFirstAsync<{ json_value: string }>(
+          'SELECT json_value FROM plugin_kv WHERE plugin_id = ? AND key = ?;',
+          [pluginId, key]
+        );
+        if (local && preserveLocalConnection(pluginId, key, local.json_value)) continue;
+      }
+      restoredKv += 1;
       await txn.runAsync(
         `INSERT OR REPLACE INTO plugin_kv (plugin_id, key, json_value, updated_at)
          VALUES (?, ?, ?, ?);`,
         [
-          String(kv.plugin_id ?? ''),
-          String(kv.key ?? ''),
+          pluginId,
+          key,
           String(kv.json_value ?? 'null'),
           Number(kv.updated_at ?? Date.now()),
         ]
@@ -515,7 +525,7 @@ export async function importFullPersonalBackupJson(rawJson: string): Promise<{
   return {
     progress: wordProgress.length,
     books: wordBooks.length,
-    kv: pluginKv.length,
+    kv: restoredKv,
     extras: extraWords.length,
   };
 }

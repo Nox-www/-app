@@ -123,7 +123,7 @@ export function UserCenterSection() {
     hapticSelection();
     const updated = await saveSkillCloudConfig({ autoSyncToCloud: nextVal });
     setSummary((prev) => (prev ? { ...prev, cloudConfig: updated } : prev));
-    setStatusNote(nextVal ? '已开启 Skill 自动云同步' : '已关闭 Skill 自动云同步');
+    setStatusNote(nextVal ? '已开启额外的自定义云上传' : '已关闭自定义云上传，不影响 WebDAV');
   };
 
   const handleSaveCloudEndpoint = async () => {
@@ -145,10 +145,10 @@ export function UserCenterSection() {
         customEndpointUrl: endpointDraft,
         customBearerToken: tokenDraft,
       });
-      await exportSkillNow({ trigger: 'manual' });
+      const meta = await exportSkillNow({ trigger: 'manual' });
       await loadSummary();
-      hapticSuccess();
-      setStatusNote('Skill 已刷新并完成云端同步');
+      if (meta?.synced) hapticSuccess();
+      setStatusNote(meta?.syncStatus ?? 'Skill 未上传');
     } catch (err: unknown) {
       setStatusNote('同步失败：' + (err instanceof Error ? err.message : String(err)));
     } finally {
@@ -352,7 +352,7 @@ export function UserCenterSection() {
           </Text>
         </View>
         <View style={styles.metaRow}>
-          <Text style={[styles.metaKey, { color: theme.textSecondary }]}>Skill 云同步</Text>
+          <Text style={[styles.metaKey, { color: theme.textSecondary }]}>自定义云上传</Text>
           <Text style={[styles.metaVal, { color: theme.textPrimary }]} numberOfLines={1}>
             {summary?.cloudConfig.lastUploadStatus ?? '尚未上传'}
           </Text>
@@ -363,10 +363,10 @@ export function UserCenterSection() {
       <View style={styles.switchRow}>
         <View style={{ flex: 1, marginRight: 10 }}>
           <Text style={[styles.fieldTitle, { color: theme.textPrimary }]}>
-            Skill 自动同步上传云服务器
+            额外上传 Skill 到自定义云
           </Text>
           <Text style={{ color: theme.textTertiary, fontSize: 11, marginTop: 2 }}>
-            每次背词结束自动更新 SKILL.md，并推送至 WebDAV 或下方自定义云接口
+            已启用坚果云 WebDAV 时，Skill 会直接上传至网盘同步目录下的 vocab-memory-coach/，无需填写下方地址。此开关只控制额外的自定义云。
           </Text>
         </View>
         <Switch

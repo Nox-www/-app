@@ -23,6 +23,8 @@ import type {
   SubtitleCue,
 } from '@core/contracts/types';
 import { PluginKVStore } from '@core/database/PluginKVStore';
+import { localStudioFile } from '@core/sync/studioMedia';
+export { localStudioFile, isMissingStudioMedia } from '@core/sync/studioMedia';
 
 import { ocrExtractEnglish } from './aiApi';
 import { extractDocumentText } from './docExtract';
@@ -135,7 +137,7 @@ function detectMediaType(asset: PickedAsset): 'audio' | 'video' {
 }
 
 /** 把选中的媒体拷贝进持久媒体库（Native 落 document 目录；Web 转为高速 Blob URL） */
-async function copyMediaToLibraryUri(asset: PickedAsset): Promise<string> {
+export async function copyMediaToLibraryUri(asset: PickedAsset): Promise<string> {
   if (Platform.OS === 'web') {
     if (asset.uri.startsWith('blob:')) return asset.uri;
     try {
@@ -165,7 +167,7 @@ async function wait(ms: number): Promise<void> {
 }
 
 /** 用 HTML5 Media (Web) 或 expo-audio / expo-video (Native) 探测媒体时长（严禁 expo-av） */
-async function probeDurationMs(uri: string, mediaType: 'audio' | 'video'): Promise<number> {
+export async function probeDurationMs(uri: string, mediaType: 'audio' | 'video'): Promise<number> {
   if (Platform.OS === 'web' && typeof document !== 'undefined') {
     return new Promise<number>((resolve) => {
       const el = document.createElement(mediaType);
@@ -300,20 +302,22 @@ export async function loadEpisode(id: string): Promise<MediaEpisode | null> {
   ) {
     return null;
   }
-  return raw;
+  const local = localStudioFile(raw.localUriOrUrl);
+  return local ? { ...raw, localUriOrUrl: local.uri } : raw;
 }
 
 export async function deleteEpisode(id: string): Promise<void> {
   const ep = await loadEpisode(id);
   if (ep !== null && ep.localUriOrUrl.startsWith('file://')) {
     try {
-      const file = new File(ep.localUriOrUrl);
-      if (file.exists && ep.localUriOrUrl.includes('miraa_studio')) file.delete();
+      const file = localStudioFile(ep.localUriOrUrl);
+      if (file?.exists) file.delete();
     } catch (error: unknown) {
       console.warn('[ext-miraa-studio] 媒体文件删除失败（元数据仍会移除）：', error);
     }
   }
   await PluginKVStore.remove(MIRAA_PLUGIN_ID, KEY_EP_PREFIX + id);
+  await PluginKVStore.set('__sync__', 'deleted:ep:' + id, Date.now());
   await PluginKVStore.remove(MIRAA_PLUGIN_ID, KEY_ECHO_PREFIX + id);
   const summaries = await listEpisodeSummaries();
   await writeIndex(summaries.filter((item) => item.id !== id));

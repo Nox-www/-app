@@ -17,6 +17,8 @@ import {
   Text,
   View,
   type LayoutChangeEvent,
+  type StyleProp,
+  type ViewStyle,
 } from 'react-native';
 import { Tabs, useRouter } from 'expo-router';
 import Animated, {
@@ -34,6 +36,7 @@ import { hapticSelection, usePortal } from '@core/ui';
 
 interface Sdk58TabBarProps {
   state: { index: number; routes: Array<{ key: string; name: string }> };
+  descriptors: Record<string, { options: { tabBarStyle?: StyleProp<ViewStyle> } }>;
   navigateToTab?: (routeKey: string) => void;
   navigation?: {
     emit?: (e: {
@@ -60,6 +63,7 @@ const TAB_META: Record<string, { label: string; icon: LineIconName }> = {
 
 function ParroFloatingTabBar({
   state,
+  descriptors,
   navigateToTab,
   navigation,
   emitter,
@@ -313,7 +317,8 @@ function ParroFloatingTabBar({
     };
   }, []);
 
-  if (keyboardVisible) return null;
+  const tabBarStyle = StyleSheet.flatten(descriptors[currentRouteKey]?.options.tabBarStyle);
+  if (keyboardVisible || tabBarStyle?.display === 'none') return null;
 
   const highlightedIndex = dragHoverIndex ?? activeVisibleIndex;
 
@@ -415,6 +420,7 @@ export default function TabsLayout() {
   const theme = useAppTheme();
   return (
     <Tabs
+      backBehavior="firstRoute"
       tabBar={(props) => <ParroFloatingTabBar {...(props as unknown as Sdk58TabBarProps)} />}
       screenOptions={{
         headerShown: false,

@@ -59,6 +59,8 @@ import {
 } from '@core/theme/theme';
 import { Card, Segmented, hapticSelection, parroAlert, usePortal } from '@core/ui';
 import { AiCoachSettingsSection } from '@features/ext-ai-coach/AiCoachSettingsSection';
+import { ensureAiCoachSettingsLoaded, invalidateAiClientCache, useAiCoachSettingsStore } from '@features/ext-ai-coach/aiSettings';
+import { useSyncSettingsStore } from '@features/ext-sync-settings/syncStore';
 import { SyncSettingsSection } from '@features/ext-sync-settings/SyncSettingsSection';
 
 const SOFTNESS_LABELS: Record<ThemeSoftness, string> = {
@@ -324,11 +326,17 @@ export default function ParroSettingsScreen() {
         return;
       }
       const counts = await importFullPersonalBackupJson(rawText);
+      invalidateAiClientCache();
+      useAiCoachSettingsStore.setState({ loaded: false });
+      await Promise.all([
+        ensureAiCoachSettingsLoaded(),
+        useSyncSettingsStore.getState().hydrate(true),
+      ]);
       await useUserContentStore.getState().hydrate();
       useAppStore.getState().bumpPlanRevision();
       await useAppStore.getState().refreshToday();
       setBackupHint(
-        `已无损恢复备份（${counts.progress} 条学习进度 · ${counts.books} 本词书 · ${counts.kv} 项配置）`
+        `已恢复备份（${counts.progress} 条学习进度 · ${counts.books} 本词书 · ${counts.kv} 项配置）`
       );
     } catch (err: unknown) {
       setBackupHint(`恢复失败：${err instanceof Error ? err.message : String(err)}`);
@@ -1250,7 +1258,7 @@ export default function ParroSettingsScreen() {
                 全量个人数据本地备份（.parro.json）
               </Text>
               <Text style={{ color: theme.textTertiary, fontSize: 12, marginTop: 2 }}>
-                一键打包学习进度、生词本、词书排版、API Key 与精听素材，换机或跨版本升级零丢失
+                备份含明文 API Key、网盘配置和字幕，请私密保管并另存音视频原件。导入时保留本机已有的接口和网盘配置。
               </Text>
             </View>
             <View style={{ flexDirection: 'row', gap: 10 }}>

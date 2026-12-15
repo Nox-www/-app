@@ -9,7 +9,7 @@
  *   2. 本地声学能量 VAD 精准切句：
  *        - 20ms 帧能量扫描 + 自适应底噪阈值，自动剔除片头曲、BGM 空白与长静音
  *        - 按真实换气停顿切为 2.2s~14s 的人声小切片（每片仅 100~350KB），天生锁定物理级精准 [startMs, endMs]
- *   3. 3 路流式并发 ASR + 批量大模型中文翻译：
+ *   3. 分段识别、退避重试 + 批量大模型中文翻译：
  *        - 复用「统一 AI 接口中心」API Key（硅基流动 SenseVoiceSmall / OpenAI whisper-1）
  *        - 前 2~3 句识别完成即刻流式刷新 UI 并增量落盘 SQLite，用户无需干等即可边播边看双语字幕
  */
@@ -30,8 +30,8 @@ import type { AiApiConfig } from './types';
 const TARGET_SAMPLE_RATE = 16000;
 const FRAME_MS = 20;
 const SAMPLES_PER_FRAME = (TARGET_SAMPLE_RATE * FRAME_MS) / 1000; // 320 samples
-const ASR_CONCURRENCY = 3;
-const ASR_TIMEOUT_MS = 25000;
+const ASR_CONCURRENCY = 2;
+const ASR_TIMEOUT_MS = 45000;
 const SENSE_VOICE = 'FunAudioLLM/SenseVoiceSmall';
 
 interface SpeechIsland {
@@ -51,6 +51,8 @@ interface VadAudioChunk {
 
 export interface VadPipelineOptions {
   mediaUri: string;
+  previousCues?: readonly SubtitleCue[];
+  onCount?: (done: number, total: number, failed: number) => void;
   fallbackAiConfig?: AiApiConfig;
   signal?: { cancelled: boolean };
   onProgress?: (statusText: string) => void;
@@ -374,12 +376,13 @@ function cleanSenseVoiceText(raw: string): string {
   // 剥离 SenseVoice 可能附带的 <|en|><|NEUTRAL|><|Speech|> 等特殊情感/语种标签
   return raw
     .replace(/<\|[^|>]+?\|>/g, ' ')
+    .replace(/[🎼🎵🎶😊😔😡😰🤢😮😢😄]/gu, '')
     .replace(/\s+/g, ' ')
     .trim();
 }
 
 class AsrRequestError extends Error {
-  constructor(readonly status: number, message: string) {
+  constructor(readonly status: number, message: string, readonly retryAfterMs = 0) {
     super(`语音识别 HTTP ${status}：${message}`);
   }
 }
@@ -418,7 +421,11 @@ async function requestTranscript(
           : status === 413 ? '文件过大，请使用较短的音视频'
           : status >= 500 ? '服务暂时不可用，请稍后重试'
           : `请检查接口是否支持 /audio/transcriptions 和模型 ${model}`;
-        throw new AsrRequestError(status, message);
+        const after = resp.headers.get('retry-after');
+        const waitMs = after && /^\d+$/.test(after)
+          ? Number(after) * 1000
+          : Math.max(0, (Date.parse(after ?? '') || 0) - Date.now());
+        throw new AsrRequestError(status, message, waitMs);
       }
       const data = await resp.json() as { text?: string } | null;
       if (typeof data?.text !== 'string') throw new Error('语音识别接口未返回 text 字段，请检查模型与接口地址');
@@ -589,14 +596,19 @@ async function fallbackWholeFileTranscribe(
 export async function generateAiSubtitlesWithLocalVad(
   options: VadPipelineOptions
 ): Promise<SubtitleCue[]> {
+  const previous = options.previousCues ?? [];
+  if (previous.some(c => !c.id.startsWith('vad_'))) throw new Error('已有手动字幕，已保留原文');
   const creds = await resolveAsrCredentials(options.fallbackAiConfig);
 
   if (Platform.OS !== 'web' && !hasNativeAudioExtractor()) {
+    if (previous.length) throw new Error('补齐已有字幕需要本地抽轨模块，请使用正式 Android 版');
     const fallbackCues = await fallbackWholeFileTranscribe(
       options.mediaUri,
       creds,
       options.onProgress
     );
+    if (options.signal?.cancelled) return [];
+    options.onCount?.(fallbackCues.length, fallbackCues.length, 0);
     await options.onPartialCues?.(fallbackCues, fallbackCues.length, fallbackCues.length);
     return fallbackCues;
   }
@@ -616,110 +628,164 @@ export async function generateAiSubtitlesWithLocalVad(
   }
 
   const cueSlots: Array<SubtitleCue | null> = new Array(chunks.length).fill(null);
-  const translatedIds = new Set<string>();
-  let completedAsr = 0;
-  let nextChunkCursor = 0;
-
-  let firstError: Error | undefined;
-  let failed = 0;
-  let stop = false;
-  let saveError: Error | undefined;
-  let saveQueue = Promise.resolve();
-  const snapshot = () => cueSlots
-    .filter((c): c is SubtitleCue => c !== null)
-    .map((c, index) => ({ ...c, index }));
-
-  // Each save updates both the episode and its index. Serialize writes from the ASR workers.
-  const emitSnapshot = () => {
-    saveQueue = saveQueue.then(async () => {
-      if (options.signal?.cancelled || saveError) return;
-      const cues = snapshot();
-      if (cues.length) await options.onPartialCues?.(cues, completedAsr, chunks.length);
-    }).catch((error: unknown) => {
-      saveError = new Error('字幕保存失败：' + (error instanceof Error ? error.message : String(error)));
-      stop = true;
-    });
-    return saveQueue;
-  };
-
-  const translatePendingReadyCues = async (forceAll: boolean) => {
-    const pending: SubtitleCue[] = [];
-    for (const c of cueSlots) {
-      if (c !== null && !translatedIds.has(c.id)) {
-        pending.push(c);
-      }
-    }
-    // 首屏凑够 2 句或常规凑够 4 句即触发一次批量中文翻译，保证 2~3 秒内即可看到双语首屏
-    const batchThreshold = translatedIds.size === 0 ? 2 : 4;
-    if (!forceAll && pending.length < batchThreshold) return;
-
-    while (pending.length > 0 && !options.signal?.cancelled && !saveError) {
-      const batch = pending.splice(0, 6);
-      for (const b of batch) translatedIds.add(b.id);
-      const zhMap = await translateCueBatchToChinese(batch);
-      if (zhMap.size > 0) {
-        for (let i = 0; i < cueSlots.length; i += 1) {
-          const item = cueSlots[i];
-          if (item && zhMap.has(item.id)) {
-            cueSlots[i] = { ...item, zhText: zhMap.get(item.id) };
-          }
-        }
-        await emitSnapshot();
-      }
-      if (!forceAll && pending.length < 4) break;
-    }
-  };
-
-  // 启动 3 路并发流式识别 Worker
-  const workerCount = Math.min(ASR_CONCURRENCY, chunks.length);
-  const workers = Array.from({ length: workerCount }, async (_, workerSlot) => {
-    while (!stop && !options.signal?.cancelled) {
-      const myIdx = nextChunkCursor;
-      if (myIdx >= chunks.length) break;
-      nextChunkCursor += 1;
-
-      const chunk = chunks[myIdx];
-      const wavBytes = encodePcmSliceToWavBytes(pcm, chunk.startSample, chunk.endSample);
-
-      let rawEn = '';
-      try {
-        rawEn = await transcribeWavSlice(wavBytes, workerSlot, creds);
-      } catch (error) {
-        failed += 1;
-        firstError ??= error instanceof Error ? error : new Error(String(error));
-        // Don't keep sending an entire film to an unavailable or unauthorized endpoint.
-        if ((error instanceof AsrRequestError && [401, 403, 404, 429].includes(error.status))
-          || (failed >= ASR_CONCURRENCY && !cueSlots.some(Boolean))) stop = true;
-      }
-      if (options.signal?.cancelled || saveError) return;
-      completedAsr += 1;
-      options.onProgress?.(`语音识别 ${completedAsr} / ${chunks.length} 段${failed ? '，失败 ' + failed + ' 段' : ''}`);
-      if (!rawEn) continue;
-
-      cueSlots[myIdx] = {
-        id: makeId('vad_' + chunk.index),
-        index: chunk.index,
-        startMs: chunk.startMs,
-        endMs: chunk.endMs,
-        enText: rawEn,
-        wordTokens: buildAbsoluteWordTokens(rawEn, chunk.startMs, chunk.endMs, chunk.relativeIslands),
-      };
-      await emitSnapshot();
-      await translatePendingReadyCues(false);
-    }
-  });
-
-  await Promise.all(workers);
-
-  if (options.signal?.cancelled) return [];
-  if (saveError) throw saveError;
-  if (!cueSlots.some(Boolean)) {
-    throw firstError ?? new Error('没有识别到台词，请确认音视频中有人声');
+  // Original cue.index is compacted after failures. Resume by physical time, not list order.
+  const byTime = new Map(chunks.map(c => [c.startMs + ':' + c.endMs, c.index]));
+  for (const cue of previous) {
+    const slot = byTime.get(cue.startMs + ':' + cue.endMs);
+    if (slot === undefined || cueSlots[slot]) throw new Error('音轨时间与已有字幕不匹配，已保留原字幕。请确认关联的是原视频');
+    cueSlots[slot] = { ...cue, enText: cleanSenseVoiceText(cue.enText),
+      zhText: cue.zhText ? cleanSenseVoiceText(cue.zhText) : undefined };
   }
-  options.onProgress?.('正在补齐剩余句子中文翻译…');
-  await translatePendingReadyCues(true);
-  if (saveError) throw saveError;
+  const queue = chunks.filter(chunk => !cueSlots[chunk.index]);
+  const snapshot = () => cueSlots.filter((c): c is SubtitleCue => c !== null)
+    .map((c, index) => ({ ...c, index }));
+  const silicon = /siliconflow/i.test(creds.baseUrl);
+  let done = previous.length;
+  let failed = 0;
+  let firstError = '';
+  let stopped = false;
+  let next = 0;
+  let consecutiveFailures = 0;
+  let nextRequest = 0;
+  let interval = silicon ? 1000 : 0;
+  let storageFailure: Error | undefined;
+  const cancelled = () => !!options.signal?.cancelled || !!storageFailure;
+  const report = (message: string) => {
+    if (cancelled()) return;
+    options.onCount?.(done, chunks.length, failed);
+    options.onProgress?.(message);
+  };
+  const waitUntil = async (until: number) => {
+    while (!cancelled() && Date.now() < until) {
+      await new Promise<void>(resolve => setTimeout(resolve, Math.min(400, until - Date.now())));
+    }
+  };
+  // Keep the first preview; avoid appending a full episode to the sync log on every segment.
+  let saves = Promise.resolve();
+  let lastSaved = -1;
+  let lastSavedAt = 0;
+  const save = (force = false) => {
+    saves = saves.then(async () => {
+      if (cancelled()) return;
+      if (!force && lastSaved >= 0 && done - lastSaved < 6 && Date.now() - lastSavedAt < 15000) return;
+      const rows = snapshot();
+      if (!rows.length) return;
+      await options.onPartialCues?.(rows, done, chunks.length);
+      lastSaved = done;
+      lastSavedAt = Date.now();
+    }).catch((error: unknown) => {
+      storageFailure = new Error('字幕保存失败：' + (error instanceof Error ? error.message : String(error)));
+    });
+    return saves;
+  };
+
+  const attempted = new Set<string>();
+  let translating = false;
+  const translate = async (flush: boolean) => {
+    if (translating || cancelled()) return;
+    translating = true;
+    try {
+      while (!cancelled()) {
+        const pending = snapshot().filter(c => !c.zhText?.trim() && !attempted.has(c.id));
+        if (!pending.length || (!flush && pending.length < (attempted.size ? 5 : 2))) break;
+        const batch = pending.slice(0, 6);
+        batch.forEach(c => attempted.add(c.id));
+        const translations = await translateCueBatchToChinese(batch);
+        if (cancelled()) return;
+        if (translations.size) {
+          cueSlots.forEach((c, i) => {
+            if (c && translations.has(c.id)) cueSlots[i] = { ...c, zhText: translations.get(c.id) };
+          });
+          await save(attempted.size <= 2);
+        }
+        if (!flush) break;
+      }
+    } finally {
+      translating = false;
+    }
+  };
+
+  let translation: Promise<void> | undefined;
+  report('正在核对已保存的字幕，已有 ' + done + ' / ' + chunks.length + ' 段');
+  const worker = async (slot: number) => {
+    while (!stopped && !cancelled() && next < queue.length) {
+      const chunk = queue[next++];
+      const bytes = encodePcmSliceToWavBytes(pcm, chunk.startSample, chunk.endSample);
+      let transcript = '';
+      for (let attempt = 0; attempt < 4; attempt++) {
+        await waitUntil(nextRequest);
+        if (cancelled() || stopped) return;
+        nextRequest = Date.now() + interval;
+        try {
+          transcript = await transcribeWavSlice(bytes, slot, creds);
+          interval = Math.max(silicon ? 1000 : 0, interval - 250);
+          consecutiveFailures = 0;
+          break;
+        } catch (err) {
+          const status = err instanceof AsrRequestError ? err.status : 0;
+          const detail = err instanceof Error ? err.message : '语音识别请求失败';
+          const temporary = status === 408 || status === 429 || status >= 500 ||
+            (!status && /network|fetch|timeout|超时|连接|socket|abort/i.test(detail));
+          const retryAfter = err instanceof AsrRequestError ? err.retryAfterMs : 0;
+          if (temporary && attempt < 3 && retryAfter <= 120000) {
+            if (status === 429) interval = Math.min(6000, Math.max(2000, interval * 2));
+            const delay = Math.max(retryAfter, (status === 429 ? 6000 : 1500) * 2 ** attempt);
+            nextRequest = Math.max(nextRequest, Date.now() + delay);
+            report(detail + '，' + Math.ceil(delay / 1000) + ' 秒后重试第 ' + (chunk.index + 1) + ' 段（' + (attempt + 1) + '/3）');
+            await save(true);
+            continue;
+          }
+          failed++;
+          consecutiveFailures++;
+          firstError ||= detail;
+          stopped = [401, 403, 404, 429].includes(status) || consecutiveFailures >= 3;
+          if (stopped) firstError = detail;
+          break;
+        }
+      }
+      if (cancelled()) return;
+      if (transcript) {
+        cueSlots[chunk.index] = {
+          id: makeId('vad_' + chunk.index), index: chunk.index, startMs: chunk.startMs,
+          endMs: chunk.endMs, enText: transcript,
+          wordTokens: buildAbsoluteWordTokens(transcript, chunk.startMs, chunk.endMs, chunk.relativeIslands),
+        };
+        done++;
+      }
+      report('已识别 ' + done + ' / ' + chunks.length + ' 段' + (failed ? '，失败 ' + failed + ' 段。' + firstError : ''));
+      await save();
+      if (!stopped && !translating) translation = translate(false);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(silicon ? 1 : ASR_CONCURRENCY, queue.length) },
+    (_, slot) => worker(slot)));
   if (options.signal?.cancelled) return [];
-  if (firstError) options.onIncomplete?.(failed + chunks.length - completedAsr, firstError.message);
+  if (storageFailure) throw storageFailure;
+  if (!done) throw new Error(firstError || '没有识别到台词，请确认音视频中有人声');
+
+  await translation;
+  if (cancelled()) {
+    if (storageFailure) throw storageFailure;
+    return [];
+  }
+  failed = chunks.length - done;
+  if (!stopped) {
+    report('正在补齐中文翻译…');
+    await translate(true);
+    if (snapshot().some(c => !c.zhText?.trim())) {
+      attempted.clear();
+      report('正在重试未完成的中文翻译…');
+      await translate(true);
+    }
+  }
+  if (options.signal?.cancelled) return [];
+  if (storageFailure) throw storageFailure;
+  const missingZh = snapshot().filter(c => !c.zhText?.trim()).length;
+  const reason = firstError || '部分片段没有返回语音文本';
+  const summary = failed ? '有 ' + failed + ' 段未完成。' + reason : '已识别全部 ' + done + ' 段';
+  report(summary + (missingZh ? '，还有 ' + missingZh + ' 句待翻译' : ''));
+  await save(true);
+  if (storageFailure) throw storageFailure;
+  if (failed) options.onIncomplete?.(failed, reason);
   return snapshot();
 }

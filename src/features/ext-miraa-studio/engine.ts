@@ -264,6 +264,7 @@ export class MiraaStudioEngine {
         return;
       }
       this.cancelSession();
+      if (this.snapshot.status === 'finished') this.seekToTime(0);
       this.mediaClock.play();
       this.emit({ status: 'playing', error: null });
       this.startTicker();
@@ -302,6 +303,50 @@ export class MiraaStudioEngine {
     this.emit({ status: 'idle', activeCueIndex: 0, activeTokenIndex: -1, positionMs: 0 });
   }
 
+  /** The scrubber represents the full recording, even when only a few cues exist. */
+  public seekToTime(ms: number): void {
+    const clock = this.mediaClock;
+    if (!clock || this.snapshot.sourceKind !== 'media' || !Number.isFinite(ms)) return;
+    const duration = this.snapshot.durationMs;
+    if (!(duration > 0)) return;
+    const position = Math.min(duration, Math.max(0, ms));
+    clock.seek(position);
+    this.updateMediaPosition(position, duration, this.snapshot.status === 'playing');
+  }
+
+  /** Native controls (including fullscreen) bypass the dock's play/pause callbacks. */
+  public syncVideoPlayer(playing: boolean): void {
+    const clock = this.mediaClock;
+    if (!clock || this.episode?.mediaType !== 'video') return;
+    const position = clock.getTimeMs();
+    const duration = clock.getDurationMs();
+    if (!Number.isFinite(position)) return;
+    if (playing && this.ticker === null) this.startTicker();
+    if (!playing) this.stopTicker();
+    this.updateMediaPosition(
+      position,
+      Number.isFinite(duration) && duration > 0 ? duration : this.snapshot.durationMs,
+      playing
+    );
+  }
+
+  private updateMediaPosition(positionMs: number, durationMs: number, playing: boolean): void {
+    const cues = this.episode?.cues ?? [];
+    const activeCueIndex = this.findCueIndex(cues, positionMs);
+    const cue = cues[activeCueIndex];
+    const status = playing
+      ? 'playing'
+      : durationMs > 0 && positionMs >= durationMs - 120
+        ? 'finished'
+        : positionMs === 0 && this.snapshot.status === 'idle' ? 'idle' : 'paused';
+    if (this.snapshot.status === status && this.snapshot.positionMs === positionMs &&
+        this.snapshot.durationMs === durationMs && this.snapshot.activeCueIndex === activeCueIndex) return;
+    this.emit({
+      status, positionMs, durationMs, activeCueIndex,
+      activeTokenIndex: cue ? this.findTokenIndex(cue, positionMs) : -1,
+    });
+  }
+
   public seekToCue(index: number): void {
     const ep = this.episode;
     if (ep === null || ep.cues.length === 0) return;
@@ -311,7 +356,10 @@ export class MiraaStudioEngine {
 
     if (this.snapshot.sourceKind === 'media' && this.mediaClock !== null) {
       this.mediaClock.seek(cue.startMs);
-      this.emit({ activeCueIndex: clamped, activeTokenIndex: -1, positionMs: cue.startMs });
+      this.emit({
+        activeCueIndex: clamped, activeTokenIndex: -1, positionMs: cue.startMs,
+        status: wasPlaying ? 'playing' : 'paused',
+      });
       return;
     }
     this.cancelSession();
@@ -335,7 +383,10 @@ export class MiraaStudioEngine {
     if (this.snapshot.sourceKind === 'media' && this.mediaClock !== null) {
       const targetMs = resolveWordStartMs(cue, tokenIndex);
       this.mediaClock.seek(targetMs);
-      this.emit({ activeCueIndex: cueIndex, activeTokenIndex: tokenIndex, positionMs: targetMs });
+      this.emit({
+        activeCueIndex: cueIndex, activeTokenIndex: tokenIndex, positionMs: targetMs,
+        status: this.snapshot.status === 'playing' ? 'playing' : 'paused',
+      });
       if (shouldPlay && this.snapshot.status !== 'playing') {
         this.mediaClock.play();
         this.emit({ status: 'playing' });

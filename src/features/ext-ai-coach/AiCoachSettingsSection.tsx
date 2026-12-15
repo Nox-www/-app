@@ -217,15 +217,14 @@ export function AiCoachSettingsSection({ mode = 'all' }: AiCoachSettingsSectionP
     setBusy('test');
     setStatus({ kind: 'info', text: '正在连接模型，最多等 20 秒…' });
     try {
-      const saved = await saveAiCoachSettings(draft);
-      setDraft(saved);
-      dirtyRef.current = false;
+      // A failed connection test must not replace saved credentials.
+      const saved = draft;
       const client = createAiClientFromSettings(saved);
       try {
         const latency = await client.testConnection();
         setStatus({
           kind: 'ok',
-          text: '连接成功 · ' + String(latency) + ' ms · 模型 ' + saved.model,
+          text: '连接成功 · ' + String(latency) + ' ms · 模型 ' + saved.model + (dirtyRef.current ? '。点击保存配置后生效。' : ''),
         });
         return;
       } catch (firstErr: unknown) {
@@ -257,11 +256,11 @@ export function AiCoachSettingsSection({ mode = 'all' }: AiCoachSettingsSectionP
             };
             const probeClient = createAiClientFromSettings(probeSettings);
             const latency = await probeClient.testConnection();
-            const persisted = await saveAiCoachSettings(probeSettings);
-            setDraft(persisted);
+            dirtyRef.current = true;
+            setDraft(probeSettings);
             setStatus({
               kind: 'ok',
-              text: `已自动适配 ${cand.tag} · ${latency} ms · 模型 ${persisted.model}`,
+              text: `已自动适配 ${cand.tag} · ${latency} ms · 模型 ${probeSettings.model}，保存配置后生效`,
             });
             return;
           } catch {
@@ -583,7 +582,7 @@ export function AiCoachSettingsSection({ mode = 'all' }: AiCoachSettingsSectionP
         </Pressable>
       </View>
       <Text style={styles.hint}>
-        Key 只写入本机 plugin_kv。若开启 WebDAV 同步，只会上传到你自己的私有网盘。
+        API Key 留在本机，不随双机同步上传。手动导出的全量备份含密钥，请妥善保管。
       </Text>
 
       <Pressable
@@ -821,7 +820,7 @@ export function AiCoachSettingsSection({ mode = 'all' }: AiCoachSettingsSectionP
         <View style={styles.toggleText}>
           <Text style={styles.toggleTitle}>自动刷新外部 Skill</Text>
           <Text style={styles.toggleHint}>
-            背词结束 / 拼写出错后，自动重写 SKILL.md 与 learning_state.json。
+            背词结束或拼写出错后生成 Skill。已启用坚果云 WebDAV 时会自动上传，无需重复设置。
           </Text>
         </View>
         <View style={styles.toggleGroup}>
@@ -905,7 +904,7 @@ export function AiCoachSettingsSection({ mode = 'all' }: AiCoachSettingsSectionP
       </View>
       <Text style={styles.cardDesc}>
         外部 AI（Antigravity / Claude / Kimi / DeepSeek / 豆包）读取这个文件夹，就能围绕你今天刚背的词、
-        加餐词、模糊词与拼错词，进行全英文对话考察。只需把整个文件夹拷进它的 Skills 目录。
+        加餐词、模糊词与拼错词，进行全英文对话考察。已启用 WebDAV 时，SKILL.md 和 learning_state.json 自动上传至坚果云等网盘的同步目录下 vocab-memory-coach/，无需再填自定义云地址。
       </Text>
 
       <View style={styles.infoRow}>
@@ -937,11 +936,7 @@ export function AiCoachSettingsSection({ mode = 'all' }: AiCoachSettingsSectionP
       <View style={styles.infoRow}>
         <Text style={styles.infoLabel}>同步状态</Text>
         <Text style={styles.infoValue}>
-          {meta === null
-            ? '—'
-            : meta.synced
-              ? '已推送到同步适配器'
-              : '已落盘，等待同步适配器补发'}
+          {meta?.syncStatus ?? '请刷新 Skill 查看上传结果'}
         </Text>
       </View>
 

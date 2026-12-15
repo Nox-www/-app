@@ -41,6 +41,7 @@ function fixture({ native = true, status = 200, settings = {}, duration = 3 } = 
     async bytes() { return files.get(this.uri); }
     delete() { files.delete(this.uri); }
   }
+  let clock = 0;
   const requests = [];
   const mediaUri = 'file:///local/movie.mp4';
   files.set(mediaUri, Buffer.from('test video'));
@@ -65,6 +66,12 @@ function fixture({ native = true, status = 200, settings = {}, duration = 3 } = 
     },
   }, {
     FormData: NativeFormData,
+    Date: class extends Date { static now() { return clock; } },
+    setTimeout: (fn, ms) => {
+      if (ms > 400) return setTimeout(fn, ms);
+      clock += ms;
+      queueMicrotask(fn);
+    },
     fetch: async (endpoint, init) => {
       const { body, boundary } = await convertFormDataAsync(init.body);
       const form = await new Response(body, {
@@ -111,7 +118,7 @@ test('authentication failure is reported without retrying alternate models', asy
 });
 
 test('concurrent workers save in order and retain successful segments after one failed request', async () => {
-  const { run, files } = fixture({ duration: 22, status: [200, 500, 200] });
+  const { run, files } = fixture({ duration: 22, status: [200, 422, 200] });
   let writing = false;
   let last, failure;
   const cues = await run({
@@ -125,7 +132,7 @@ test('concurrent workers save in order and retain successful segments after one 
     },
   });
   assert.equal(failure.count, 1);
-  assert.match(failure.message, /500/);
+  assert.match(failure.message, /422/);
   assert.deepEqual(last, cues);
   assert.deepEqual(cues.map(row => row.index), [0, 1]);
   assert.ok(cues.every(row => row.zhText));
@@ -167,4 +174,41 @@ test('SiliconFlow preserves TeleSpeech and retries a rejected model with SenseVo
   const { run, requests } = fixture({ settings, status: [400, 200] });
   await run();
   assert.deepEqual(requests.map(r => r.model), ['TeleAI/TeleSpeechASR', 'FunAudioLLM/SenseVoiceSmall']);
+});
+
+test('SiliconFlow waits through rate limits and recovers server errors on the same slice', async () => {
+  const {run,requests} = fixture({status:[429, 503, 200], settings:{baseUrl:'https://api.siliconflow.cn/v1'}});
+  const events=[];
+  const rows=await run({onProgress: msg => events.push(msg)});
+  assert.equal(rows.length,1);
+  assert.equal(requests.length,3);
+  assert.deepEqual(requests[0].bytes,requests[2].bytes);
+  assert.ok(events.some(msg => msg.includes('429')));
+});
+
+test('resume fills a hole and missing translations without billing successful segments again', async () => {
+  const {run, requests} = fixture({duration:22});
+  const original=await run();
+  const previousCues=[{...original[0], zhText:undefined}, {...original[2],index:1}];
+  requests.length=0;
+  const result=await run({previousCues});
+  assert.equal(requests.length,1);
+  assert.deepEqual(result.map(c=>c.startMs),original.map(c=>c.startMs));
+  assert.equal(result[2].id,original[2].id);
+  assert.ok(result.every(c=>c.zhText));
+  await run({previousCues:result});
+  assert.equal(requests.length,1);
+  await assert.rejects(run({previousCues:[{...original[0],id:'srt_123'}]}),/手动/);
+  await assert.rejects(run({previousCues:[{...original[0],startMs:3}]}),/不匹配/);
+});
+
+test('7 intermittent failures in a long video do not lose the rest of its 197 chunks', async () => {
+  const status = Array(204).fill(200);
+  for(let i=0;i<7;i++) status[i*2+1]=429;
+  const {run, requests}=fixture({duration:1576,status,settings:{baseUrl:'https://api.siliconflow.cn/v1'}});
+  let saves=0;
+  const rows=await run({onPartialCues:()=>{saves++}});
+  assert.equal(requests.length,204);
+  assert.equal(rows.length,197);
+  assert.ok(saves<60);
 });

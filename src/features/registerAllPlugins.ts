@@ -42,7 +42,7 @@ export async function bootstrapAllPlugins(): Promise<void> {
     id: 'webdav',
     pushChanges: async (_changes, skillFiles) => {
       if (skillFiles) {
-        await webDavSyncEngine.uploadSkillFilesIfEnabled(skillFiles.skillMd, skillFiles.stateJson);
+        return webDavSyncEngine.uploadSkillFilesIfEnabled(skillFiles.skillMd, skillFiles.stateJson);
       }
     },
     pullChanges: async () => [],

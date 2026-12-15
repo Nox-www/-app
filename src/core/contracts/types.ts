@@ -185,6 +185,7 @@ export interface MediaEpisode {
   sourceType?: StudioSourceType; // 扩展支持 PDF / Word / 图片OCR 生成的可听可读文章
   localUriOrUrl: string;         // 音视频URI，纯文档阅读时可为空字符串 ''
   durationMs: number;
+  subtitleProgress?: { done: number; total: number; failed: number; message: string };
   cues: SubtitleCue[];           // 视频为字幕句；PDF/Word/图片文章为自然段或分句列表
   createdAt: number;
   updatedAt: number;
@@ -253,7 +254,8 @@ export interface SyncRecordEnvelope<T = unknown> {
 
 export interface ISyncAdapter {
   readonly id: 'webdav' | 'local_file_share';
-  pushChanges(changes: SyncRecordEnvelope[], skillFiles?: { skillMd: string; stateJson: string }): Promise<void>;
+  /** false 表示适配器未启用，本次没有上传。 */
+  pushChanges(changes: SyncRecordEnvelope[], skillFiles?: { skillMd: string; stateJson: string }): Promise<void | boolean>;
   pullChanges(sinceTimestamp: number): Promise<SyncRecordEnvelope[]>;
 }
 
