@@ -240,7 +240,7 @@ export class MiraaStudioEngine {
     if (this.mediaClock !== null) this.mediaClock.setRate(normalized);
     if (this.ttsPlayer !== null) {
       try {
-        this.ttsPlayer.playbackRate = normalized;
+        this.ttsPlayer.setPlaybackRate(normalized, 'high');
       } catch {
         // 播放器未就绪
       }
@@ -1050,7 +1050,7 @@ export class MiraaStudioEngine {
           this.ttsPlayer.replace({ uri: audioUri });
         }
         const player = this.ttsPlayer;
-        player.playbackRate = rate;
+        player.setPlaybackRate(rate, 'high');
         subscription = player.addListener('playbackStatusUpdate', (status) => {
           if (token !== this.sessionToken) {
             finish(false);
@@ -1249,7 +1249,7 @@ export class MiraaStudioEngine {
           this.ttsPlayer.replace({ uri: audioUri });
         }
         const player = this.ttsPlayer;
-        player.playbackRate = effectiveRate;
+        player.setPlaybackRate(effectiveRate, 'high');
 
         // 35ms 高频插值定时器：不依赖慢速 playbackStatusUpdate，实时紧贴音频播放进度
         syncTicker = setInterval(() => {

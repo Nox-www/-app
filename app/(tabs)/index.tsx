@@ -935,7 +935,7 @@ export default function MainWordListScreen() {
         <FlatList<Word>
           ref={flatListRef}
           data={words}
-          extraData={{ progressMap, revealedIds }}
+          extraData={{ progressMap, revealedIds, displayMode, customMeanings }}
           onContentSizeChange={() => {
             if (!focused.current) return;
             const y = persistedScrollOffsetByUnitKey[unitRevealKey] ?? 0;

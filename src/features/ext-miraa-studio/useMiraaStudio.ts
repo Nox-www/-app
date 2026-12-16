@@ -113,7 +113,8 @@ function audioClockOf(player: AudioPlayer): MediaClock {
     pause: () => player.pause(),
     setRate: (rate) => {
       try {
-        player.playbackRate = rate;
+        player.shouldCorrectPitch = true;
+        player.setPlaybackRate(rate, 'high');
       } catch {
         // 未就绪
       }

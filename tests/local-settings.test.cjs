@@ -89,10 +89,12 @@ test('home revealed progress key is eligible for cross-device sync', () => {
   assert.equal(localSettings.isLocalSetting('core-study', 'home_revealed_progress_v1'), false);
 });
 
-test('WebDavSyncEngine syncs unfamiliar_count and unions home revealed progress', () => {
+test('WebDavSyncEngine syncs unfamiliar_count with independent unfamiliar_updated_at and unions home revealed progress', () => {
   const syncSrc = readFileSync('src/core/sync/WebDavSyncEngine.ts', 'utf8');
   assert.match(syncSrc, /unfamiliar_count = excluded\.unfamiliar_count/);
-  assert.match(syncSrc, /unfamiliarCount: incomingUnfamiliar/);
+  assert.match(syncSrc, /unfamiliar_updated_at = excluded\.unfamiliar_updated_at/);
+  assert.match(syncSrc, /unfamiliarCount: finalUnfamiliarCount/);
+  assert.match(syncSrc, /unfamiliarUpdatedAt: finalUnfamiliarUpdatedAt/);
 
   // Transpile pure helper mergeHomeRevealedProgressSnapshot from WebDavSyncEngine
   const { outputText } = ts.transpileModule(syncSrc, {
@@ -246,21 +248,322 @@ test('syncStudioMedia skips already-recorded synced files with zero hashing and 
 test('SQLite applies unfamiliar count, preserves it on legacy reviews and clears on mastery', async () => {
   const { DatabaseSync } = require('node:sqlite');
   const db = new DatabaseSync(':memory:');
-  db.exec('CREATE TABLE word_progress(word_id TEXT PRIMARY KEY,color_tag,in_vocab_notebook,ebbinghaus_stage,next_review_date,total_review_count,wrong_count,spelling_wrong_count,unfamiliar_count,last_studied_at,last_practice_mode,device_id,updated_at)');
+  db.exec('CREATE TABLE word_progress(word_id TEXT PRIMARY KEY,color_tag,in_vocab_notebook,ebbinghaus_stage,next_review_date,total_review_count,wrong_count,spelling_wrong_count,unfamiliar_count,unfamiliar_updated_at INTEGER NOT NULL DEFAULT 0,last_studied_at,last_practice_mode,device_id,updated_at)');
   const adapter = {
     getFirstAsync: async (q,args)=>db.prepare(q).get(...args) ?? null,
     runAsync: async (q,args)=>db.prepare(q).run(...args),
   };
-  const src = readFileSync('src/core/sync/WebDavSyncEngine.ts','utf8')+'\nexport { mergeWordProgress, emptyStats };';
+  const src = readFileSync('src/core/sync/WebDavSyncEngine.ts','utf8')+'\nexport { mergeWordProgress, dedupeRecords, emptyStats };';
   const mod = {};
-  new Function('exports','require',ts.transpileModule(src,{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText)(mod,()=>new Proxy({}, {get:()=>()=>({})}));
-  async function apply(updatedAt, payload, expected) {
-    await mod.mergeWordProgress(adapter,{recordId:'one',deviceId:'phone',updatedAt,payload},mod.emptyStats());
-    assert.equal(db.prepare('SELECT unfamiliar_count FROM word_progress').get().unfamiliar_count,expected);
+  new Function('exports','require',ts.transpileModule(src,{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText)(mod,id=>{
+    if (id === '../database/localSettings') return localSettings;
+    return new Proxy({}, {get:()=>()=>({})});
+  });
+  async function apply(updatedAt, payload, expected, deviceId = 'phone', wordId = 'one') {
+    await mod.mergeWordProgress(adapter,{tableName:'word_progress',recordId:wordId,deviceId,isDeleted:false,updatedAt,payload},mod.emptyStats());
+    assert.equal(db.prepare('SELECT unfamiliar_count FROM word_progress WHERE word_id = ?').get(wordId).unfamiliar_count,expected);
   }
   await apply(1,{colorTag:'unfamiliar_red',unfamiliarCount:3},3);
   await apply(2,{colorTag:'unfamiliar_red'},3);
   await apply(3,{colorTag:'unfamiliar_red',unfamiliarCount:1},1);
   await apply(4,{colorTag:'mastered_green',unfamiliarCount:3},0);
   db.close();
+});
+
+test('dual-timestamp merge syncs Phone ① -> Pad (even with newer Pad study), Pad ② -> Phone, decrement/cancel, mastery, and protects against ordinary study overwrite', async () => {
+  const { DatabaseSync } = require('node:sqlite');
+  const syncSrc = readFileSync('src/core/sync/WebDavSyncEngine.ts', 'utf8') + '\nexport { mergeWordProgress, dedupeRecords, emptyStats };';
+  const syncMod = {};
+  new Function('exports', 'require', ts.transpileModule(syncSrc, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  }).outputText)(syncMod, id => {
+    if (id === '../database/localSettings') return localSettings;
+    return new Proxy({}, { get: () => () => ({}) });
+  });
+
+  function makeDb() {
+    const db = new DatabaseSync(':memory:');
+    db.exec('CREATE TABLE word_progress(word_id TEXT PRIMARY KEY,color_tag,in_vocab_notebook,ebbinghaus_stage,next_review_date,total_review_count,wrong_count,spelling_wrong_count,unfamiliar_count INTEGER NOT NULL DEFAULT 0,unfamiliar_updated_at INTEGER NOT NULL DEFAULT 0,last_studied_at,last_practice_mode,device_id,updated_at)');
+    const adapter = {
+      getFirstAsync: async (q, args = []) => db.prepare(q).get(...args) ?? null,
+      runAsync: async (q, args = []) => db.prepare(q).run(...args),
+    };
+    return { db, adapter };
+  }
+
+  const pad = makeDb();
+  const phone = makeDb();
+
+  // 1. Pad already studied 'grade' at t=2000 (ordinary study, unfamiliar=0, unfamiliar_updated_at=0)
+  await syncMod.mergeWordProgress(pad.adapter, {
+    tableName: 'word_progress',
+    recordId: 'w_grade',
+    deviceId: 'dev_PAD',
+    isDeleted: false,
+    updatedAt: 2000,
+    payload: { wordId: 'w_grade', colorTag: 'unlearned', totalReviewCount: 2, unfamiliarCount: 0, unfamiliarUpdatedAt: 0 },
+  }, syncMod.emptyStats());
+
+  // Phone (even older v4.0.5 without unfamiliarUpdatedAt) marked 'grade' ① at t=1000 (< 2000!)
+  await syncMod.mergeWordProgress(pad.adapter, {
+    tableName: 'word_progress',
+    recordId: 'w_grade',
+    deviceId: 'dev_PHONE',
+    isDeleted: false,
+    updatedAt: 1000,
+    payload: { wordId: 'w_grade', colorTag: 'unfamiliar_red', totalReviewCount: 0, unfamiliarCount: 1 },
+  }, syncMod.emptyStats());
+
+  let padRow = pad.db.prepare('SELECT * FROM word_progress WHERE word_id = ?').get('w_grade');
+  assert.equal(padRow.unfamiliar_count, 1, 'Pad must display Phone ① even when Pad had newer ordinary study updated_at');
+  assert.equal(padRow.unfamiliar_updated_at, 1000);
+  assert.equal(padRow.total_review_count, 2, 'Pad keeps its newer study fields');
+  assert.equal(padRow.color_tag, 'unfamiliar_red');
+
+  // 2. Pad increments ① -> ② at t=3000 -> Phone syncs to ②
+  await syncMod.mergeWordProgress(phone.adapter, {
+    tableName: 'word_progress',
+    recordId: 'w_grade',
+    deviceId: 'dev_PHONE',
+    isDeleted: false,
+    updatedAt: 1000,
+    payload: { wordId: 'w_grade', colorTag: 'unfamiliar_red', unfamiliarCount: 1, unfamiliarUpdatedAt: 1000 },
+  }, syncMod.emptyStats());
+  await syncMod.mergeWordProgress(phone.adapter, {
+    tableName: 'word_progress',
+    recordId: 'w_grade',
+    deviceId: 'dev_PAD',
+    isDeleted: false,
+    updatedAt: 3000,
+    payload: { wordId: 'w_grade', colorTag: 'unfamiliar_red', unfamiliarCount: 2, unfamiliarUpdatedAt: 3000 },
+  }, syncMod.emptyStats());
+  let phoneRow = phone.db.prepare('SELECT * FROM word_progress WHERE word_id = ?').get('w_grade');
+  assert.equal(phoneRow.unfamiliar_count, 2, 'Phone syncs Pad ②');
+
+  // 3. Pad decrements ② -> ① at t=4000, while Phone does an ordinary flashcard review at t=6000 (keeping stale unfamiliarUpdatedAt=3000)
+  await syncMod.mergeWordProgress(pad.adapter, {
+    tableName: 'word_progress',
+    recordId: 'w_grade',
+    deviceId: 'dev_PAD',
+    isDeleted: false,
+    updatedAt: 4000,
+    payload: { wordId: 'w_grade', colorTag: 'unfamiliar_red', totalReviewCount: 2, unfamiliarCount: 1, unfamiliarUpdatedAt: 4000 },
+  }, syncMod.emptyStats());
+  // Phone sends its ordinary review (updatedAt=6000, unfamiliarCount=2, unfamiliarUpdatedAt=3000) to Pad
+  await syncMod.mergeWordProgress(pad.adapter, {
+    tableName: 'word_progress',
+    recordId: 'w_grade',
+    deviceId: 'dev_PHONE',
+    isDeleted: false,
+    updatedAt: 6000,
+    payload: { wordId: 'w_grade', colorTag: 'fuzzy_yellow', totalReviewCount: 5, unfamiliarCount: 2, unfamiliarUpdatedAt: 3000 },
+  }, syncMod.emptyStats());
+  // Pad sends its decrement (updatedAt=4000, unfamiliarCount=1, unfamiliarUpdatedAt=4000) to Phone (which has updatedAt=6000)
+  await syncMod.mergeWordProgress(phone.adapter, {
+    tableName: 'word_progress',
+    recordId: 'w_grade',
+    deviceId: 'dev_PHONE',
+    isDeleted: false,
+    updatedAt: 6000,
+    payload: { wordId: 'w_grade', colorTag: 'fuzzy_yellow', totalReviewCount: 5, unfamiliarCount: 2, unfamiliarUpdatedAt: 3000 },
+  }, syncMod.emptyStats());
+  await syncMod.mergeWordProgress(phone.adapter, {
+    tableName: 'word_progress',
+    recordId: 'w_grade',
+    deviceId: 'dev_PAD',
+    isDeleted: false,
+    updatedAt: 4000,
+    payload: { wordId: 'w_grade', colorTag: 'unfamiliar_red', totalReviewCount: 2, unfamiliarCount: 1, unfamiliarUpdatedAt: 4000 },
+  }, syncMod.emptyStats());
+
+  padRow = pad.db.prepare('SELECT * FROM word_progress WHERE word_id = ?').get('w_grade');
+  phoneRow = phone.db.prepare('SELECT * FROM word_progress WHERE word_id = ?').get('w_grade');
+  assert.equal(padRow.unfamiliar_count, 1, 'Ordinary study on Phone does not resurrect ② on Pad');
+  assert.equal(phoneRow.unfamiliar_count, 1, 'Pad decrement ② -> ① syncs to Phone even with older study updatedAt');
+  assert.equal(padRow.total_review_count, 5, 'Both converge on newer study count');
+  assert.equal(phoneRow.total_review_count, 5, 'Both converge on newer study count');
+  assert.equal(padRow.color_tag, phoneRow.color_tag, 'Both converge on identical color_tag');
+
+  // 4. Cancel mark ① -> 0 at t=7000 (NOT Math.max!)
+  await syncMod.mergeWordProgress(phone.adapter, {
+    tableName: 'word_progress',
+    recordId: 'w_grade',
+    deviceId: 'dev_PAD',
+    isDeleted: false,
+    updatedAt: 7000,
+    payload: { wordId: 'w_grade', colorTag: 'fuzzy_yellow', totalReviewCount: 5, unfamiliarCount: 0, unfamiliarUpdatedAt: 7000 },
+  }, syncMod.emptyStats());
+  phoneRow = phone.db.prepare('SELECT * FROM word_progress WHERE word_id = ?').get('w_grade');
+  assert.equal(phoneRow.unfamiliar_count, 0, 'Canceling mark ① -> 0 syncs cleanly');
+  assert.equal(phoneRow.unfamiliar_updated_at, 7000);
+
+  // 5. Mark mastered clears unfamiliarity to 0 and syncs across devices
+  await syncMod.mergeWordProgress(pad.adapter, {
+    tableName: 'word_progress',
+    recordId: 'w_grade',
+    deviceId: 'dev_PHONE',
+    isDeleted: false,
+    updatedAt: 8000,
+    payload: { wordId: 'w_grade', colorTag: 'mastered_green', unfamiliarCount: 0, unfamiliarUpdatedAt: 8000 },
+  }, syncMod.emptyStats());
+  padRow = pad.db.prepare('SELECT * FROM word_progress WHERE word_id = ?').get('w_grade');
+  assert.equal(padRow.color_tag, 'mastered_green');
+  assert.equal(padRow.unfamiliar_count, 0);
+
+  // 6. dedupeRecords merges study domain and unfamiliar domain independently inside a single batch
+  const deduped = syncMod.dedupeRecords([
+    {
+      tableName: 'word_progress',
+      recordId: 'w_batch',
+      deviceId: 'dev_PAD',
+      isDeleted: false,
+      updatedAt: 4000,
+      payload: { wordId: 'w_batch', colorTag: 'unfamiliar_red', totalReviewCount: 1, unfamiliarCount: 1, unfamiliarUpdatedAt: 4500 },
+    },
+    {
+      tableName: 'word_progress',
+      recordId: 'w_batch',
+      deviceId: 'dev_PHONE',
+      isDeleted: false,
+      updatedAt: 5000,
+      payload: { wordId: 'w_batch', colorTag: 'fuzzy_yellow', totalReviewCount: 4, unfamiliarCount: 2, unfamiliarUpdatedAt: 3000 },
+    },
+  ]);
+  assert.equal(deduped.length, 1);
+  assert.equal(deduped[0].payload.totalReviewCount, 4);
+  assert.equal(deduped[0].payload.unfamiliarCount, 1);
+  assert.equal(deduped[0].payload.unfamiliarUpdatedAt, 4500);
+
+  pad.db.close();
+  phone.db.close();
+});
+
+test('upsertWordProgress always stamps local deviceId into sync_oplog and advances unfamiliarUpdatedAt monotonically even under clock skew', async () => {
+  const { DatabaseSync } = require('node:sqlite');
+  const db = new DatabaseSync(':memory:');
+  db.exec(`
+    CREATE TABLE word_progress(
+      word_id TEXT PRIMARY KEY,
+      color_tag TEXT NOT NULL,
+      in_vocab_notebook INTEGER NOT NULL,
+      ebbinghaus_stage INTEGER NOT NULL,
+      next_review_date TEXT,
+      total_review_count INTEGER NOT NULL,
+      wrong_count INTEGER NOT NULL,
+      spelling_wrong_count INTEGER NOT NULL,
+      unfamiliar_count INTEGER NOT NULL DEFAULT 0,
+      unfamiliar_updated_at INTEGER NOT NULL DEFAULT 0,
+      last_studied_at INTEGER NOT NULL,
+      last_practice_mode TEXT,
+      device_id TEXT NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
+    CREATE TABLE sync_oplog(
+      seq INTEGER PRIMARY KEY AUTOINCREMENT,
+      table_name TEXT NOT NULL,
+      record_id TEXT NOT NULL,
+      payload_json TEXT NOT NULL,
+      is_deleted INTEGER NOT NULL,
+      device_id TEXT NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
+  `);
+  // Seed row originating from Phone whose clock is 60s ahead of Pad
+  const phoneFutureTs = 2000000;
+  db.prepare(
+    'INSERT INTO word_progress VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)'
+  ).run('w_research', 'unfamiliar_red', 0, 0, null, 0, 1, 0, 1, phoneFutureTs, phoneFutureTs, null, 'dev_PHONE', phoneFutureTs);
+
+  let fakeNow = 1940000; // Pad clock lags Phone by 60s
+  const txn = {
+    getFirstAsync: async (q, args = []) => db.prepare(q).get(...args) ?? null,
+    getAllAsync: async (q, args = []) => db.prepare(q).all(...args),
+    runAsync: async (q, args = []) => db.prepare(q).run(...args),
+  };
+  const repo = load('repositories', {
+    './schema': {
+      CORE_PLUGIN_ID: '__core__',
+      initDatabase: async () => txn,
+      getDeviceId: async () => 'dev_PAD',
+      nowMs: () => fakeNow,
+      parseJsonArray: v => JSON.parse(v),
+      toJsonString: v => JSON.stringify(v),
+      withExclusiveTransaction: fn => fn(txn),
+      appendSyncOp: async (t, entry) => {
+        await t.runAsync(
+          'INSERT INTO sync_oplog (table_name, record_id, payload_json, is_deleted, device_id, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
+          [entry.tableName, entry.recordId, JSON.stringify(entry.payload), entry.isDeleted ? 1 : 0, entry.deviceId, entry.updatedAt]
+        );
+      },
+    },
+  });
+
+  // 1. Pad increments ① -> ② on row that originally had device_id = 'dev_PHONE'
+  const inc = await repo.adjustWordUnfamiliarCount('w_research', 1);
+  assert.equal(inc.deviceId, 'dev_PAD', 'Must adopt local deviceId instead of keeping dev_PHONE');
+  assert.equal(inc.unfamiliarCount, 2);
+  assert.ok(inc.unfamiliarUpdatedAt > phoneFutureTs, 'Must advance monotonically past Phone clock skew');
+
+  const oplog1 = db.prepare('SELECT * FROM sync_oplog ORDER BY seq DESC LIMIT 1').get();
+  assert.equal(oplog1.device_id, 'dev_PAD', 'sync_oplog must carry local device_id so Pad uploads it');
+  const payload1 = JSON.parse(oplog1.payload_json);
+  assert.equal(payload1.unfamiliarCount, 2);
+  assert.equal(payload1.unfamiliarUpdatedAt, inc.unfamiliarUpdatedAt);
+
+  // 2. Ordinary study update (same unfamiliarCount=2) does NOT bump unfamiliarUpdatedAt
+  fakeNow = 2005000;
+  const ordinary = await repo.upsertWordProgress({
+    ...inc,
+    totalReviewCount: 3,
+    colorTag: 'fuzzy_yellow',
+  });
+  assert.equal(ordinary.unfamiliarCount, 2);
+  assert.equal(ordinary.unfamiliarUpdatedAt, inc.unfamiliarUpdatedAt, 'Ordinary study must NOT touch unfamiliarUpdatedAt');
+  assert.ok(ordinary.updatedAt >= 2005000);
+
+  // 3. Decrement ② -> ① -> 0 advances unfamiliarUpdatedAt each time
+  const dec1 = await repo.adjustWordUnfamiliarCount('w_research', -1);
+  assert.equal(dec1.unfamiliarCount, 1);
+  assert.ok(dec1.unfamiliarUpdatedAt > inc.unfamiliarUpdatedAt);
+
+  const dec0 = await repo.adjustWordUnfamiliarCount('w_research', -1);
+  assert.equal(dec0.unfamiliarCount, 0);
+  assert.ok(dec0.unfamiliarUpdatedAt > dec1.unfamiliarUpdatedAt);
+
+  db.close();
+});
+
+test('EbbinghausScheduler.applyFeedbackToProgress preserves unfamiliarCount & unfamiliarUpdatedAt on normal review and clears on mastered_green', () => {
+  const { outputText } = ts.transpileModule(
+    readFileSync('src/core/scheduler/EbbinghausScheduler.ts', 'utf8'),
+    { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
+  );
+  const sched = {};
+  new Function('exports', 'require', outputText)(sched, () => ({}));
+
+  const base = {
+    wordId: 'w_test',
+    colorTag: 'unfamiliar_red',
+    inVocabNotebook: false,
+    ebbinghausStage: 1,
+    nextReviewDate: '2026-12-17',
+    totalReviewCount: 1,
+    wrongCount: 1,
+    spellingWrongCount: 0,
+    unfamiliarCount: 2,
+    unfamiliarUpdatedAt: 123456,
+    lastStudiedAt: 123456,
+    deviceId: 'dev_PHONE',
+    updatedAt: 123456,
+  };
+
+  const reviewed = sched.applyFeedbackToProgress(base, 'w_test', 'fuzzy', '2026-12-16', 'dev_PAD', 'flashcard', 200000);
+  assert.equal(reviewed.deviceId, 'dev_PAD', 'Uses current deviceId');
+  assert.equal(reviewed.unfamiliarCount, 2, 'Preserves unfamiliarCount on normal review');
+  assert.equal(reviewed.unfamiliarUpdatedAt, 123456, 'Preserves unfamiliarUpdatedAt on normal review');
+
+  const mastered = sched.applyFeedbackToProgress(reviewed, 'w_test', 'mastered', '2026-12-16', 'dev_PAD', 'flashcard', 300000);
+  assert.equal(mastered.colorTag, 'mastered_green');
+  assert.equal(mastered.unfamiliarCount, 0);
+  assert.ok(mastered.unfamiliarUpdatedAt >= 300000);
 });

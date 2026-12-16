@@ -101,7 +101,8 @@ export const DEFAULT_REMOTE_DIR = 'TanMiraaSync';
 /** 本地配置 / 游标在 plugin_kv 中的 key */
 const CONFIG_KEY = 'webdav_config';
 const STATE_KEY = 'sync_state';
-const UNFAMILIAR_BACKFILL_KEY = 'unfamiliar_oplog_backfill_v2';
+const UNFAMILIAR_BACKFILL_KEY = 'unfamiliar_oplog_backfill_v3';
+const UNFAMILIAR_PULL_REPLAY_KEY = 'unfamiliar_pull_replay_v3';
 const SYNCED_MEDIA_LEDGER_KEY = 'synced_studio_media_v1';
 
 /** 首页已揭开单词与单元打卡进度的跨设备同步命名空间（不以 __ 开头，允许跨端同步并集） */
@@ -1120,8 +1121,8 @@ const SQL_UPSERT_STUDY_LIST = [
 
 const SQL_UPSERT_PROGRESS = [
   'INSERT INTO word_progress (word_id, color_tag, in_vocab_notebook, ebbinghaus_stage, next_review_date,',
-  '  total_review_count, wrong_count, spelling_wrong_count, unfamiliar_count, last_studied_at, last_practice_mode, device_id, updated_at)',
-  'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+  '  total_review_count, wrong_count, spelling_wrong_count, unfamiliar_count, unfamiliar_updated_at, last_studied_at, last_practice_mode, device_id, updated_at)',
+  'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
   'ON CONFLICT(word_id) DO UPDATE SET',
   '  color_tag = excluded.color_tag,',
   '  in_vocab_notebook = excluded.in_vocab_notebook,',
@@ -1131,6 +1132,7 @@ const SQL_UPSERT_PROGRESS = [
   '  wrong_count = excluded.wrong_count,',
   '  spelling_wrong_count = excluded.spelling_wrong_count,',
   '  unfamiliar_count = excluded.unfamiliar_count,',
+  '  unfamiliar_updated_at = excluded.unfamiliar_updated_at,',
   '  last_studied_at = excluded.last_studied_at,',
   '  last_practice_mode = excluded.last_practice_mode,',
   '  device_id = excluded.device_id,',
@@ -1339,6 +1341,93 @@ async function mergeStudyList(
   bumpStats(stats, 'study_lists', local !== null ? 'updated' : 'created');
 }
 
+interface UnfamiliarFieldState {
+  hasExplicitValue: boolean;
+  count: number;
+  updatedAt: number;
+}
+
+/**
+ * 从远端 word_progress 载荷中提取「不熟度域」独立字段与时间戳：
+ * - 新版客户端携带 unfamiliarUpdatedAt（>0）时，无论 +1 / -1 / 归零 / 标熟均严格按独立时间戳裁决
+ * - 旧版客户端无 unfamiliarUpdatedAt 时：
+ *   1) mastered_green 视为以 recordUpdatedAt 清零不熟度；
+ *   2) 显式 unfamiliarCount > 0，或 unfamiliar_red 显式减到 0，回退以 recordUpdatedAt 参与竞争；
+ *   3) 缺省或普通学习默认 0，时间戳记 0，绝不覆盖另一端的不熟度标记。
+ */
+function extractIncomingUnfamiliarState(
+  payload: Record<string, unknown>,
+  recordUpdatedAt: number,
+  incomingColorTag: MasteryColorTag
+): UnfamiliarFieldState {
+  const hasExplicitCount =
+    payload.unfamiliarCount !== undefined || payload.unfamiliar_count !== undefined;
+  const rawCount = hasExplicitCount
+    ? Math.max(
+        0,
+        Math.trunc(
+          readNumber(payload, 'unfamiliarCount', readNumber(payload, 'unfamiliar_count', 0))
+        )
+      )
+    : 0;
+  const rawTs = Math.max(
+    0,
+    Math.trunc(
+      readNumber(payload, 'unfamiliarUpdatedAt', readNumber(payload, 'unfamiliar_updated_at', 0))
+    )
+  );
+
+  if (incomingColorTag === 'mastered_green') {
+    return {
+      hasExplicitValue: true,
+      count: 0,
+      updatedAt: Math.max(rawTs, recordUpdatedAt),
+    };
+  }
+  if (rawTs > 0) {
+    return {
+      hasExplicitValue: true,
+      count: rawCount,
+      updatedAt: rawTs,
+    };
+  }
+  if (hasExplicitCount && rawCount > 0) {
+    return {
+      hasExplicitValue: true,
+      count: rawCount,
+      updatedAt: recordUpdatedAt,
+    };
+  }
+  if (hasExplicitCount && rawCount === 0 && incomingColorTag === 'unfamiliar_red') {
+    return {
+      hasExplicitValue: true,
+      count: 0,
+      updatedAt: recordUpdatedAt,
+    };
+  }
+  return {
+    hasExplicitValue: false,
+    count: 0,
+    updatedAt: 0,
+  };
+}
+
+function shouldIncomingUnfamiliarWin(
+  incoming: UnfamiliarFieldState,
+  incomingDeviceId: string,
+  localCount: number,
+  localTs: number,
+  localDeviceId: string
+): boolean {
+  if (!incoming.hasExplicitValue) return false;
+  if (incoming.updatedAt > localTs) return true;
+  if (incoming.updatedAt < localTs) return false;
+  if (incoming.updatedAt === 0) return false;
+  if (incoming.count > 0 && localCount === 0) return true;
+  if (localCount > 0 && incoming.count === 0) return false;
+  return incomingDeviceId > localDeviceId;
+}
+
 async function mergeWordProgress(
   db: SQLiteDatabase,
   record: TansyncRecord,
@@ -1350,27 +1439,15 @@ async function mergeWordProgress(
     return;
   }
   const wordId = readString(payload, 'wordId') ?? record.recordId;
-  const local = await db.getFirstAsync<{ updated_at: number; unfamiliar_count: number | null }>(
-    'SELECT updated_at, unfamiliar_count FROM word_progress WHERE word_id = ?;',
+  const local = await db.getFirstAsync<WordProgressRow>(
+    'SELECT * FROM word_progress WHERE word_id = ?;',
     [wordId]
   );
-  const incomingColorTag = coerceColorTag(readString(payload, 'colorTag'));
-  const incomingUnfamiliar =
-    incomingColorTag === 'mastered_green'
-      ? 0
-      : Math.max(0, Math.trunc(readNumber(payload, 'unfamiliarCount', readNumber(payload, 'unfamiliar_count', local?.unfamiliar_count ?? 0))));
-  const needsUnfamiliarBackfill =
-    !record.isDeleted &&
-    local !== null &&
-    record.updatedAt === local.updated_at &&
-    incomingUnfamiliar > 0 &&
-    (local.unfamiliar_count ?? 0) === 0;
-  if (!shouldApply(record.updatedAt, local !== null ? local.updated_at : undefined) && !needsUnfamiliarBackfill) {
-    stats.skipped += 1;
-    return;
-  }
+
+  const studyIncomingWins = shouldApply(record.updatedAt, local !== null ? local.updated_at : undefined);
+
   if (record.isDeleted) {
-    if (local === null) {
+    if (!studyIncomingWins || local === null) {
       stats.skipped += 1;
       return;
     }
@@ -1379,29 +1456,111 @@ async function mergeWordProgress(
     return;
   }
 
-  const nextReviewDate = readString(payload, 'nextReviewDate');
+  const incomingColorTag = coerceColorTag(readString(payload, 'colorTag'));
+  const incomingUnfam = extractIncomingUnfamiliarState(payload, record.updatedAt, incomingColorTag);
+
+  const localUnfamCount =
+    local !== null && typeof local.unfamiliar_count === 'number'
+      ? Math.max(0, Math.floor(local.unfamiliar_count))
+      : 0;
+  const localUnfamTs =
+    local === null
+      ? 0
+      : typeof local.unfamiliar_updated_at === 'number' &&
+          Number.isFinite(local.unfamiliar_updated_at) &&
+          local.unfamiliar_updated_at > 0
+        ? Math.floor(local.unfamiliar_updated_at)
+        : localUnfamCount > 0 || local.color_tag === 'mastered_green'
+          ? local.updated_at
+          : 0;
+
+  const incomingDeviceId = readString(payload, 'deviceId') ?? record.deviceId;
+  const unfamiliarIncomingWins =
+    local === null
+      ? incomingUnfam.hasExplicitValue
+      : shouldIncomingUnfamiliarWin(
+          incomingUnfam,
+          incomingDeviceId,
+          localUnfamCount,
+          localUnfamTs,
+          local.device_id
+        );
+
+  if (!studyIncomingWins && !unfamiliarIncomingWins) {
+    stats.skipped += 1;
+    return;
+  }
+
+  // 1. 学习域字段：按 record.updatedAt 独立裁决（不覆盖对端较新的熟悉度）
+  const nextReviewDateRaw = readString(payload, 'nextReviewDate');
+  let finalColorTag: MasteryColorTag = studyIncomingWins
+    ? incomingColorTag
+    : coerceColorTag(local?.color_tag);
+  let finalInVocabNotebook = studyIncomingWins
+    ? readBoolean(payload, 'inVocabNotebook', false)
+    : local?.in_vocab_notebook === 1;
+  const finalEbbinghausStage = studyIncomingWins
+    ? Math.max(0, Math.trunc(readNumber(payload, 'ebbinghausStage', 0)))
+    : Math.max(0, local?.ebbinghaus_stage ?? 0);
+  let finalNextReviewDate: string | null = studyIncomingWins
+    ? nextReviewDateRaw !== undefined && nextReviewDateRaw.length > 0
+      ? nextReviewDateRaw
+      : null
+    : local?.next_review_date ?? null;
+  const finalTotalReviewCount = studyIncomingWins
+    ? Math.max(0, Math.trunc(readNumber(payload, 'totalReviewCount', 0)))
+    : Math.max(0, local?.total_review_count ?? 0);
+  const finalWrongCount = studyIncomingWins
+    ? Math.max(0, Math.trunc(readNumber(payload, 'wrongCount', 0)))
+    : Math.max(0, local?.wrong_count ?? 0);
+  const finalSpellingWrongCount = studyIncomingWins
+    ? Math.max(0, Math.trunc(readNumber(payload, 'spellingWrongCount', 0)))
+    : Math.max(0, local?.spelling_wrong_count ?? 0);
+  const finalLastStudiedAt = studyIncomingWins
+    ? Math.trunc(readNumber(payload, 'lastStudiedAt', 0))
+    : Math.max(0, local?.last_studied_at ?? 0);
+  const incomingPracticeMode = coercePracticeMode(readString(payload, 'lastPracticeMode'));
+  const localPracticeMode = coercePracticeMode(local?.last_practice_mode ?? undefined);
+  const finalPracticeMode = studyIncomingWins ? incomingPracticeMode : localPracticeMode;
+  const finalDeviceId = studyIncomingWins ? incomingDeviceId : local?.device_id ?? incomingDeviceId;
+  const finalUpdatedAt = studyIncomingWins
+    ? record.updatedAt
+    : local?.updated_at ?? record.updatedAt;
+
+  // 2. 不熟度域字段：按 unfamiliar_updated_at 独立裁决（支持 +1 / -1 / 归零 / 标熟清零）
+  let finalUnfamiliarCount = unfamiliarIncomingWins ? incomingUnfam.count : localUnfamCount;
+  let finalUnfamiliarUpdatedAt = unfamiliarIncomingWins ? incomingUnfam.updatedAt : localUnfamTs;
+
+  // 3. 跨域一致性校验（熟知词 vs 不熟度互斥）
+  if (finalColorTag === 'mastered_green') {
+    if (finalUnfamiliarCount > 0 && finalUnfamiliarUpdatedAt > finalUpdatedAt) {
+      finalColorTag = 'unfamiliar_red';
+    } else {
+      finalUnfamiliarCount = 0;
+      finalUnfamiliarUpdatedAt = Math.max(finalUnfamiliarUpdatedAt, finalUpdatedAt);
+      finalInVocabNotebook = false;
+      finalNextReviewDate = null;
+    }
+  } else if (finalColorTag === 'unlearned' && finalUnfamiliarCount > 0) {
+    finalColorTag = 'unfamiliar_red';
+  }
+
   const progress: WordStudyProgress = {
     wordId,
-    colorTag: incomingColorTag,
-    inVocabNotebook:
-      incomingColorTag === 'mastered_green' ? false : readBoolean(payload, 'inVocabNotebook', false),
-    ebbinghausStage: Math.max(0, Math.trunc(readNumber(payload, 'ebbinghausStage', 0))),
-    nextReviewDate:
-      incomingColorTag === 'mastered_green'
-        ? null
-        : nextReviewDate !== undefined && nextReviewDate.length > 0
-          ? nextReviewDate
-          : null,
-    totalReviewCount: Math.max(0, Math.trunc(readNumber(payload, 'totalReviewCount', 0))),
-    wrongCount: Math.max(0, Math.trunc(readNumber(payload, 'wrongCount', 0))),
-    spellingWrongCount: Math.max(0, Math.trunc(readNumber(payload, 'spellingWrongCount', 0))),
-    unfamiliarCount: incomingUnfamiliar,
-    lastStudiedAt: Math.trunc(readNumber(payload, 'lastStudiedAt', 0)),
-    deviceId: readString(payload, 'deviceId') ?? record.deviceId,
-    updatedAt: record.updatedAt,
+    colorTag: finalColorTag,
+    inVocabNotebook: finalInVocabNotebook,
+    ebbinghausStage: finalEbbinghausStage,
+    nextReviewDate: finalNextReviewDate,
+    totalReviewCount: finalTotalReviewCount,
+    wrongCount: finalWrongCount,
+    spellingWrongCount: finalSpellingWrongCount,
+    unfamiliarCount: finalUnfamiliarCount,
+    unfamiliarUpdatedAt: finalUnfamiliarUpdatedAt,
+    lastStudiedAt: finalLastStudiedAt,
+    deviceId: finalDeviceId,
+    updatedAt: finalUpdatedAt,
   };
-  const practiceMode = coercePracticeMode(readString(payload, 'lastPracticeMode'));
-  if (practiceMode !== undefined) progress.lastPracticeMode = practiceMode;
+  if (finalPracticeMode !== undefined) progress.lastPracticeMode = finalPracticeMode;
 
   await db.runAsync(SQL_UPSERT_PROGRESS, [
     progress.wordId,
@@ -1413,6 +1572,7 @@ async function mergeWordProgress(
     progress.wrongCount,
     progress.spellingWrongCount,
     progress.unfamiliarCount ?? 0,
+    progress.unfamiliarUpdatedAt ?? 0,
     progress.lastStudiedAt,
     progress.lastPracticeMode !== undefined ? progress.lastPracticeMode : null,
     progress.deviceId,
@@ -1704,8 +1864,7 @@ export class WebDavSyncEngine {
   /** 还未上传的本地增量条数（按记录去重，已过滤永不同步的内核 KV） */
   async countPendingOps(): Promise<number> {
     const state = await this.loadState();
-    const deviceId = await getDeviceId();
-    const rows = await this.listOpsAfter(state.lastPushedSeq, deviceId);
+    const rows = await this.listOpsAfter(state.lastPushedSeq);
     return dedupeRows(rows).length;
   }
 
@@ -1786,8 +1945,9 @@ export class WebDavSyncEngine {
     if (trigger === 'manual') {
       // Drain the initial backlog, without chasing changes written during this sync.
       const db = await initDatabase();
-      const end = await db.getFirstAsync<{seq:number}>(
-        'SELECT max(seq) AS seq FROM sync_oplog WHERE device_id=?;', [deviceId]);
+      const end = await db.getFirstAsync<{ seq: number }>(
+        'SELECT max(seq) AS seq FROM sync_oplog;'
+      );
       while (end?.seq) {
         const before = (await this.loadState()).lastPushedSeq;
         if (before >= end.seq) break;
@@ -1950,11 +2110,12 @@ export class WebDavSyncEngine {
   // 8.1 推送
   // --------------------------------------------------------
 
-  private async listOpsAfter(sinceSeq: number, deviceId: string): Promise<SyncOpLogRow[]> {
+  private async listOpsAfter(sinceSeq: number): Promise<SyncOpLogRow[]> {
     const db = await initDatabase();
+    // sync_oplog 仅记录本机产生的写入，不再按 device_id 过滤，彻底杜绝历史外设备 ID 行被静默滞留
     const rows = await db.getAllAsync<SyncOpLogRow>(
-      'SELECT * FROM sync_oplog WHERE seq > ? AND device_id = ? ORDER BY seq ASC LIMIT ?;',
-      [sinceSeq, deviceId, MAX_PUSH_ROWS]
+      'SELECT * FROM sync_oplog WHERE seq > ? ORDER BY seq ASC LIMIT ?;',
+      [sinceSeq, MAX_PUSH_ROWS]
     );
     return rows;
   }
@@ -1969,22 +2130,41 @@ export class WebDavSyncEngine {
     await db.runAsync('DELETE FROM sync_oplog WHERE seq <= ? AND is_deleted = 0;', [watermark]);
   }
 
-  /** 一次性回填本机已标注过不熟度（unfamiliar_count > 0）的旧记录到增量队列，补齐历史遗漏同步 */
+  /** 一次性认领滞留 oplog 并回填本机所有熟悉度/标熟记录与首页揭开快照到增量同步队列 */
   private async ensureUnfamiliarBackfillQueued(deviceId: string): Promise<void> {
     const done = await PluginKVStore.get<boolean>(SYNC_PLUGIN_ID, UNFAMILIAR_BACKFILL_KEY);
     if (done === true) return;
+    const state = await this.loadState();
     await withExclusiveTransaction(async (db) => {
-      const home = await db.getFirstAsync<{json_value:string;updated_at:number}>(
-        'SELECT json_value,updated_at FROM plugin_kv WHERE plugin_id=? AND key=?',
-        [HOME_PROGRESS_PLUGIN_ID, HOME_PROGRESS_KEY]);
-      if (home) await db.runAsync(
-        'INSERT INTO sync_oplog (table_name, record_id, payload_json, is_deleted, device_id, updated_at) VALUES (?, ?, ?, 0, ?, ?)',
-        ['plugin_kv', HOME_PROGRESS_PLUGIN_ID+'::'+HOME_PROGRESS_KEY,
-         toJsonString({pluginId: HOME_PROGRESS_PLUGIN_ID,key: HOME_PROGRESS_KEY,value:JSON.parse(home.json_value)}),
-         deviceId, home.updated_at]);
+      await db.runAsync(
+        'UPDATE sync_oplog SET device_id = ? WHERE seq > ? AND device_id != ?;',
+        [deviceId, state.lastPushedSeq, deviceId]
+      );
+      await db.runAsync(
+        "UPDATE word_progress SET unfamiliar_updated_at = updated_at WHERE (unfamiliar_count > 0 OR color_tag = 'mastered_green') AND unfamiliar_updated_at = 0;"
+      );
+      const home = await db.getFirstAsync<{ json_value: string; updated_at: number }>(
+        'SELECT json_value, updated_at FROM plugin_kv WHERE plugin_id = ? AND key = ?;',
+        [HOME_PROGRESS_PLUGIN_ID, HOME_PROGRESS_KEY]
+      );
+      if (home) {
+        await db.runAsync(
+          'INSERT INTO sync_oplog (table_name, record_id, payload_json, is_deleted, device_id, updated_at) VALUES (?, ?, ?, 0, ?, ?);',
+          [
+            'plugin_kv',
+            HOME_PROGRESS_PLUGIN_ID + '::' + HOME_PROGRESS_KEY,
+            toJsonString({
+              pluginId: HOME_PROGRESS_PLUGIN_ID,
+              key: HOME_PROGRESS_KEY,
+              value: JSON.parse(home.json_value),
+            }),
+            deviceId,
+            home.updated_at,
+          ]
+        );
+      }
       const rows = await db.getAllAsync<WordProgressRow>(
-        'SELECT * FROM word_progress WHERE unfamiliar_count > 0 AND color_tag != ?;',
-        ['mastered_green']
+        "SELECT * FROM word_progress WHERE unfamiliar_count > 0 OR unfamiliar_updated_at > 0 OR color_tag = 'mastered_green';"
       );
       for (const row of rows) {
         const prog = wordProgressRowToProgress(row);
@@ -2003,10 +2183,13 @@ export class WebDavSyncEngine {
   ): Promise<{ records: number; files: string[] }> {
     await this.ensureUnfamiliarBackfillQueued(deviceId);
     const state = await this.loadState();
-    const rows = await this.listOpsAfter(state.lastPushedSeq, deviceId);
+    const rows = await this.listOpsAfter(state.lastPushedSeq);
     if (rows.length === 0) return { records: 0, files: [] };
 
-    const records = dedupeRows(rows);
+    const records = dedupeRows(rows).map((rec) => ({
+      ...rec,
+      deviceId: rec.deviceId.trim().length > 0 ? rec.deviceId : deviceId,
+    }));
     if (records.length === 0) {
       // 全部是内核私密记录（如 WebDAV 密码），直接推进水位，避免每轮重复扫描
       const watermark = rows[rows.length - 1].seq;
@@ -2052,15 +2235,22 @@ export class WebDavSyncEngine {
     manual = false
   ): Promise<{ files: number; records: number; merge: MergeStats }> {
     const state = await this.loadState();
+    const pullReplayDone =
+      (await PluginKVStore.get<boolean>(SYNC_PLUGIN_ID, UNFAMILIAR_PULL_REPLAY_KEY)) === true;
+    const needsProgressReplay = !pullReplayDone;
     const remoteFiles = await client.listFiles();
     const ownPrefix = FILE_PREFIX + deviceId + '_';
 
-    const candidates = remoteFiles
+    const peerFiles = remoteFiles
       .filter((file) => file.name.startsWith(FILE_PREFIX) && file.name.endsWith(FILE_SUFFIX))
       .filter((file) => !file.name.startsWith(ownPrefix))
-      .filter((file) => state.appliedFiles[file.name] === undefined)
-      .sort((a, b) => a.lastModified - b.lastModified)
-      .slice(0, manual ? remoteFiles.length : MAX_PULL_FILES);
+      .sort((a, b) => a.lastModified - b.lastModified);
+
+    const candidates = (
+      needsProgressReplay
+        ? peerFiles
+        : peerFiles.filter((file) => state.appliedFiles[file.name] === undefined)
+    ).slice(0, manual || needsProgressReplay ? peerFiles.length : MAX_PULL_FILES);
 
     const appliedFiles: Record<string, number> = { ...state.appliedFiles };
     const mergeTotal = emptyStats();
@@ -2077,16 +2267,32 @@ export class WebDavSyncEngine {
             console.warn('[WebDavSyncEngine] 增量包格式异常，跳过：', file.name);
             continue;
           }
-          const merge = await this.applyRecords(pkg.records);
+          const wasAlreadyApplied = state.appliedFiles[file.name] !== undefined;
+          // 对历史已消费过的远端增量包，仅重放非删除的 word_progress 与首页进度快照，
+          // 既补齐因旧版单时间戳丢弃的熟悉度，又绝不复活用户已删除的词书/加餐/精听条目
+          const recordsToApply = wasAlreadyApplied
+            ? pkg.records.filter(
+                (r) =>
+                  !r.isDeleted &&
+                  (r.tableName === 'word_progress' ||
+                    (r.tableName === 'plugin_kv' &&
+                      r.recordId === HOME_PROGRESS_PLUGIN_ID + '::' + HOME_PROGRESS_KEY))
+              )
+            : pkg.records;
+          const merge =
+            recordsToApply.length > 0 ? await this.applyRecords(recordsToApply) : emptyStats();
           accumulateStats(mergeTotal, merge);
           appliedFiles[file.name] = nowMs();
           pulledFiles += 1;
-          pulledRecords += pkg.records.length;
+          pulledRecords += recordsToApply.length;
         } catch (error: unknown) {
           // 单个包坏掉（对端上传中断 / 已被清理）不该拖死整轮同步：记下来继续下一个
           if (fatal === null) fatal = error;
           console.warn('[WebDavSyncEngine] 单个增量包拉取失败，继续处理其余包：', file.name, error);
         }
+      }
+      if (needsProgressReplay && fatal === null) {
+        await PluginKVStore.set(SYNC_PLUGIN_ID, UNFAMILIAR_PULL_REPLAY_KEY, true);
       }
     } finally {
       await this.saveState({ appliedFiles });
@@ -2442,6 +2648,57 @@ function dedupeRecords(records: readonly TansyncRecord[]): TansyncRecord[] {
       const value = mergeHomeRevealedProgressSnapshot(asRecord(previous.payload)?.value, asRecord(record.payload)?.value);
       map.set(key, { ...recent, payload: { ...asRecord(recent.payload), value } });
       continue;
+    }
+    if (record.tableName === 'word_progress' && !record.isDeleted && !previous.isDeleted) {
+      const prevPayload = asRecord(previous.payload);
+      const currPayload = asRecord(record.payload);
+      if (prevPayload !== null && currPayload !== null) {
+        const studyCurrWins =
+          record.updatedAt > previous.updatedAt ||
+          (record.updatedAt === previous.updatedAt && record.deviceId > previous.deviceId);
+        const baseRec = studyCurrWins ? record : previous;
+        const basePayload = studyCurrWins ? currPayload : prevPayload;
+
+        const prevColor = coerceColorTag(readString(prevPayload, 'colorTag'));
+        const currColor = coerceColorTag(readString(currPayload, 'colorTag'));
+        const prevUnfam = extractIncomingUnfamiliarState(prevPayload, previous.updatedAt, prevColor);
+        const currUnfam = extractIncomingUnfamiliarState(currPayload, record.updatedAt, currColor);
+
+        const unfamCurrWins = shouldIncomingUnfamiliarWin(
+          currUnfam,
+          readString(currPayload, 'deviceId') ?? record.deviceId,
+          prevUnfam.count,
+          prevUnfam.updatedAt,
+          readString(prevPayload, 'deviceId') ?? previous.deviceId
+        );
+        const chosenUnfam = unfamCurrWins ? currUnfam : prevUnfam;
+
+        let mergedColor = coerceColorTag(readString(basePayload, 'colorTag'));
+        let mergedCount = chosenUnfam.count;
+        let mergedUnfamTs = chosenUnfam.updatedAt;
+        const mergedPayload: Record<string, unknown> = { ...basePayload };
+
+        if (mergedColor === 'mastered_green') {
+          if (mergedCount > 0 && mergedUnfamTs > baseRec.updatedAt) {
+            mergedColor = 'unfamiliar_red';
+          } else {
+            mergedCount = 0;
+            mergedUnfamTs = Math.max(mergedUnfamTs, baseRec.updatedAt);
+            mergedPayload.inVocabNotebook = false;
+            mergedPayload.nextReviewDate = null;
+          }
+        } else if (mergedColor === 'unlearned' && mergedCount > 0) {
+          mergedColor = 'unfamiliar_red';
+        }
+
+        mergedPayload.colorTag = mergedColor;
+        if (chosenUnfam.hasExplicitValue || mergedColor === 'mastered_green') {
+          mergedPayload.unfamiliarCount = mergedCount;
+          mergedPayload.unfamiliarUpdatedAt = mergedUnfamTs;
+        }
+        map.set(key, { ...baseRec, payload: mergedPayload });
+        continue;
+      }
     }
     if (
       record.updatedAt > previous.updatedAt ||

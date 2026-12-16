@@ -48,7 +48,7 @@ export async function recordSpellingError(
     const next: WordStudyProgress = {
       ...base,
       spellingWrongCount: base.spellingWrongCount + 1,
-      deviceId: base.deviceId.trim().length > 0 ? base.deviceId : deviceId,
+      deviceId,
       updatedAt: Date.now(),
     };
     const saved = await wordProgressRepository.upsert(next);

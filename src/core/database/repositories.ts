@@ -307,6 +307,8 @@ export function wordProgressRowToProgress(row: WordProgressRow): WordStudyProgre
     wrongCount: row.wrong_count,
     spellingWrongCount: row.spelling_wrong_count,
     unfamiliarCount: typeof row.unfamiliar_count === 'number' ? row.unfamiliar_count : 0,
+    unfamiliarUpdatedAt:
+      typeof row.unfamiliar_updated_at === 'number' ? row.unfamiliar_updated_at : 0,
     lastStudiedAt: row.last_studied_at,
     lastPracticeMode: emptyToUndefined(row.last_practice_mode) as PracticeMode | undefined,
     deviceId: row.device_id,
@@ -377,8 +379,8 @@ const STUDY_LIST_UPSERT_SQL = [
 
 const PROGRESS_UPSERT_SQL = [
   'INSERT INTO word_progress (word_id, color_tag, in_vocab_notebook, ebbinghaus_stage, next_review_date,',
-  '  total_review_count, wrong_count, spelling_wrong_count, unfamiliar_count, last_studied_at, last_practice_mode, device_id, updated_at)',
-  'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+  '  total_review_count, wrong_count, spelling_wrong_count, unfamiliar_count, unfamiliar_updated_at, last_studied_at, last_practice_mode, device_id, updated_at)',
+  'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
   'ON CONFLICT(word_id) DO UPDATE SET',
   '  color_tag = excluded.color_tag,',
   '  in_vocab_notebook = excluded.in_vocab_notebook,',
@@ -388,6 +390,7 @@ const PROGRESS_UPSERT_SQL = [
   '  wrong_count = excluded.wrong_count,',
   '  spelling_wrong_count = excluded.spelling_wrong_count,',
   '  unfamiliar_count = excluded.unfamiliar_count,',
+  '  unfamiliar_updated_at = excluded.unfamiliar_updated_at,',
   '  last_studied_at = excluded.last_studied_at,',
   '  last_practice_mode = excluded.last_practice_mode,',
   '  device_id = excluded.device_id,',
@@ -457,6 +460,9 @@ async function writeProgressRow(db: SQLiteDatabase, progress: WordStudyProgress)
     progress.wrongCount,
     progress.spellingWrongCount,
     typeof progress.unfamiliarCount === 'number' ? Math.max(0, Math.floor(progress.unfamiliarCount)) : 0,
+    typeof progress.unfamiliarUpdatedAt === 'number' && Number.isFinite(progress.unfamiliarUpdatedAt)
+      ? Math.max(0, Math.floor(progress.unfamiliarUpdatedAt))
+      : 0,
     progress.lastStudiedAt,
     progress.lastPracticeMode !== undefined ? progress.lastPracticeMode : null,
     progress.deviceId,
@@ -2014,27 +2020,87 @@ export function createDefaultProgress(
     spellingWrongCount: 0,
     lastStudiedAt: 0,
     unfamiliarCount: 0,
+    unfamiliarUpdatedAt: 0,
     deviceId,
     updatedAt,
   };
 }
 
-/** 覆盖写入一条进度（updatedAt 强制刷新为当前时刻） */
+/**
+ * 覆盖写入一条进度（updatedAt 强制刷新为当前时刻，deviceId 强制落本机 ID 防止 sync_oplog 失联）。
+ * 不熟度拥有独立修改时间戳 unfamiliarUpdatedAt：仅当不熟度变化或标熟清零时推进，
+ * 普通学习操作不会篡改 unfamiliarUpdatedAt，避免覆盖另一台设备上的熟悉度标记。
+ */
 export async function upsertWordProgress(progress: WordStudyProgress): Promise<WordStudyProgress> {
-  const deviceId = progress.deviceId.trim().length > 0 ? progress.deviceId : await getDeviceId();
-  const stamp = nowMs();
-  // 方案 A 互斥规则：一旦单词被归为熟知词（mastered_green），自动清零不熟度并移出旧生词标记
-  const normalized: WordStudyProgress =
-    progress.colorTag === 'mastered_green'
-      ? {
-          ...progress,
-          unfamiliarCount: 0,
-          inVocabNotebook: false,
-          nextReviewDate: null,
-        }
-      : progress;
-  const record: WordStudyProgress = { ...normalized, deviceId, updatedAt: stamp };
-  await withExclusiveTransaction<void>(async (txn) => {
+  // 永远使用当前设备 ID 落盘与写 oplog：避免修改来自对端/备份恢复的行时，沿用旧 deviceId 导致本机同步队列漏发
+  const deviceId = await getDeviceId();
+  return withExclusiveTransaction<WordStudyProgress>(async (txn) => {
+    const existing = await txn.getFirstAsync<{
+      color_tag: string;
+      unfamiliar_count: number | null;
+      unfamiliar_updated_at: number | null;
+      updated_at: number;
+    }>(
+      'SELECT color_tag, unfamiliar_count, unfamiliar_updated_at, updated_at FROM word_progress WHERE word_id = ?;',
+      [progress.wordId]
+    );
+    const prevUnfamiliar =
+      typeof existing?.unfamiliar_count === 'number' ? Math.max(0, Math.floor(existing.unfamiliar_count)) : 0;
+    const prevUnfamiliarUpdatedAt =
+      typeof existing?.unfamiliar_updated_at === 'number' && Number.isFinite(existing.unfamiliar_updated_at)
+        ? Math.max(0, Math.floor(existing.unfamiliar_updated_at))
+        : 0;
+    const prevUpdatedAt =
+      typeof existing?.updated_at === 'number' && Number.isFinite(existing.updated_at)
+        ? Math.max(0, Math.floor(existing.updated_at))
+        : 0;
+    const requestedUnfamiliarUpdatedAt =
+      typeof progress.unfamiliarUpdatedAt === 'number' && Number.isFinite(progress.unfamiliarUpdatedAt)
+        ? Math.max(0, Math.floor(progress.unfamiliarUpdatedAt))
+        : 0;
+
+    // 相对已观测到的本地行时间戳单调递增（兼容双设备轻微时钟偏差）
+    const now = nowMs();
+    const stamp = Math.max(now, prevUpdatedAt + 1);
+
+    let record: WordStudyProgress;
+    if (progress.colorTag === 'mastered_green') {
+      // 方案 A 互斥规则：一旦单词被归为熟知词（mastered_green），自动清零不熟度并推进独立熟悉度时间戳
+      const nextUnfamiliarUpdatedAt = Math.max(
+        stamp,
+        prevUnfamiliarUpdatedAt + 1,
+        requestedUnfamiliarUpdatedAt
+      );
+      record = {
+        ...progress,
+        unfamiliarCount: 0,
+        unfamiliarUpdatedAt: nextUnfamiliarUpdatedAt,
+        inVocabNotebook: false,
+        nextReviewDate: null,
+        deviceId,
+        updatedAt: Math.max(stamp, nextUnfamiliarUpdatedAt),
+      };
+    } else {
+      const hasExplicitCount =
+        typeof progress.unfamiliarCount === 'number' && Number.isFinite(progress.unfamiliarCount);
+      const nextUnfamiliar = hasExplicitCount
+        ? Math.max(0, Math.floor(progress.unfamiliarCount as number))
+        : prevUnfamiliar;
+      const unfamiliarChanged =
+        nextUnfamiliar !== prevUnfamiliar ||
+        (existing?.color_tag === 'mastered_green' && nextUnfamiliar > 0);
+      const nextUnfamiliarUpdatedAt = unfamiliarChanged
+        ? Math.max(stamp, prevUnfamiliarUpdatedAt + 1, requestedUnfamiliarUpdatedAt)
+        : Math.max(prevUnfamiliarUpdatedAt, requestedUnfamiliarUpdatedAt);
+      record = {
+        ...progress,
+        unfamiliarCount: nextUnfamiliar,
+        unfamiliarUpdatedAt: nextUnfamiliarUpdatedAt,
+        deviceId,
+        updatedAt: unfamiliarChanged ? Math.max(stamp, nextUnfamiliarUpdatedAt) : stamp,
+      };
+    }
+
     await writeProgressRow(txn, record);
     await appendSyncOp(txn, {
       tableName: 'word_progress',
@@ -2042,10 +2108,10 @@ export async function upsertWordProgress(progress: WordStudyProgress): Promise<W
       payload: record,
       isDeleted: false,
       deviceId,
-      updatedAt: stamp,
+      updatedAt: record.updatedAt,
     });
+    return record;
   });
-  return record;
 }
 
 export async function getWordProgress(wordId: string): Promise<WordStudyProgress | null> {
@@ -2156,19 +2222,30 @@ export async function adjustWordUnfamiliarCount(
   wordId: string,
   delta: number
 ): Promise<WordStudyProgress> {
-  const current = await getOrCreateWordProgress(wordId);
+  const existing = await getWordProgress(wordId);
+  const now = nowMs();
+  const current = existing ?? createDefaultProgress(wordId, await getDeviceId(), now);
   const prevCount = typeof current.unfamiliarCount === 'number' ? current.unfamiliarCount : 0;
   const nextCount = Math.max(0, prevCount + delta);
+  const prevUnfamTs =
+    typeof current.unfamiliarUpdatedAt === 'number' && Number.isFinite(current.unfamiliarUpdatedAt)
+      ? current.unfamiliarUpdatedAt
+      : 0;
+  const nextUnfamTs =
+    nextCount !== prevCount
+      ? Math.max(now, prevUnfamTs + 1, current.updatedAt + 1)
+      : prevUnfamTs;
   const nextColor: MasteryColorTag =
-    delta > 0 && current.colorTag === 'unlearned'
+    delta > 0 && (current.colorTag === 'unlearned' || current.colorTag === 'mastered_green')
       ? 'unfamiliar_red'
       : current.colorTag;
   const updated: WordStudyProgress = {
     ...current,
     unfamiliarCount: nextCount,
+    unfamiliarUpdatedAt: nextUnfamTs,
     colorTag: nextColor,
     wrongCount: delta > 0 ? current.wrongCount + 1 : current.wrongCount,
-    lastStudiedAt: nowMs(),
+    lastStudiedAt: now,
   };
   return upsertWordProgress(updated);
 }

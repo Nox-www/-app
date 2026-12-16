@@ -94,6 +94,7 @@ export interface WordStudyProgress {
   wrongCount: number;          // 综合答错/标模糊或生词次数
   spellingWrongCount: number;  // 拼写默写错误次数（供导出给外部 AI Skill 重点考察！）
   unfamiliarCount?: number;    // 跨词书全局累计「不熟悉」点击红度次数（支持 20+ 级递进加深）
+  unfamiliarUpdatedAt?: number; // 不熟度独立修改毫秒时间戳（+1/-1/标熟清零时刷新，避免普通学习操作覆盖不熟度）
   lastStudiedAt: number;
   lastPracticeMode?: PracticeMode;
   deviceId: string;            // 最后修改的安卓设备ID

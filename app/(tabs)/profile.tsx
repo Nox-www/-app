@@ -29,6 +29,7 @@ import {
   listStudyListsByBook,
   listWordBooks,
 } from '@core/database/repositories';
+import { eventBus } from '@core/event-bus/EventBus';
 import { useAppStore, useAppTheme } from '@core/state/appStore';
 import { hslToHex, radius } from '@core/theme/theme';
 import { Card, hapticSelection } from '@core/ui';
@@ -229,8 +230,13 @@ export default function ParroProfileScreen() {
     unfamiliar: 0,
   });
 
+  const [syncRefreshTick, setSyncRefreshTick] = useState(0);
+
   useEffect(() => {
     void syncHydrate();
+    return eventBus.on('sync:completed', () => {
+      setSyncRefreshTick((t) => t + 1);
+    });
   }, [syncHydrate]);
 
   useFocusEffect(
@@ -327,7 +333,7 @@ export default function ParroProfileScreen() {
       return () => {
         alive = false;
       };
-    }, [activeBookId, planRevision])
+    }, [activeBookId, planRevision, syncRefreshTick])
   );
 
   const bookRawPct =

@@ -423,6 +423,8 @@ export function createBlankProgress(
     totalReviewCount: 0,
     wrongCount: 0,
     spellingWrongCount: 0,
+    unfamiliarCount: 0,
+    unfamiliarUpdatedAt: 0,
     lastStudiedAt: 0,
     deviceId,
     updatedAt: now,
@@ -456,17 +458,32 @@ export function applyFeedbackToProgress(
   if (feedback === 'unfamiliar') inVocabNotebook = true;
   if (feedback === 'mastered') inVocabNotebook = false;
 
-  const resolvedDeviceId = base.deviceId.trim().length > 0 ? base.deviceId : deviceId;
+  const becomingMastered = next.colorTag === 'mastered_green';
+  const prevUnfamiliar = typeof base.unfamiliarCount === 'number' ? Math.max(0, Math.floor(base.unfamiliarCount)) : 0;
+  const prevUnfamiliarUpdatedAt =
+    typeof base.unfamiliarUpdatedAt === 'number' && Number.isFinite(base.unfamiliarUpdatedAt)
+      ? Math.max(0, Math.trunc(base.unfamiliarUpdatedAt))
+      : 0;
+  // 普通复习反馈不覆盖不熟度及其独立时间戳；仅当变为已掌握（mastered_green）时清零不熟度并推进独立时间戳
+  const unfamiliarCount = becomingMastered ? 0 : prevUnfamiliar;
+  const unfamiliarUpdatedAt = becomingMastered
+    ? Math.max(now, prevUnfamiliarUpdatedAt)
+    : prevUnfamiliarUpdatedAt;
+
+  // 每次本地复习反馈必须写入当前执行修改的 deviceId，避免复用对端设备ID导致 sync_oplog 漏推
+  const resolvedDeviceId = deviceId.trim().length > 0 ? deviceId : base.deviceId;
 
   return {
     wordId: base.wordId.length > 0 ? base.wordId : wordId,
     colorTag: next.colorTag,
-    inVocabNotebook,
+    inVocabNotebook: becomingMastered ? false : inVocabNotebook,
     ebbinghausStage: next.ebbinghausStage,
-    nextReviewDate: next.nextReviewDate,
+    nextReviewDate: becomingMastered ? null : next.nextReviewDate,
     totalReviewCount: base.totalReviewCount + 1,
     wrongCount,
     spellingWrongCount,
+    unfamiliarCount,
+    unfamiliarUpdatedAt,
     lastStudiedAt: now,
     lastPracticeMode: practiceMode !== undefined ? practiceMode : base.lastPracticeMode,
     deviceId: resolvedDeviceId,

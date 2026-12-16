@@ -455,24 +455,35 @@ export async function importFullPersonalBackupJson(rawJson: string): Promise<{
     }
 
     for (const p of wordProgress) {
+      const updatedAt = Number(p.updated_at ?? Date.now());
+      const unfamiliarCount = Number(p.unfamiliar_count ?? 0);
+      const colorTag = String(p.color_tag ?? 'unlearned');
+      const rawUnfamTs = Number(p.unfamiliar_updated_at ?? 0);
+      const unfamiliarUpdatedAt =
+        Number.isFinite(rawUnfamTs) && rawUnfamTs > 0
+          ? rawUnfamTs
+          : unfamiliarCount > 0 || colorTag === 'mastered_green'
+            ? updatedAt
+            : 0;
       await txn.runAsync(
         `INSERT OR REPLACE INTO word_progress
-          (word_id, color_tag, in_vocab_notebook, ebbinghaus_stage, next_review_date, total_review_count, wrong_count, spelling_wrong_count, unfamiliar_count, last_studied_at, last_practice_mode, device_id, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`,
+          (word_id, color_tag, in_vocab_notebook, ebbinghaus_stage, next_review_date, total_review_count, wrong_count, spelling_wrong_count, unfamiliar_count, unfamiliar_updated_at, last_studied_at, last_practice_mode, device_id, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`,
         [
           String(p.word_id ?? ''),
-          String(p.color_tag ?? 'unlearned'),
+          colorTag,
           Number(p.in_vocab_notebook ?? 0),
           Number(p.ebbinghaus_stage ?? 0),
           (p.next_review_date as string | null) ?? null,
           Number(p.total_review_count ?? 0),
           Number(p.wrong_count ?? 0),
           Number(p.spelling_wrong_count ?? 0),
-          Number(p.unfamiliar_count ?? 0),
+          unfamiliarCount,
+          unfamiliarUpdatedAt,
           Number(p.last_studied_at ?? 0),
           (p.last_practice_mode as string | null) ?? null,
           String(p.device_id ?? 'backup_restore'),
-          Number(p.updated_at ?? Date.now()),
+          updatedAt,
         ]
       );
     }

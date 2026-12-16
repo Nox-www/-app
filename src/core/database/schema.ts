@@ -16,7 +16,7 @@ import * as SQLite from 'expo-sqlite';
 export const DATABASE_NAME = 'tantan_miraa_vocab.db';
 
 /** 当前 schema 版本，后续加表/加索引时 +1 并追加一个 Migration 即可 */
-export const SCHEMA_VERSION = 2;
+export const SCHEMA_VERSION = 3;
 
 /** 内核自用插件ID（存放 device_id 等内核级 KV，不污染业务插件命名空间） */
 export const CORE_PLUGIN_ID = '__core__';
@@ -274,6 +274,14 @@ export const MIGRATIONS: readonly Migration[] = [
       'ALTER TABLE word_progress ADD COLUMN unfamiliar_count INTEGER NOT NULL DEFAULT 0;',
     ],
   },
+  {
+    version: 3,
+    description: 'v3 word_progress 新增不熟度独立修改时间戳 unfamiliar_updated_at，避免普通学习操作覆盖熟悉度',
+    statements: [
+      'ALTER TABLE word_progress ADD COLUMN unfamiliar_updated_at INTEGER NOT NULL DEFAULT 0;',
+      "UPDATE word_progress SET unfamiliar_updated_at = updated_at WHERE (unfamiliar_count > 0 OR color_tag = 'mastered_green') AND unfamiliar_updated_at = 0;",
+    ],
+  },
 ];
 
 // ==========================================================
@@ -325,6 +333,7 @@ export interface WordProgressRow {
   wrong_count: number;
   spelling_wrong_count: number;
   unfamiliar_count?: number;
+  unfamiliar_updated_at?: number;
   last_studied_at: number;
   last_practice_mode: string | null;
   device_id: string;
