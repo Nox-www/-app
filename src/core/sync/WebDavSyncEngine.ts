@@ -112,12 +112,13 @@ export const HOME_PROGRESS_KEY = 'home_revealed_progress_v1';
 export interface HomeRevealedProgressSnapshot {
   revealedByUnitKey: Record<string, Record<string, boolean>>;
   checkedUnitIds: Record<string, boolean>;
+  checkedDates?: Record<string, boolean>;
   updatedAt: number;
 }
 
 const MAX_SYNCED_HOME_UNIT_KEYS = 45;
 
-/** 双端并集合并首页已揭开单词进度，避免手机与平板互相覆盖当日已学进度 */
+/** 双端并集合并首页已揭开单词与单元打卡进度，避免手机与平板互相覆盖当日已学进度 */
 export function mergeHomeRevealedProgressSnapshot(
   localRaw: unknown,
   incomingRaw: unknown
@@ -144,8 +145,15 @@ export function mergeHomeRevealedProgressSnapshot(
         if (flag === true && uid.length > 0) checkedUnitIds[uid] = true;
       }
     }
+    const checkedDates: Record<string, boolean> = {};
+    const rawDates = rec ? asRecord(rec.checkedDates) : null;
+    if (rawDates) {
+      for (const [dk, flag] of Object.entries(rawDates)) {
+        if (flag === true && /^\d{4}-\d{2}-\d{2}$/.test(dk)) checkedDates[dk] = true;
+      }
+    }
     const updatedAt = rec ? Math.trunc(readNumber(rec, 'updatedAt', 0)) : 0;
-    return { revealedByUnitKey, checkedUnitIds, updatedAt };
+    return { revealedByUnitKey, checkedUnitIds, checkedDates, updatedAt };
   };
 
   const a = readSnapshot(localRaw);
@@ -169,9 +177,14 @@ export function mergeHomeRevealedProgressSnapshot(
     ...a.checkedUnitIds,
     ...b.checkedUnitIds,
   };
+  const checkedDates: Record<string, boolean> = {
+    ...(a.checkedDates ?? {}),
+    ...(b.checkedDates ?? {}),
+  };
   return {
     revealedByUnitKey,
     checkedUnitIds,
+    checkedDates,
     updatedAt: Math.max(a.updatedAt, b.updatedAt),
   };
 }

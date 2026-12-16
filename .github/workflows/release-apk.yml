@@ -8,9 +8,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Release version tag (e.g. v4.0.6)'
+        description: 'Release version tag (e.g. v4.0.7)'
         required: true
-        default: 'v4.0.6'
+        default: 'v4.0.7'
 
 permissions:
   contents: write
@@ -116,12 +116,11 @@ jobs:
           body: |
             ## Parro ${{ steps.meta.outputs.tag }} (正式签名 Android APK)
 
-            v4.0.2 至 v4.0.5 正式签名版可直接覆盖安装（无需卸载，完整保留 API Key、坚果云配置与学习数据）。
+            v4.0.2 至 v4.0.6 正式签名版可直接覆盖安装（无需卸载，完整保留 API Key、坚果云配置与学习数据）。
 
-            - **熟悉度双时间戳独立同步**：数据库无损升级至 v3（新增 `word_progress.unfamiliar_updated_at`），学习域与不熟度域独立 LWW 合并（不再使用简单 `Math.max`），支持手机/平板双端 `+1`、`-1`、取消标记归零与标熟清零，普通学习/复习操作不再覆盖熟悉度，并兼容双设备时钟偏差与旧版同步包。
-            - **彻底修复本地同步队列漏推与历史补拉**：所有本地进度写入强制落本机 `deviceId`；取消 `sync_oplog` 按 `device_id` 过滤，避免修改对端同步行或恢复行时滞留本地；升级一次性回填 `unfamiliar_oplog_backfill_v3` 与安全补拉 `unfamiliar_pull_replay_v3`（仅重放非删除的词条进度与首页进度快照，绝不复活已删除条目）。
-            - **精听播放与倍速稳定性修复**：修复 `expo-audio` Android 端只读属性 `playbackRate` 赋值导致的播放/倍速故障（文本云端 TTS 与音频媒体时钟统一改用 `setPlaybackRate(..., 'high')`）。
-            - **页面即时刷新**：补齐背词首页 `FlatList extraData` 并在「我的」页订阅 `sync:completed` 自动刷新统计。建议手机与平板双端均升级至本版本。
+            - **修复打卡后「遮单词 / 遮中文」失效**：彻底拆分「本单元已学进度计数（`revealedIds`）」与「当前视觉遮罩状态（`unmaskedIds`）」。切换至「遮单词」或「遮中文」时立刻重新盖上当前列表遮罩，打卡完成或全部揭开后仍可随时反复遮挡自测，且绝不清零已学计数与打卡状态。
+            - **补全打卡跨设备真同步**：点击「完成打卡」改为先 `await` 立即落盘 `checkedUnitIds` 与 `checkedDates` 再发 `session:finished` 消除 180ms 竞态；新学单元打卡同步写入 `study_lists.first_studied_date`（同步「我的」页单元数、闪卡已学单元与词书计划）；打卡日期跨端并集计入「连续 X 天」与活跃天数。
+            - **包含 v4.0.6 全部修复**：熟悉度双时间戳（`unfamiliar_updated_at`）独立 LWW 同步（支持 `+1`/`-1`/归零/标熟清零，防普通学习覆盖与时钟偏差）、本地 `sync_oplog` 孤儿行修复与历史补拉、精听 `expo-audio` `setPlaybackRate(..., 'high')` 播放与倍速修复。建议手机与平板双端均升级至本版本。
           files: ${{ steps.meta.outputs.apk_name }}
           make_latest: true
         env:

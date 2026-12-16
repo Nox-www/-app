@@ -25,11 +25,18 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 
 import { LineIcon } from '@core/components/LineIcon';
 import {
+  listAllStudyLists,
   listAllWordProgress,
   listStudyListsByBook,
   listWordBooks,
 } from '@core/database/repositories';
+import { PluginKVStore } from '@core/database/PluginKVStore';
 import { eventBus } from '@core/event-bus/EventBus';
+import {
+  HOME_PROGRESS_KEY,
+  HOME_PROGRESS_PLUGIN_ID,
+  type HomeRevealedProgressSnapshot,
+} from '@core/sync/WebDavSyncEngine';
 import { useAppStore, useAppTheme } from '@core/state/appStore';
 import { hslToHex, radius } from '@core/theme/theme';
 import { Card, hapticSelection } from '@core/ui';
@@ -244,9 +251,14 @@ export default function ParroProfileScreen() {
       let alive = true;
       void (async () => {
         try {
-          const [allProgress, allBooks] = await Promise.all([
+          const [allProgress, allBooks, allListsGlobal, storedHome] = await Promise.all([
             listAllWordProgress(),
             listWordBooks(),
+            listAllStudyLists(),
+            PluginKVStore.get<HomeRevealedProgressSnapshot>(
+              HOME_PROGRESS_PLUGIN_ID,
+              HOME_PROGRESS_KEY
+            ),
           ]);
 
           const activeBook =
@@ -298,7 +310,19 @@ export default function ParroProfileScreen() {
 
             if (p.lastStudiedAt > 0) {
               const d = new Date(p.lastStudiedAt);
-              days.add(`${d.getFullYear()}-${d.getMonth() + 1}-${d.getDate()}`);
+              const m = String(d.getMonth() + 1).padStart(2, '0');
+              const day = String(d.getDate()).padStart(2, '0');
+              days.add(`${d.getFullYear()}-${m}-${day}`);
+            }
+          }
+          for (const l of allListsGlobal) {
+            if (l.firstStudiedDate && /^\d{4}-\d{2}-\d{2}$/.test(l.firstStudiedDate)) {
+              days.add(l.firstStudiedDate);
+            }
+          }
+          if (storedHome?.checkedDates) {
+            for (const [dk, flag] of Object.entries(storedHome.checkedDates)) {
+              if (flag && /^\d{4}-\d{2}-\d{2}$/.test(dk)) days.add(dk);
             }
           }
 

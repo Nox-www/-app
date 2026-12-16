@@ -31,6 +31,7 @@ import {
   listStudyListsByBook,
   listWordBooks,
   markReviewStageCompleted,
+  markStudyListFirstStudied,
   upsertWordProgress,
 } from '@core/database/repositories';
 import { eventBus } from '@core/event-bus/EventBus';
@@ -86,8 +87,21 @@ function formatDatePill(dateKey: string): string {
   return `${Number.parseInt(parts[1], 10)}月${Number.parseInt(parts[2], 10)}日`;
 }
 
-/** 跨 Tab 切换与跨设备同步的单元已揭开状态缓存（由 plugin_kv 持久化并同步） */
+function dateKeyFromTimestamp(ts: number): string {
+  const d = new Date(ts);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+/** 跨 Tab 切换与跨设备同步的单元已学进度缓存（由 plugin_kv 持久化并同步，切换遮挡模式永不清零） */
 const persistedRevealedByUnitKey: Record<string, Record<string, boolean>> = {};
+/** 当前遮挡模式下的临时揭开缓存（与已学进度解耦：切换遮单词/遮中文时清空重遮，打卡后仍可随时反复遮挡复习） */
+const persistedUnmaskedByUnitKey: Record<
+  string,
+  { mode: RowDisplayMode; ids: Record<string, boolean>; overrideActive: boolean }
+> = {};
 const prefetchedUnitAudioKeys = new Set<string>();
 const persistedScrollOffsetByUnitKey: Record<string, number> = {};
 
@@ -119,14 +133,22 @@ export default function MainWordListScreen() {
       for (const k of Object.keys(persistedRevealedByUnitKey)) {
         delete persistedRevealedByUnitKey[k];
       }
+      for (const k of Object.keys(persistedUnmaskedByUnitKey)) {
+        delete persistedUnmaskedByUnitKey[k];
+      }
       setRevealedIds({});
+      setUnmaskedIds({});
     }
   }, [planRevision]);
 
   const [displayMode, setDisplayMode] = useState<RowDisplayMode>('mask_zh');
+  const displayModeRef = useRef<RowDisplayMode>('mask_zh');
+  displayModeRef.current = displayMode;
   const [revealedIds, setRevealedIds] = useState<Record<string, boolean>>({});
+  const [unmaskedIds, setUnmaskedIds] = useState<Record<string, boolean>>({});
   const [checkedUnitIds, setCheckedUnitIds] = useState<Record<string, boolean>>({});
   const checkedUnitIdsRef = useRef<Record<string, boolean>>({});
+  const checkedDatesRef = useRef<Record<string, boolean>>({});
   const [unitExpandOpen, setUnitExpandOpen] = useState(false);
   const [toolExpandOpen, setToolExpandOpen] = useState(false);
   const bottomExpandOpen = unitExpandOpen || toolExpandOpen;
@@ -140,22 +162,35 @@ export default function MainWordListScreen() {
   const activeSwipeRef = useRef<{ wordId: string; close: () => void } | null>(null);
 
   const focused = useRef(false);
-  const persistHomeProgressSoon = useCallback((flush = false) => {
+  const persistHomeProgressNow = useCallback(async () => {
     if (persistProgressTimerRef.current !== null) {
       clearTimeout(persistProgressTimerRef.current);
-    }
-    const save = () => {
       persistProgressTimerRef.current = null;
-      const snapshot = mergeHomeRevealedProgressSnapshot(null, {
-        revealedByUnitKey: persistedRevealedByUnitKey,
-        checkedUnitIds: checkedUnitIdsRef.current,
-        updatedAt: Date.now(),
-      });
-      void PluginKVStore.set(HOME_PROGRESS_PLUGIN_ID, HOME_PROGRESS_KEY, snapshot);
-    };
-    if (flush) save();
-    else persistProgressTimerRef.current = setTimeout(save, 180);
+    }
+    const snapshot = mergeHomeRevealedProgressSnapshot(null, {
+      revealedByUnitKey: persistedRevealedByUnitKey,
+      checkedUnitIds: checkedUnitIdsRef.current,
+      checkedDates: checkedDatesRef.current,
+      updatedAt: Date.now(),
+    });
+    await PluginKVStore.set(HOME_PROGRESS_PLUGIN_ID, HOME_PROGRESS_KEY, snapshot);
   }, []);
+
+  const persistHomeProgressSoon = useCallback(
+    (flush = false) => {
+      if (persistProgressTimerRef.current !== null) {
+        clearTimeout(persistProgressTimerRef.current);
+      }
+      if (flush) {
+        void persistHomeProgressNow();
+      } else {
+        persistProgressTimerRef.current = setTimeout(() => {
+          void persistHomeProgressNow();
+        }, 180);
+      }
+    },
+    [persistHomeProgressNow]
+  );
 
   useEffect(() => {
     return () => {
@@ -175,6 +210,7 @@ export default function MainWordListScreen() {
       {
         revealedByUnitKey: persistedRevealedByUnitKey,
         checkedUnitIds: checkedUnitIdsRef.current,
+        checkedDates: checkedDatesRef.current,
         updatedAt: 0,
       },
       stored
@@ -186,6 +222,7 @@ export default function MainWordListScreen() {
       };
     }
     checkedUnitIdsRef.current = { ...checkedUnitIdsRef.current, ...merged.checkedUnitIds };
+    checkedDatesRef.current = { ...checkedDatesRef.current, ...(merged.checkedDates ?? {}) };
     setCheckedUnitIds((prev) => {
       const next = { ...prev, ...merged.checkedUnitIds };
       if (Object.keys(next).length === Object.keys(prev).length) {
@@ -213,6 +250,20 @@ export default function MainWordListScreen() {
           }
           return changed ? { ...prev, ...saved } : prev;
         });
+        const maskEntry = persistedUnmaskedByUnitKey[currentUnitRevealKey];
+        // 仅在默认 mask_zh 且未手动开启重遮自测时，将同步拉取到的已学词一并展开
+        if (displayModeRef.current === 'mask_zh' && (!maskEntry || !maskEntry.overrideActive)) {
+          setUnmaskedIds((prev) => {
+            let changed = false;
+            for (const k of Object.keys(saved)) {
+              if (!prev[k]) {
+                changed = true;
+                break;
+              }
+            }
+            return changed ? { ...prev, ...saved } : prev;
+          });
+        }
       }
     }
   }, []);
@@ -255,26 +306,39 @@ export default function MainWordListScreen() {
   const loadDayUnits = useCallback(async () => {
     // Keep the mounted list and its native scroll position during background refresh.
     try {
-      const [books, allProg, reviewIntervals] = await Promise.all([
+      const [books, allProg, reviewIntervals, storedHome] = await Promise.all([
         listWordBooks(),
         listAllWordProgress(),
         loadActiveReviewOffsets(),
+        PluginKVStore.get<HomeRevealedProgressSnapshot>(HOME_PROGRESS_PLUGIN_ID, HOME_PROGRESS_KEY),
       ]);
       const activeBook =
         books.find((b) => b.id === settings.activeBookId) ?? books[0] ?? null;
 
-      const activeDays = new Set<string>();
-      for (const p of allProg) {
-        if (p.lastStudiedAt > 0) {
-          const d = new Date(p.lastStudiedAt);
-          activeDays.add(`${d.getFullYear()}-${d.getMonth() + 1}-${d.getDate()}`);
-        }
-      }
-      setStreakDays(Math.max(1, activeDays.size));
-
       const allLists = activeBook
         ? await listStudyListsByBook(activeBook.id)
         : await listAllStudyLists();
+
+      const activeDays = new Set<string>();
+      for (const p of allProg) {
+        if (p.lastStudiedAt > 0) {
+          activeDays.add(dateKeyFromTimestamp(p.lastStudiedAt));
+        }
+      }
+      for (const list of allLists) {
+        if (list.firstStudiedDate && /^\d{4}-\d{2}-\d{2}$/.test(list.firstStudiedDate)) {
+          activeDays.add(list.firstStudiedDate);
+        }
+      }
+      const syncedCheckedDates = {
+        ...checkedDatesRef.current,
+        ...(storedHome?.checkedDates ?? {}),
+      };
+      checkedDatesRef.current = syncedCheckedDates;
+      for (const [dk, flag] of Object.entries(syncedCheckedDates)) {
+        if (flag) activeDays.add(dk);
+      }
+      setStreakDays(Math.max(1, activeDays.size));
 
       const maxRevOffset =
         reviewIntervals.length > 0 ? reviewIntervals[reviewIntervals.length - 1] : 0;
@@ -402,6 +466,7 @@ export default function MainWordListScreen() {
       setWords([]);
       setProgressMap({});
       setRevealedIds({});
+      setUnmaskedIds({});
       return;
     }
     const unitLoadIdentity = `${unitRevealKey}:${planRevision}:${activeUnit.wordIds.join(',')}`;
@@ -457,9 +522,21 @@ export default function MainWordListScreen() {
     }
 
     setProgressMap(progMap);
-    // 恢复该单元此前已揭开的单词状态（含云端同步合并后的结果，绝不重新盖上）
+    // 恢复该单元此前已学进度（含云端同步合并结果，绝不清零）
     const savedRevealed = unitRevealKey ? persistedRevealedByUnitKey[unitRevealKey] : undefined;
     setRevealedIds(savedRevealed ? { ...savedRevealed } : {});
+    // 恢复当前遮挡模式下的视觉揭开状态：
+    // - 若该单元在当前模式下有自测缓存，则恢复其临时揭开进度；
+    // - 处于「遮单词」模式且无该模式缓存时，整组重新盖上英文遮罩；
+    // - 处于默认「遮中文」模式且未主动重遮时，已学过的词保持展开不重新盖上。
+    const savedMask = unitRevealKey ? persistedUnmaskedByUnitKey[unitRevealKey] : undefined;
+    if (savedMask && savedMask.overrideActive && savedMask.mode === displayModeRef.current) {
+      setUnmaskedIds({ ...savedMask.ids });
+    } else if (displayModeRef.current === 'mask_en') {
+      setUnmaskedIds({});
+    } else {
+      setUnmaskedIds(savedRevealed ? { ...savedRevealed } : {});
+    }
 
     // 静默后台预缓存当天当前 List 的有道发音，点击即播、断网可用
     const prefetchKey = `${unitRevealKey}:${planRevision}:${settings.accent}`;
@@ -525,6 +602,26 @@ export default function MainWordListScreen() {
 
   // ---------- 单词行交互 ----------
 
+  const markUnmasked = useCallback((wordId: string) => {
+    if (!unitRevealKey || unitRevealKeyRef.current !== unitRevealKey) return;
+    const existing = persistedUnmaskedByUnitKey[unitRevealKey];
+    if (existing && existing.overrideActive && existing.mode === displayModeRef.current) {
+      if (!existing.ids[wordId]) {
+        persistedUnmaskedByUnitKey[unitRevealKey] = {
+          ...existing,
+          ids: { ...existing.ids, [wordId]: true },
+        };
+      }
+    } else if (displayModeRef.current === 'mask_en') {
+      persistedUnmaskedByUnitKey[unitRevealKey] = {
+        mode: 'mask_en',
+        ids: { [wordId]: true },
+        overrideActive: true,
+      };
+    }
+    setUnmaskedIds((prev) => (prev[wordId] ? prev : { ...prev, [wordId]: true }));
+  }, [unitRevealKey]);
+
   const recordStudied = useCallback((wordId: string) => {
     if (!unitRevealKey || unitRevealKeyRef.current !== unitRevealKey) return;
     const prior = persistedRevealedByUnitKey[unitRevealKey] ?? {};
@@ -533,7 +630,8 @@ export default function MainWordListScreen() {
       persistHomeProgressSoon();
     }
     setRevealedIds(prev => prev[wordId] ? prev : { ...prev, [wordId]: true });
-  }, [unitRevealKey, persistHomeProgressSoon]);
+    markUnmasked(wordId);
+  }, [unitRevealKey, persistHomeProgressSoon, markUnmasked]);
 
   const handleRevealOnly = useCallback(
     (wordId: string) => {
@@ -644,25 +742,41 @@ export default function MainWordListScreen() {
     }
 
     hapticSuccess();
-    setCheckedUnitIds((prev) => {
-      const next = { ...prev, [activeUnit.id]: true };
-      checkedUnitIdsRef.current = next;
-      return next;
-    });
-    persistHomeProgressSoon();
+    const nextChecked = { ...checkedUnitIdsRef.current, [activeUnit.id]: true };
+    checkedUnitIdsRef.current = nextChecked;
+    setCheckedUnitIds(nextChecked);
 
-    if (activeUnit.list && typeof activeUnit.reviewStageIndex === 'number') {
-      await markReviewStageCompleted(activeUnit.list.id, activeUnit.reviewStageIndex);
+    const todayKeyNow = todayDateKey();
+    const nextCheckedDates = {
+      ...checkedDatesRef.current,
+      [todayKeyNow]: true,
+      [targetDateKey]: true,
+    };
+    checkedDatesRef.current = nextCheckedDates;
+
+    // 1. 立即同步落盘 checkedUnitIds / checkedDates 到 plugin_kv + sync_oplog，消除 180ms 防抖与自动同步竞态
+    await persistHomeProgressNow();
+
+    // 2. 新学单元写 first_studied_date、复习单元写 completed_review_stages（均写入 study_lists + sync_oplog）
+    if (activeUnit.list) {
+      if (typeof activeUnit.reviewStageIndex === 'number') {
+        await markReviewStageCompleted(activeUnit.list.id, activeUnit.reviewStageIndex, targetDateKey);
+      } else {
+        await markStudyListFirstStudied(activeUnit.list.id, targetDateKey);
+      }
     }
 
+    setStreakDays((prev) => Math.max(prev, Object.keys(nextCheckedDates).length));
+
+    // 3. 等本地数据全部落入 sync_oplog 后再广播 session:finished，确保自动同步第一时间把打卡传上云盘
     await eventBus.emit('session:finished', {
       studiedCount: words.length,
-      date: todayDateKey(),
+      date: todayKeyNow,
     });
     void refreshToday();
 
     const nextUnchecked = units.find(
-      (u) => u.id !== activeUnit.id && !checkedUnitIds[u.id]
+      (u) => u.id !== activeUnit.id && !nextChecked[u.id]
     );
     if (nextUnchecked) {
       showToast(`${activeUnit.shortLabel} 打卡完成，切入 ${nextUnchecked.shortLabel}`);
@@ -672,11 +786,12 @@ export default function MainWordListScreen() {
     }
   }, [
     activeUnit,
-    checkedUnitIds,
     isCurrentChecked,
+    persistHomeProgressNow,
     refreshToday,
     remainingCount,
     showToast,
+    targetDateKey,
     units,
     words.length,
   ]);
@@ -706,11 +821,30 @@ export default function MainWordListScreen() {
     displayMode === 'mask_zh' ? '遮单词' : displayMode === 'mask_en' ? '全不遮' : '遮中文';
 
   const cycleDisplayMode = useCallback(() => {
-    setDisplayMode((prev) => {
-      if (prev === 'mask_zh') return 'mask_en';
-      if (prev === 'mask_en') return 'show_all';
-      return 'mask_zh';
-    });
+    const prev = displayModeRef.current;
+    const next: RowDisplayMode =
+      prev === 'mask_zh' ? 'mask_en' : prev === 'mask_en' ? 'show_all' : 'mask_zh';
+    displayModeRef.current = next;
+    setDisplayMode(next);
+    // 切换至「遮单词」或「遮中文」时，立刻清空当前视觉揭开状态重新盖上遮罩，
+    // 保证打卡后或已全揭开单元依然随时可反复遮挡自测，同时 100% 保留已学进度计数（revealedIds）不清零！
+    const curKey = unitRevealKeyRef.current;
+    if (next === 'mask_en' || next === 'mask_zh') {
+      if (curKey) {
+        persistedUnmaskedByUnitKey[curKey] = {
+          mode: next,
+          ids: {},
+          overrideActive: true,
+        };
+      }
+      setUnmaskedIds({});
+    } else if (curKey) {
+      persistedUnmaskedByUnitKey[curKey] = {
+        mode: next,
+        ids: {},
+        overrideActive: false,
+      };
+    }
   }, []);
 
   const shuffleHomeWords = useCallback(() => {
@@ -935,7 +1069,7 @@ export default function MainWordListScreen() {
         <FlatList<Word>
           ref={flatListRef}
           data={words}
-          extraData={{ progressMap, revealedIds, displayMode, customMeanings }}
+          extraData={{ progressMap, revealedIds, unmaskedIds, displayMode, customMeanings }}
           onContentSizeChange={() => {
             if (!focused.current) return;
             const y = persistedScrollOffsetByUnitKey[unitRevealKey] ?? 0;
@@ -963,7 +1097,7 @@ export default function MainWordListScreen() {
               word={item}
               progress={progressMap[item.id]}
               displayMode={displayMode}
-              isRevealed={Boolean(revealedIds[item.id])}
+              isRevealed={Boolean(unmaskedIds[item.id])}
               accent={settings.accent}
               customMeaning={customMeanings[item.id]}
               theme={theme}

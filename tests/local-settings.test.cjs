@@ -112,16 +112,19 @@ test('WebDavSyncEngine syncs unfamiliar_count with independent unfamiliar_update
     {
       revealedByUnitKey: { '2026-12-16:new_list_1': { w1: true, w2: true } },
       checkedUnitIds: { new_list_0: true },
+      checkedDates: { '2026-12-15': true },
       updatedAt: 100,
     },
     {
       revealedByUnitKey: { '2026-12-16:new_list_1': { w2: true, w3: true } },
       checkedUnitIds: { new_list_1: true },
+      checkedDates: { '2026-12-16': true, bad_date: true },
       updatedAt: 200,
     }
   );
   assert.deepEqual(merged.revealedByUnitKey['2026-12-16:new_list_1'], { w1: true, w2: true, w3: true });
   assert.deepEqual(merged.checkedUnitIds, { new_list_0: true, new_list_1: true });
+  assert.deepEqual(merged.checkedDates, { '2026-12-15': true, '2026-12-16': true });
   assert.equal(merged.updatedAt, 200);
 });
 
@@ -566,4 +569,87 @@ test('EbbinghausScheduler.applyFeedbackToProgress preserves unfamiliarCount & un
   assert.equal(mastered.colorTag, 'mastered_green');
   assert.equal(mastered.unfamiliarCount, 0);
   assert.ok(mastered.unfamiliarUpdatedAt >= 300000);
+});
+
+test('markStudyListFirstStudied persists first_studied_date to sync_oplog idempotently and Home decouples mask state from studied progress', async () => {
+  const { DatabaseSync } = require('node:sqlite');
+  const db = new DatabaseSync(':memory:');
+  db.exec(`
+    CREATE TABLE study_lists(
+      id TEXT PRIMARY KEY,
+      book_id TEXT NOT NULL,
+      list_index INTEGER NOT NULL,
+      title TEXT NOT NULL,
+      word_ids TEXT NOT NULL,
+      first_studied_date TEXT,
+      completed_review_stages TEXT NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
+    CREATE TABLE sync_oplog(
+      seq INTEGER PRIMARY KEY AUTOINCREMENT,
+      table_name TEXT NOT NULL,
+      record_id TEXT NOT NULL,
+      payload_json TEXT NOT NULL,
+      is_deleted INTEGER NOT NULL,
+      device_id TEXT NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
+  `);
+  db.prepare('INSERT INTO study_lists VALUES (?,?,?,?,?,?,?,?)').run(
+    'cet4_list_1',
+    'book_cet4',
+    1,
+    'List 1',
+    '["w1","w2"]',
+    null,
+    '[]',
+    1000
+  );
+
+  const txn = {
+    getFirstAsync: async (q, args = []) => db.prepare(q).get(...args) ?? null,
+    getAllAsync: async (q, args = []) => db.prepare(q).all(...args),
+    runAsync: async (q, args = []) => db.prepare(q).run(...args),
+  };
+  const repo = load('repositories', {
+    './schema': {
+      CORE_PLUGIN_ID: '__core__',
+      initDatabase: async () => txn,
+      getDeviceId: async () => 'dev_PHONE',
+      nowMs: () => 5000,
+      parseJsonArray: v => JSON.parse(v),
+      toJsonString: v => JSON.stringify(v),
+      withExclusiveTransaction: fn => fn(txn),
+      appendSyncOp: async (t, entry) => {
+        await t.runAsync(
+          'INSERT INTO sync_oplog (table_name, record_id, payload_json, is_deleted, device_id, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
+          [entry.tableName, entry.recordId, JSON.stringify(entry.payload), entry.isDeleted ? 1 : 0, entry.deviceId, entry.updatedAt]
+        );
+      },
+    },
+  });
+
+  const first = await repo.markStudyListFirstStudied('cet4_list_1', '2026-12-16');
+  assert.equal(first.firstStudiedDate, '2026-12-16');
+  assert.equal(db.prepare('SELECT COUNT(*) AS c FROM sync_oplog').get().c, 1);
+  const op = db.prepare('SELECT * FROM sync_oplog LIMIT 1').get();
+  assert.equal(op.table_name, 'study_lists');
+  assert.equal(op.device_id, 'dev_PHONE');
+  assert.equal(JSON.parse(op.payload_json).firstStudiedDate, '2026-12-16');
+
+  // Repeat call is idempotent (preserves original date, does not duplicate oplog)
+  const second = await repo.markStudyListFirstStudied('cet4_list_1', '2026-12-17');
+  assert.equal(second.firstStudiedDate, '2026-12-16');
+  assert.equal(db.prepare('SELECT COUNT(*) AS c FROM sync_oplog').get().c, 1);
+
+  db.close();
+
+  const homeSrc = readFileSync('app/(tabs)/index.tsx', 'utf8');
+  assert.match(homeSrc, /isRevealed=\{Boolean\(unmaskedIds\[item\.id\]\)\}/);
+  assert.match(homeSrc, /await persistHomeProgressNow\(\)/);
+  assert.match(homeSrc, /await markStudyListFirstStudied\(/);
+  assert.ok(
+    homeSrc.indexOf('await persistHomeProgressNow()') < homeSrc.indexOf("await eventBus.emit('session:finished'"),
+    'Check-in must persist checkedUnitIds/checkedDates before emitting session:finished'
+  );
 });

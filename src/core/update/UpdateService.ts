@@ -36,7 +36,7 @@ export interface ReleaseUpdateInfo {
 
 export function getCurrentAppVersion(): string {
   const v = Constants.expoConfig?.version;
-  return typeof v === 'string' && v.trim().length > 0 ? v.trim() : '4.0.6';
+  return typeof v === 'string' && v.trim().length > 0 ? v.trim() : '4.0.7';
 }
 
 function parseVersionNums(raw: string): number[] {
