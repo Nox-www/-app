@@ -19,6 +19,7 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import { audioService } from '@core/audio/AudioService';
 import { LineIcon } from '@core/components/LineIcon';
 import type { StudyList, Word, WordStudyProgress } from '@core/contracts/types';
+import { PluginKVStore } from '@core/database/PluginKVStore';
 import {
   adjustWordUnfamiliarCount,
   getOrCreateWordProgress,
@@ -33,6 +34,12 @@ import {
   upsertWordProgress,
 } from '@core/database/repositories';
 import { eventBus } from '@core/event-bus/EventBus';
+import {
+  HOME_PROGRESS_KEY,
+  HOME_PROGRESS_PLUGIN_ID,
+  mergeHomeRevealedProgressSnapshot,
+  type HomeRevealedProgressSnapshot,
+} from '@core/sync/WebDavSyncEngine';
 import { addDaysToDateKey, todayDateKey } from '@core/scheduler/EbbinghausScheduler';
 import { loadActiveReviewOffsets } from '@core/scheduler/reviewScheduleConfig';
 import { useAppStore, useAppTheme } from '@core/state/appStore';
@@ -79,9 +86,10 @@ function formatDatePill(dateKey: string): string {
   return `${Number.parseInt(parts[1], 10)}月${Number.parseInt(parts[2], 10)}日`;
 }
 
-/** 跨 Tab 切换持久化保持每个单元已揭开的单词状态（不再切回主界面后重新盖上） */
+/** 跨 Tab 切换与跨设备同步的单元已揭开状态缓存（由 plugin_kv 持久化并同步） */
 const persistedRevealedByUnitKey: Record<string, Record<string, boolean>> = {};
 const prefetchedUnitAudioKeys = new Set<string>();
+const persistedScrollOffsetByUnitKey: Record<string, number> = {};
 
 export default function MainWordListScreen() {
   const theme = useAppTheme();
@@ -118,12 +126,93 @@ export default function MainWordListScreen() {
   const [displayMode, setDisplayMode] = useState<RowDisplayMode>('mask_zh');
   const [revealedIds, setRevealedIds] = useState<Record<string, boolean>>({});
   const [checkedUnitIds, setCheckedUnitIds] = useState<Record<string, boolean>>({});
+  const checkedUnitIdsRef = useRef<Record<string, boolean>>({});
   const [unitExpandOpen, setUnitExpandOpen] = useState(false);
   const [toolExpandOpen, setToolExpandOpen] = useState(false);
   const bottomExpandOpen = unitExpandOpen || toolExpandOpen;
   const [toastText, setToastText] = useState<string | null>(null);
 
+  const flatListRef = useRef<FlatList<Word> | null>(null);
+  const scrollOffsetRef = useRef(0);
+  const unitsSignatureRef = useRef('');
+  const loadedUnitKeyRef = useRef('');
+  const persistProgressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const activeSwipeRef = useRef<{ wordId: string; close: () => void } | null>(null);
+
+  const persistHomeProgressSoon = useCallback(() => {
+    if (persistProgressTimerRef.current !== null) {
+      clearTimeout(persistProgressTimerRef.current);
+    }
+    persistProgressTimerRef.current = setTimeout(() => {
+      persistProgressTimerRef.current = null;
+      const snapshot = mergeHomeRevealedProgressSnapshot(null, {
+        revealedByUnitKey: persistedRevealedByUnitKey,
+        checkedUnitIds: checkedUnitIdsRef.current,
+        updatedAt: Date.now(),
+      });
+      void PluginKVStore.set(HOME_PROGRESS_PLUGIN_ID, HOME_PROGRESS_KEY, snapshot);
+    }, 240);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (persistProgressTimerRef.current !== null) {
+        clearTimeout(persistProgressTimerRef.current);
+      }
+    };
+  }, []);
+
+  const hydrateSyncedHomeProgress = useCallback(async (currentUnitRevealKey?: string) => {
+    const stored = await PluginKVStore.get<HomeRevealedProgressSnapshot>(
+      HOME_PROGRESS_PLUGIN_ID,
+      HOME_PROGRESS_KEY
+    );
+    if (!stored) return;
+    const merged = mergeHomeRevealedProgressSnapshot(
+      {
+        revealedByUnitKey: persistedRevealedByUnitKey,
+        checkedUnitIds: checkedUnitIdsRef.current,
+        updatedAt: 0,
+      },
+      stored
+    );
+    for (const [k, map] of Object.entries(merged.revealedByUnitKey)) {
+      persistedRevealedByUnitKey[k] = {
+        ...(persistedRevealedByUnitKey[k] ?? {}),
+        ...map,
+      };
+    }
+    checkedUnitIdsRef.current = { ...checkedUnitIdsRef.current, ...merged.checkedUnitIds };
+    setCheckedUnitIds((prev) => {
+      const next = { ...prev, ...merged.checkedUnitIds };
+      if (Object.keys(next).length === Object.keys(prev).length) {
+        let same = true;
+        for (const k of Object.keys(next)) {
+          if (next[k] !== prev[k]) {
+            same = false;
+            break;
+          }
+        }
+        if (same) return prev;
+      }
+      return next;
+    });
+    if (currentUnitRevealKey) {
+      const saved = persistedRevealedByUnitKey[currentUnitRevealKey];
+      if (saved) {
+        setRevealedIds((prev) => {
+          let changed = false;
+          for (const k of Object.keys(saved)) {
+            if (!prev[k]) {
+              changed = true;
+              break;
+            }
+          }
+          return changed ? { ...prev, ...saved } : prev;
+        });
+      }
+    }
+  }, []);
 
   const closeActiveSwipe = useCallback(() => {
     if (activeSwipeRef.current) {
@@ -255,10 +344,17 @@ export default function MainWordListScreen() {
         });
       }
 
-      setUnits(nextUnits);
-      setActiveUnitId((prev) =>
-        prev && nextUnits.some((u) => u.id === prev) ? prev : nextUnits[0]?.id ?? null
-      );
+      const nextSig =
+        `${targetDateKey}|${planRevision}|${settings.activeBookId ?? ''}|` +
+        nextUnits.map((u) => `${u.id}:${u.wordIds.join(',')}`).join('|');
+
+      if (nextSig !== unitsSignatureRef.current) {
+        unitsSignatureRef.current = nextSig;
+        setUnits(nextUnits);
+        setActiveUnitId((prev) =>
+          prev && nextUnits.some((u) => u.id === prev) ? prev : nextUnits[0]?.id ?? null
+        );
+      }
     } catch (error: unknown) {
       console.warn('[ParroHome] 加载单元失败:', error);
     } finally {
@@ -272,14 +368,38 @@ export default function MainWordListScreen() {
   );
 
   const unitRevealKey = activeUnit ? `${targetDateKey}:${activeUnit.id}` : '';
+  const activeUnitRef = useRef<DayUnit | null>(null);
+  activeUnitRef.current = activeUnit;
+  const unitRevealKeyRef = useRef<string>('');
+  unitRevealKeyRef.current = unitRevealKey;
+
+  /** 原地刷新当前单元进度与不熟度（不重置 FlatList 滚动位置，也不破坏用户手动随机排序） */
+  const refreshCurrentUnitProgressInPlace = useCallback(async () => {
+    const unit = activeUnitRef.current;
+    const revKey = unitRevealKeyRef.current;
+    await hydrateSyncedHomeProgress(revKey);
+    if (!unit || unit.wordIds.length === 0) return;
+    const progMap = await listProgressByWordIds(unit.wordIds);
+    setProgressMap(progMap);
+    // 仅剔除已在其他端/闪卡/测验中被标「熟」的词，其余词保持原顺序与数组引用
+    setWords((prev) => {
+      const next = prev.filter((w) => progMap[w.id]?.colorTag !== 'mastered_green');
+      return next.length === prev.length ? prev : next;
+    });
+  }, [hydrateSyncedHomeProgress]);
 
   const loadUnitWords = useCallback(async () => {
     if (!activeUnit || activeUnit.wordIds.length === 0) {
+      loadedUnitKeyRef.current = '';
       setWords([]);
       setProgressMap({});
       setRevealedIds({});
       return;
     }
+    const unitLoadIdentity = `${unitRevealKey}:${planRevision}:${activeUnit.wordIds.join(',')}`;
+    const isSameLoadedUnit = loadedUnitKeyRef.current === unitLoadIdentity;
+
+    await hydrateSyncedHomeProgress(unitRevealKey);
     const [loadedWords, progMap] = await Promise.all([
       getWordsByIds(activeUnit.wordIds),
       listProgressByWordIds(activeUnit.wordIds),
@@ -293,9 +413,42 @@ export default function MainWordListScreen() {
         ordered.push(w);
       }
     }
-    setWords(ordered);
+
+    if (isSameLoadedUnit) {
+      // 同单元刷新时原地保留已有排序与滚动位置
+      setWords((prev) => {
+        const prevMap = new Map(prev.map((w) => [w.id, w]));
+        const surviving = prev
+          .filter((w) => progMap[w.id]?.colorTag !== 'mastered_green')
+          .map((w) => byId.get(w.id) ?? w);
+        const existingIds = new Set(surviving.map((w) => w.id));
+        const additions = ordered.filter((w) => !existingIds.has(w.id));
+        if (additions.length === 0 && surviving.length === prev.length) {
+          let allSameRef = true;
+          for (let i = 0; i < surviving.length; i += 1) {
+            if (surviving[i] !== prevMap.get(surviving[i].id)) {
+              allSameRef = false;
+              break;
+            }
+          }
+          if (allSameRef) return prev;
+        }
+        return additions.length > 0 ? surviving.concat(additions) : surviving;
+      });
+    } else {
+      loadedUnitKeyRef.current = unitLoadIdentity;
+      setWords(ordered);
+      const savedOffset = unitRevealKey ? persistedScrollOffsetByUnitKey[unitRevealKey] ?? 0 : 0;
+      scrollOffsetRef.current = savedOffset;
+      if (savedOffset > 0) {
+        requestAnimationFrame(() => {
+          flatListRef.current?.scrollToOffset({ offset: savedOffset, animated: false });
+        });
+      }
+    }
+
     setProgressMap(progMap);
-    // 恢复该单元此前已揭开的单词状态（切去其他 Tab 再回来绝不重新盖上）
+    // 恢复该单元此前已揭开的单词状态（含云端同步合并后的结果，绝不重新盖上）
     const savedRevealed = unitRevealKey ? persistedRevealedByUnitKey[unitRevealKey] : undefined;
     setRevealedIds(savedRevealed ? { ...savedRevealed } : {});
 
@@ -308,18 +461,37 @@ export default function MainWordListScreen() {
         settings.accent
       );
     }
-  }, [activeUnit, planRevision, settings.accent, unitRevealKey]);
+  }, [activeUnit, hydrateSyncedHomeProgress, planRevision, settings.accent, unitRevealKey]);
 
   // 响应词书排版（词量/随机或原书序）、复习节奏、在学词书或日期变化，立即重装当日单元
   useEffect(() => {
     void loadDayUnits();
   }, [loadDayUnits]);
 
+  // 监听 WebDAV 同步完成或离线包导入：立即刷新首页不熟度、熟词过滤与当日揭开进度
+  useEffect(() => {
+    return eventBus.on('sync:completed', () => {
+      void loadDayUnits().then(() => refreshCurrentUnitProgressInPlace());
+    });
+  }, [loadDayUnits, refreshCurrentUnitProgressInPlace]);
+
   useFocusEffect(
     useCallback(() => {
       resetUnfamiliarSessionCooldowns();
-      void loadDayUnits();
-    }, [loadDayUnits])
+      void loadDayUnits().then(() => refreshCurrentUnitProgressInPlace());
+      // 切回背词 Tab 时防御性恢复此前滚动位置，绝不跳回第一个单词
+      const targetOffset =
+        (unitRevealKeyRef.current
+          ? persistedScrollOffsetByUnitKey[unitRevealKeyRef.current]
+          : undefined) ?? scrollOffsetRef.current;
+      if (targetOffset > 0) {
+        const raf = requestAnimationFrame(() => {
+          flatListRef.current?.scrollToOffset({ offset: targetOffset, animated: false });
+        });
+        return () => cancelAnimationFrame(raf);
+      }
+      return undefined;
+    }, [loadDayUnits, refreshCurrentUnitProgressInPlace])
   );
 
   useEffect(() => {
@@ -353,12 +525,13 @@ export default function MainWordListScreen() {
         }
         return next;
       });
+      persistHomeProgressSoon();
       const target = words.find((w) => w.id === wordId);
       if (target) {
         void audioService.speakWord(target.spelling, settings.accent, 1.0);
       }
     },
-    [closeActiveSwipe, settings.accent, unitRevealKey, words]
+    [closeActiveSwipe, persistHomeProgressSoon, settings.accent, unitRevealKey, words]
   );
 
   /** 点击单词本体（或遮挡状态下点非遮罩区）：仅播放发音，不揭开遮罩、不增加不熟悉度 */
@@ -456,7 +629,12 @@ export default function MainWordListScreen() {
     }
 
     hapticSuccess();
-    setCheckedUnitIds((prev) => ({ ...prev, [activeUnit.id]: true }));
+    setCheckedUnitIds((prev) => {
+      const next = { ...prev, [activeUnit.id]: true };
+      checkedUnitIdsRef.current = next;
+      return next;
+    });
+    persistHomeProgressSoon();
 
     if (activeUnit.list && typeof activeUnit.reviewStageIndex === 'number') {
       await markReviewStageCompleted(activeUnit.list.id, activeUnit.reviewStageIndex);
@@ -741,10 +919,19 @@ export default function MainWordListScreen() {
         </View>
       ) : (
         <FlatList<Word>
+          ref={flatListRef}
           data={words}
           keyExtractor={(item) => item.id}
           contentContainerStyle={styles.listContent}
           showsVerticalScrollIndicator={false}
+          scrollEventThrottle={16}
+          onScroll={(e) => {
+            const y = Math.max(0, e.nativeEvent.contentOffset.y);
+            scrollOffsetRef.current = y;
+            if (unitRevealKeyRef.current) {
+              persistedScrollOffsetByUnitKey[unitRevealKeyRef.current] = y;
+            }
+          }}
           onScrollBeginDrag={() => {
             closeActiveSwipe();
             portal.closeAllExpands();

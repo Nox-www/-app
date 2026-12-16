@@ -15,6 +15,7 @@
 
 import { Platform } from 'react-native';
 import { createAudioPlayer, type AudioPlayer } from 'expo-audio';
+import { File } from 'expo-file-system';
 import * as Speech from 'expo-speech';
 
 import { audioService } from '@core/audio/AudioService';
@@ -803,21 +804,31 @@ export class MiraaStudioEngine {
   }
 
   /**
-   * 为整篇文章一次性生成并永久保存本地音轨，同时用真实音频波形/ASR 完成每句词级时间戳校准。
-   * 返回校准后的 cues（由调用方持久化到 SQLite，之后每次打开瞬时本地播放、不再重复生成）。
+   * 为整篇文章一次性生成并永久保存本地音轨，同时完成每句词级时间戳校准。
+   * 支持单句失败容错与续传，返回校准后的 cues 与统计结果。
    */
   public async prepareAndAlignAllCues(
-    onProgress?: (current: number, total: number) => void
-  ): Promise<SubtitleCue[] | null> {
+    onProgress?: (info: { done: number; total: number; failed: number; message: string }) => void
+  ): Promise<{ cues: SubtitleCue[]; done: number; failed: number; lastError: string | null } | null> {
     const ep = this.episode;
     if (ep === null || ep.cues.length === 0) return null;
-    if (!isRemoteTtsReady(this.prefs.ai)) {
-      throw new Error('请先在「设置 → 统一 AI 接口中心」开启云端 TTS 并填写 API Key。');
+    if (!this.prefs.ai.baseUrl.trim() || !this.prefs.ai.apiKey.trim()) {
+      throw new Error('请先在「设置 → 统一 AI 接口中心」填写 API 地址与 API Key。');
     }
+    const total = ep.cues.length;
     const nextCues: SubtitleCue[] = [];
-    for (let i = 0; i < ep.cues.length; i += 1) {
+    let done = 0;
+    let failed = 0;
+    let lastError: string | null = null;
+
+    for (let i = 0; i < total; i += 1) {
       const cue = ep.cues[i];
-      onProgress?.(i + 1, ep.cues.length);
+      onProgress?.({
+        done,
+        total,
+        failed,
+        message: `正在生成本地音轨 ${i + 1} / ${total} 句…`,
+      });
       const key = this.ttsCacheKey(cue.enText);
       const spans = tokenizeWithSpans(cue.enText);
 
@@ -830,19 +841,29 @@ export class MiraaStudioEngine {
         cue.wordTokens.some((t) => typeof t.endMs === 'number' && t.endMs > (t.startMs ?? 0));
 
       if (!alreadyAligned) {
-        let buf: ArrayBuffer | null = null;
-        if (persisted === null) {
-          buf = await synthesizeSentenceAudioBuffer(cue.enText, this.prefs.ai);
-          persisted = await persistAudioBuffer(key, buf);
-        } else if (Platform.OS === 'web') {
-          try {
-            const resp = await fetch(persisted);
-            buf = await resp.arrayBuffer();
-          } catch {
-            buf = null;
+        try {
+          let buf: ArrayBuffer | null = null;
+          if (persisted === null) {
+            buf = await synthesizeSentenceAudioBuffer(cue.enText, this.prefs.ai);
+            persisted = await persistAudioBuffer(key, buf);
+          } else if (Platform.OS === 'web') {
+            try {
+              const resp = await fetch(persisted);
+              buf = await resp.arrayBuffer();
+            } catch {
+              buf = null;
+            }
+          } else {
+            try {
+              const f = new File(persisted);
+              if (f.exists) {
+                const u8 = await f.bytes();
+                buf = u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength) as ArrayBuffer;
+              }
+            } catch {
+              buf = null;
+            }
           }
-        }
-        if (buf !== null) {
           const calibrated = await calibrateWordTimingsForBuffer(buf, spans, this.prefs.ai);
           if (calibrated && calibrated.wordTokens.length === spans.length) {
             calibratedTokens = calibrated.wordTokens;
@@ -854,15 +875,23 @@ export class MiraaStudioEngine {
               }))
             );
           }
+          done += 1;
+        } catch (err: unknown) {
+          failed += 1;
+          lastError = err instanceof Error ? err.message : String(err);
+          console.warn(`[ext-miraa-studio] 第 ${i + 1} 句本地音轨生成失败：`, lastError);
         }
-      } else if (Array.isArray(cue.wordTokens)) {
-        this.calibratedTimelines.set(
-          key,
-          cue.wordTokens.map((t) => ({
-            startMs: t.startMs ?? 0,
-            endMs: t.endMs ?? 0,
-          }))
-        );
+      } else {
+        if (Array.isArray(cue.wordTokens)) {
+          this.calibratedTimelines.set(
+            key,
+            cue.wordTokens.map((t) => ({
+              startMs: t.startMs ?? 0,
+              endMs: t.endMs ?? 0,
+            }))
+          );
+        }
+        done += 1;
       }
 
       nextCues.push({
@@ -870,7 +899,22 @@ export class MiraaStudioEngine {
         wordTokens: calibratedTokens,
       });
     }
-    return nextCues;
+
+    onProgress?.({
+      done,
+      total,
+      failed,
+      message:
+        failed === 0
+          ? '本地音轨已全部生成并校准完成。'
+          : `已完成 ${done} / ${total} 句，${failed} 句失败：${lastError ?? '请检查网络或 TTS 模型'}`,
+    });
+
+    if (done === 0 && failed > 0) {
+      throw new Error(lastError ?? '本地音轨生成失败，请检查 AI 接口与 TTS 模型配置');
+    }
+
+    return { cues: nextCues, done, failed, lastError };
   }
 
   /** 基于音节数 + 标点停顿构建高精度词级时间轴，并扣除 MP3 首尾静音 */

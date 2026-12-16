@@ -6,6 +6,7 @@ export interface AppEvents {
   'word:addedToExtraTomorrow': { wordId: string; targetDate: string; source: string };
   'list:completed': { listId: string; date: string };
   'session:finished': { studiedCount: number; date: string }; // 触发自动更新外部 SKILL.md 与 WebDAV 同步！
+  'sync:completed': { applied: number; at: number }; // 远端同步/导入完成后通知首页与精听刷新本地视图
 }
 
 /**

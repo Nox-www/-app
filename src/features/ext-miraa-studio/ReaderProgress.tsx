@@ -24,7 +24,7 @@ export function ReaderProgress({
   const theme = useAppTheme();
   const insets = useSafeAreaInsets();
   const [open, setOpen] = useState(false);
-  const { episode, preparingTrack, subtitleProgress } = studio;
+  const { episode, preparingTrack, subtitleProgress, trackProgress } = studio;
   const canGenerate = useMemo(
     () => episode?.cues.every(cue => cue.id.startsWith('vad_')), [episode?.cues]
   );
@@ -34,24 +34,40 @@ export function ReaderProgress({
   if (!episode) return null;
   const media = !!episode.localUriOrUrl;
   const cues = episode.cues;
-  if (media ? !canGenerate : !cues.length || !studio.prefs.ai.remoteTtsEnabled) return null;
+  const hasAiForTts =
+    studio.prefs.ai.remoteTtsEnabled ||
+    (studio.prefs.ai.baseUrl.trim().length > 0 && studio.prefs.ai.apiKey.trim().length > 0);
+  if (media ? !canGenerate : !cues.length || !hasAiForTts) return null;
 
-  const progress = media ? subtitleProgress : null;
+  const progress = media ? subtitleProgress : trackProgress;
   const track = media ? null : preparingTrack?.match(/(\d+)\s*\/\s*(\d+)/);
   const done = progress?.done ?? Number(track?.[1] || 0);
   const total = progress?.total ?? Number(track?.[2] || 0);
   const failed = progress?.failed ?? 0;
-  const active = media ? !!progress?.active : !!preparingTrack;
+  const active = media ? !!progress?.active : Boolean(preparingTrack || trackProgress?.active);
   const ratio = total > 0 ? Math.max(0, Math.min(1, done / total)) : 0;
-  const needsRetry = failed > 0 || (media && !active && total > 0 && (done < total || missingZh > 0));
-  const finished = !active && (media ? total > 0 && done >= total && !needsRetry : aligned);
+  const needsRetry =
+    failed > 0 ||
+    (media
+      ? !active && total > 0 && (done < total || missingZh > 0)
+      : !active && total > 0 && done < total);
+  const finished = !active && (media ? total > 0 && done >= total && !needsRetry : aligned && !needsRetry);
   const color = needsRetry ? theme.warning : finished ? theme.success : theme.accent;
   const title = media ? 'AI 双语字幕' : '本地音轨';
   const message = media
     ? progress?.message || (cues.length ? '可检查并补齐缺少的字幕。' : '从音视频中识别语音，生成双语字幕。')
-    : preparingTrack || (aligned ? '本地音轨已缓存，词级时间已对齐。' : '生成本地音轨，并校准逐词播放时间。');
-  const action = !media ? '生成并校准音轨' : !cues.length ? '生成双语字幕'
-    : failed ? '重试未完成片段' : missingZh ? '补齐字幕和翻译' : '检查并补齐字幕';
+    : progress?.message || preparingTrack || (aligned ? '本地音轨已缓存，词级时间已对齐。' : '生成本地音轨，并校准逐词播放时间。');
+  const action = !media
+    ? failed > 0
+      ? '重试生成音轨'
+      : '生成并校准音轨'
+    : !cues.length
+      ? '生成双语字幕'
+      : failed
+        ? '重试未完成片段'
+        : missingZh
+          ? '补齐字幕和翻译'
+          : '检查并补齐字幕';
 
   return (
     <>
@@ -103,7 +119,7 @@ export function ReaderProgress({
                 已保存 {cues.length} 句 · 已翻译 {cues.length - missingZh} 句
               </Text>
             )}
-            {!active && (media || !aligned) && (
+            {!active && (media || !aligned || needsRetry) && (
               <Button
                 size="sm" label={action} disabled={translating || (media && studio.generatingSubtitles !== null)}
                 onPress={() => {

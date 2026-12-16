@@ -370,14 +370,13 @@ export default function StudySessionScreen() {
     [cardMode]
   );
 
-  // 洗牌按钮：卡片顺时针 360° 旋转一圈，翻转后直接展示洗牌后第 1 个单词的中文
+  // 洗牌按钮：卡片顺时针旋转一圈，保持当前「中文 / 英文」方向不变（英文在上仍保持英文在上）
   const handleReshuffle = useCallback(() => {
     if (deckItems.length === 0) return;
     hapticSelection();
     setDeckItems((prev) => fisherYatesShuffle(prev));
     setFeedbackById({});
     setFinished(false);
-    setCardMode('zh');
     setShuffleSeq((n) => n + 1);
     showToast('已重新洗牌');
   }, [deckItems.length, showToast]);
@@ -387,7 +386,6 @@ export default function StudySessionScreen() {
     setDeckItems((prev) => fisherYatesShuffle(prev));
     setFeedbackById({});
     setFinished(false);
-    setCardMode('zh');
     setDeckKey((k) => k + 1);
   }, []);
 

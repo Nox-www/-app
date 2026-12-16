@@ -155,7 +155,7 @@ export function ZhToEnFlashcardView({
     };
   }, []);
 
-  // 响应「洗牌」：顺时针 360° 旋转一圈，并在旋转背面瞬间换入洗牌后第一个单词，最终稳定落于中文面
+  // 响应「洗牌」：顺时针 360° 旋转一圈，并在旋转背面瞬间换入洗牌后第一个单词，严格保持当前所选「中文 / 英文」正面方向
   useEffect(() => {
     if (shuffleSeq === prevShuffleSeqRef.current) return;
     prevShuffleSeqRef.current = shuffleSeq;
@@ -165,12 +165,14 @@ export function ZhToEnFlashcardView({
     advancingRef.current = false;
 
     const currentlyZh = isZhFacingAngle(angleRef.current);
-    // 顺时针旋转：若当前为中文面，转整圈 +360°；若当前在英文面，顺时针 +540° 落回中文面
-    const delta = currentlyZh ? 360 : 540;
-    const duration = currentlyZh ? SHUFFLE_SPIN_MS : SHUFFLE_SPIN_MS + 100;
+    const wantZh = cardMode === 'zh';
+    // 若当前已在所选正面方向（英文模式朝英文 / 中文模式朝中文）-> 顺时针转整圈 +360°；
+    // 若当前卡片被翻到了背面 -> 顺时针 +540° 落回当前所选正面方向
+    const delta = currentlyZh === wantZh ? 360 : 540;
+    const duration = delta === 360 ? SHUFFLE_SPIN_MS : SHUFFLE_SPIN_MS + 100;
     const target = angleRef.current + delta;
     angleRef.current = target;
-    setVisibleSide('zh');
+    setVisibleSide(cardMode);
 
     angle.value = withTiming(target, {
       duration,
@@ -179,10 +181,14 @@ export function ZhToEnFlashcardView({
 
     // 卡片转至背对用户时悄然换入洗牌后的新词表第 1 词
     swapTimerRef.current = setTimeout(() => {
-      setDisplayItems(itemsRef.current);
+      const nextList = itemsRef.current;
+      setDisplayItems(nextList);
       setIndex(0);
+      if (cardMode === 'en' && autoSpeakOnFlip && nextList[0]) {
+        onSpeak(nextList[0].word);
+      }
     }, Math.round(duration * 0.42));
-  }, [shuffleSeq, angle]);
+  }, [shuffleSeq, angle, cardMode, autoSpeakOnFlip, onSpeak]);
 
   // 响应「中文 ↔ 英文」模式切换：始终顺时针 +180° 旋转切到目标语言面
   useEffect(() => {

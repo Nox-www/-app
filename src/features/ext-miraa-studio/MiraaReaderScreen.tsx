@@ -31,12 +31,14 @@ import { VideoView } from 'expo-video';
 import { LineIcon } from '@core/components/LineIcon';
 import type { SubtitleCue, WordTimingToken } from '@core/contracts/types';
 import { listAllWordProgress, wordIdForSpelling } from '@core/database/repositories';
+import { eventBus } from '@core/event-bus/EventBus';
 import { useAppTheme } from '@core/state/appStore';
 import { useUserContentStore } from '@core/state/userContentStore';
 import { floatingShadow, radius } from '@core/theme/theme';
 import {
   Button,
   CapsuleExpand,
+  ToastBanner,
   hapticImpactMedium,
   hapticSelection,
   hapticSuccess,
@@ -257,7 +259,7 @@ export function MiraaReaderScreen({ studio, onAttachText }: MiraaReaderScreenPro
   const [actionCueId, setActionCueId] = useState<string | null>(null);
   const [aiNotes, setAiNotes] = useState<Record<string, string>>({});
   const [explainingCueId, setExplainingCueId] = useState<string | null>(null);
-  const [notebookWordIds, setNotebookWordIds] = useState<Set<string>>(() => new Set());
+  const [unfamiliarWordIds, setUnfamiliarWordIds] = useState<Set<string>>(() => new Set());
   const [videoCollapsed, setVideoCollapsed] = useState(false);
 
   const scrollRef = useRef<ScrollViewInstance | null>(null);
@@ -312,25 +314,39 @@ export function MiraaReaderScreen({ studio, onAttachText }: MiraaReaderScreenPro
     []
   );
 
-  // 加载今日待背/生词表，以 lemon 底标出
-  useEffect(() => {
+  // 仅加载用户明确标记过「不熟悉度 > 0」的未标熟单词，在精听中用淡黄底高亮
+  const reloadUnfamiliarHighlights = useCallback(() => {
     void listAllWordProgress()
       .then((rows) => {
         const ids = new Set<string>();
         for (const r of rows) {
-          if (
-            r.inVocabNotebook ||
-            r.colorTag === 'fuzzy_yellow' ||
-            r.colorTag === 'unfamiliar_red' ||
-            (r.unfamiliarCount ?? 0) > 0
-          ) {
+          if (r.colorTag !== 'mastered_green' && (r.unfamiliarCount ?? 0) > 0) {
             ids.add(r.wordId);
           }
         }
-        setNotebookWordIds(ids);
+        setUnfamiliarWordIds(ids);
       })
       .catch(() => undefined);
-  }, [episode?.id]);
+  }, []);
+
+  useEffect(() => {
+    reloadUnfamiliarHighlights();
+  }, [episode?.id, reloadUnfamiliarHighlights]);
+
+  useFocusEffect(
+    useCallback(() => {
+      reloadUnfamiliarHighlights();
+    }, [reloadUnfamiliarHighlights])
+  );
+
+  useEffect(() => {
+    const unsubReviewed = eventBus.on('word:reviewed', () => reloadUnfamiliarHighlights());
+    const unsubSynced = eventBus.on('sync:completed', () => reloadUnfamiliarHighlights());
+    return () => {
+      unsubReviewed();
+      unsubSynced();
+    };
+  }, [reloadUnfamiliarHighlights]);
 
   // 自动滚屏到当前句
   useEffect(() => {
@@ -827,11 +843,9 @@ export function MiraaReaderScreen({ studio, onAttachText }: MiraaReaderScreenPro
                         {tokens.map((token, tokenIndex) => {
                           const norm = token.normalizedWord;
                           const isActWord = isActiveCue && activeTokenIndex === tokenIndex;
+                          // 仅对用户标记过「不熟悉度 > 0」的单词做高亮
                           const isKeyWord =
-                            (norm !== undefined &&
-                              (KEY_ACADEMIC_WORDS.has(norm) ||
-                                notebookWordIds.has(wordIdForSpelling(norm)))) ||
-                            (token.text.includes('[') && token.text.length >= 6);
+                            norm !== undefined && unfamiliarWordIds.has(wordIdForSpelling(norm));
                           const rubyParts = parseRubyParts(token.text);
 
                           let bg = 'transparent';
@@ -1148,6 +1162,7 @@ export function MiraaReaderScreen({ studio, onAttachText }: MiraaReaderScreenPro
           />
         </View>
       )}
+      <ToastBanner message={studio.toast} />
     </SafeAreaView>
   );
 }

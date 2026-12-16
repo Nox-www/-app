@@ -317,30 +317,84 @@ async function tryWhisperWordAlignment(
   }
 }
 
+const MPEG1_L3_BITRATES = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0];
+const MPEG2_L3_BITRATES = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0];
+
+/**
+ * 跨平台解析 MP3 帧头估算真实时长（毫秒），供 Android/iOS 原生端无 Web AudioContext 时精确对齐词级时间戳。
+ */
+function estimateMp3DurationMs(buffer: ArrayBuffer | null, spanCount: number): number {
+  const fallbackMs = Math.max(800, Math.min(60000, spanCount * 420));
+  if (!buffer || buffer.byteLength < 256) return fallbackMs;
+
+  const bytes = new Uint8Array(buffer);
+  let offset = 0;
+  // 跳过 ID3v2 标签头
+  if (bytes.length > 10 && bytes[0] === 0x49 && bytes[1] === 0x44 && bytes[2] === 0x33) {
+    const tagSize =
+      ((bytes[6] & 0x7f) << 21) |
+      ((bytes[7] & 0x7f) << 14) |
+      ((bytes[8] & 0x7f) << 7) |
+      (bytes[9] & 0x7f);
+    offset = Math.min(bytes.length, 10 + tagSize);
+  }
+
+  const audioBytes = Math.max(128, bytes.length - offset);
+  // 扫描首个合法 MP3 帧同步头（11 位全 1：0xFF 0xE0）
+  const scanLimit = Math.min(bytes.length - 4, offset + 4096);
+  for (let i = offset; i < scanLimit; i += 1) {
+    if (bytes[i] === 0xff && (bytes[i + 1] & 0xe0) === 0xe0) {
+      const versionBits = (bytes[i + 1] >> 3) & 0x03;
+      const layerBits = (bytes[i + 1] >> 1) & 0x03;
+      const bitrateIdx = (bytes[i + 2] >> 4) & 0x0f;
+      if (versionBits !== 1 && layerBits === 1 && bitrateIdx > 0 && bitrateIdx < 15) {
+        const kbps =
+          versionBits === 3 ? MPEG1_L3_BITRATES[bitrateIdx] : MPEG2_L3_BITRATES[bitrateIdx];
+        if (kbps > 0) {
+          const ms = Math.round((audioBytes * 8) / kbps);
+          if (ms >= 350 && ms <= 180000) return ms;
+        }
+      }
+    }
+  }
+
+  // 兜底：多数云端 TTS MP3 为 64~128 kbps
+  const roughMs = Math.round((audioBytes * 8) / 96);
+  return Math.max(500, Math.min(120000, roughMs > 400 ? roughMs : fallbackMs));
+}
+
 /**
  * 综合校准一句音频的真实词级时间戳：
  *   1. 若配置支持 Whisper 词级时间戳，直接采用毫秒级 ASR 对齐
- *   2. 否则解码真实 MP3 PCM 波形，精准剥离真实首尾静音与句内停顿，按音节映射到真实发声区间
- *   3. 原生端无 Web AudioContext 时按精确播放时长做音节加权兜底
+ *   2. Web 端解码真实 MP3 PCM 波形，精准剥离真实首尾静音与句内停顿
+ *   3. Android/iOS 原生端通过 MP3 帧头解析真实音频时长 + 音节加权映射，确保 100% 产出有效词级时间轴
  */
 export async function calibrateWordTimingsForBuffer(
-  buffer: ArrayBuffer,
+  buffer: ArrayBuffer | null,
   spans: readonly TokenSpan[],
   cfg: AiApiConfig
 ): Promise<{ durationMs: number; wordTokens: WordTimingToken[] } | null> {
   if (spans.length === 0) return null;
 
   const isClear = cfg.ttsStyle === 'clear_no_liaison';
-  const whisperTokens = await tryWhisperWordAlignment(buffer, spans, cfg);
-  if (whisperTokens && whisperTokens.length === spans.length) {
-    const durationMs = whisperTokens[whisperTokens.length - 1].endMs ?? 0;
-    return { durationMs, wordTokens: whisperTokens };
+  if (buffer !== null) {
+    const whisperTokens = await tryWhisperWordAlignment(buffer, spans, cfg);
+    if (whisperTokens && whisperTokens.length === spans.length) {
+      const durationMs = whisperTokens[whisperTokens.length - 1].endMs ?? 0;
+      return { durationMs, wordTokens: whisperTokens };
+    }
   }
 
-  const wave = await decodeWaveformSpeechBounds(buffer);
-  if (!wave || wave.durationMs <= 0) return null;
+  const wave = buffer !== null ? await decodeWaveformSpeechBounds(buffer) : null;
+  const durationMs =
+    wave && wave.durationMs > 0 ? wave.durationMs : estimateMp3DurationMs(buffer, spans.length);
+  const leadMs = Math.min(110, Math.round(durationMs * 0.04));
+  const tailMs = Math.min(180, Math.round(durationMs * 0.06));
+  const islands =
+    wave && wave.islands.length > 0
+      ? wave.islands
+      : [{ startMs: leadMs, endMs: Math.max(leadMs + 120, durationMs - tailMs) }];
 
-  const { durationMs, islands } = wave;
   const totalSpeechMs = Math.max(
     120,
     islands.reduce((acc, seg) => acc + Math.max(20, seg.endMs - seg.startMs), 0)

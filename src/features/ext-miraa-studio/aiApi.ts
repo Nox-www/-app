@@ -14,7 +14,7 @@ import { File } from 'expo-file-system';
 import { DEFAULT_AI_CONFIG, type AiApiConfig } from './types';
 
 const OCR_TIMEOUT_MS = 90000;
-const TTS_TIMEOUT_MS = 12000;
+const TTS_TIMEOUT_MS = 25000;
 
 // ==========================================================
 // 0. 配置清洗
@@ -226,6 +226,17 @@ const SILICONFLOW_PUBLIC_TTS_FALLBACKS = [
   'fishaudio/fish-speech-1.5',
 ] as const;
 
+const SILICONFLOW_PRESET_VOICES = new Set([
+  'alex',
+  'anna',
+  'bella',
+  'benjamin',
+  'charles',
+  'claire',
+  'david',
+  'diana',
+]);
+
 /** 记录当前会话已验证可用的硅基流动模型，避免同一篇文章每句重复试错 */
 let resolvedSiliconFlowTtsModel: string | null = null;
 
@@ -236,17 +247,25 @@ function extractVoiceSuffix(voice: string): string {
   return idx >= 0 ? trimmed.slice(idx + 1) || 'alex' : trimmed;
 }
 
+function resolveSiliconFlowVoice(model: string, rawVoice: string): string {
+  const trimmed = rawVoice.trim();
+  // 保留用户自定义上传音色 URI（speech:...）
+  if (trimmed.startsWith('speech:')) return trimmed;
+  const suffix = extractVoiceSuffix(trimmed).toLowerCase();
+  const safeSuffix = SILICONFLOW_PRESET_VOICES.has(suffix) ? suffix : 'alex';
+  return `${model}:${safeSuffix}`;
+}
+
 /** 合成一句英文并返回原始 MP3 二进制（Web 端可直接转 Blob URL，零本地文件依赖） */
 export async function synthesizeSentenceAudioBuffer(
   text: string,
   cfg: AiApiConfig
 ): Promise<ArrayBuffer> {
-  if (!isRemoteTtsReady(cfg)) {
-    throw new Error('[TTS] 远程 TTS 未配置或未启用');
+  if (!cfg.baseUrl.trim() || !cfg.apiKey.trim()) {
+    throw new Error('[TTS] 尚未配置 AI 接口地址或 API Key，请先在设置中填写');
   }
   const shapedInput = shapeTextForTtsStyle(text, cfg.ttsStyle);
   const isSiliconFlow = /siliconflow/i.test(cfg.baseUrl);
-  const voiceSuffix = extractVoiceSuffix(cfg.ttsVoice);
 
   const candidates: Array<{ model: string; voice: string }> = [];
   const pushCandidate = (model: string, voice: string) => {
@@ -255,61 +274,72 @@ export async function synthesizeSentenceAudioBuffer(
   };
 
   if (isSiliconFlow) {
-    // 跳过已知私有不可用的 IndexTeam/IndexTTS-2，优先尝试用户配置或已验证可用的公开模型
-    if (cfg.ttsModel && cfg.ttsModel !== 'IndexTeam/IndexTTS-2') {
-      const normalizedVoice = cfg.ttsVoice.includes(':')
-        ? `${cfg.ttsModel}:${voiceSuffix}`
-        : `${cfg.ttsModel}:${voiceSuffix}`;
-      pushCandidate(cfg.ttsModel, normalizedVoice);
+    // 跳过已知私有/非硅基流动的默认模型名，优先尝试用户配置或已验证可用的公开模型
+    if (
+      cfg.ttsModel &&
+      cfg.ttsModel !== 'IndexTeam/IndexTTS-2' &&
+      cfg.ttsModel !== 'gpt-4o-mini-tts' &&
+      cfg.ttsModel !== 'tts-1'
+    ) {
+      pushCandidate(cfg.ttsModel, resolveSiliconFlowVoice(cfg.ttsModel, cfg.ttsVoice));
     }
     if (resolvedSiliconFlowTtsModel) {
       pushCandidate(
         resolvedSiliconFlowTtsModel,
-        `${resolvedSiliconFlowTtsModel}:${voiceSuffix}`
+        resolveSiliconFlowVoice(resolvedSiliconFlowTtsModel, cfg.ttsVoice)
       );
     }
     for (const fallbackModel of SILICONFLOW_PUBLIC_TTS_FALLBACKS) {
-      pushCandidate(fallbackModel, `${fallbackModel}:${voiceSuffix}`);
+      pushCandidate(fallbackModel, resolveSiliconFlowVoice(fallbackModel, cfg.ttsVoice));
     }
   } else {
-    pushCandidate(cfg.ttsModel, cfg.ttsVoice);
+    pushCandidate(cfg.ttsModel || 'gpt-4o-mini-tts', cfg.ttsVoice || 'alloy');
   }
 
   let lastError: unknown = null;
   for (const candidate of candidates) {
-    try {
-      const body: Record<string, unknown> = {
-        model: candidate.model,
-        voice: candidate.voice,
-        input: shapedInput,
-        response_format: 'mp3',
-      };
-      const response = await postWithTimeout(
-        joinUrl(cfg.baseUrl, '/audio/speech'),
-        cfg.apiKey,
-        body,
-        TTS_TIMEOUT_MS,
-        'TTS'
-      );
-      const buffer = await response.arrayBuffer();
-      if (buffer.byteLength < 128) {
-        throw new Error('[TTS] 返回音频为空，请检查 TTS 模型与音色配置');
-      }
-      if (isSiliconFlow) {
-        resolvedSiliconFlowTtsModel = candidate.model;
-      }
-      return buffer;
-    } catch (err: unknown) {
-      lastError = err;
-      const msg = err instanceof Error ? err.message : String(err);
-      const isRetryableError =
-        /400|403|404|429|500|502|503|504|30004|超时|private|not exist|does not exist|unsupported|invalid/i.test(
-          msg
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        const body: Record<string, unknown> = {
+          model: candidate.model,
+          voice: candidate.voice,
+          input: shapedInput,
+          response_format: 'mp3',
+        };
+        const response = await postWithTimeout(
+          joinUrl(cfg.baseUrl, '/audio/speech'),
+          cfg.apiKey,
+          body,
+          TTS_TIMEOUT_MS,
+          'TTS'
         );
-      if (!isSiliconFlow || !isRetryableError) {
-        throw err;
+        const buffer = await response.arrayBuffer();
+        if (buffer.byteLength < 128) {
+          throw new Error('[TTS] 返回音频为空，请检查 TTS 模型与音色配置');
+        }
+        if (isSiliconFlow) {
+          resolvedSiliconFlowTtsModel = candidate.model;
+        }
+        return buffer;
+      } catch (err: unknown) {
+        lastError = err;
+        const msg = err instanceof Error ? err.message : String(err);
+        // 限流或临时服务抖动：短暂退避后同模型重试一次
+        const isTransient = /429|500|502|503|504|超时|network|fetch/i.test(msg);
+        if (isTransient && attempt === 0) {
+          await new Promise((r) => setTimeout(r, 1200));
+          continue;
+        }
+        const isRetryableModel =
+          /400|403|404|429|500|502|503|504|30004|超时|private|not exist|does not exist|unsupported|invalid/i.test(
+            msg
+          );
+        if (!isSiliconFlow || !isRetryableModel) {
+          throw err;
+        }
+        console.warn('[TTS] 模型不可用或响应超时，自动回退下一个公开模型：', candidate.model, msg);
+        break;
       }
-      console.warn('[TTS] 模型不可用或响应超时，自动回退下一个公开模型：', candidate.model, msg);
     }
   }
 

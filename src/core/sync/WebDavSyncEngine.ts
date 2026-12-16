@@ -39,7 +39,14 @@ import * as DocumentPicker from 'expo-document-picker';
 import { File, Paths } from 'expo-file-system';
 import * as Sharing from 'expo-sharing';
 import type { SQLiteDatabase } from 'expo-sqlite';
-import { STUDIO_PLUGIN, mergedStudioEpisode, refreshStudioIndex, syncStudioMedia, type MediaRemote } from './studioMedia';
+import {
+  STUDIO_PLUGIN,
+  mergedStudioEpisode,
+  refreshStudioIndex,
+  syncStudioMedia,
+  type MediaRemote,
+  type SyncedMediaLedger,
+} from './studioMedia';
 
 import type {
   BookCategory,
@@ -94,6 +101,79 @@ export const DEFAULT_REMOTE_DIR = 'TanMiraaSync';
 /** 本地配置 / 游标在 plugin_kv 中的 key */
 const CONFIG_KEY = 'webdav_config';
 const STATE_KEY = 'sync_state';
+const UNFAMILIAR_BACKFILL_KEY = 'unfamiliar_oplog_backfill_v1';
+const SYNCED_MEDIA_LEDGER_KEY = 'synced_studio_media_v1';
+
+/** 首页已揭开单词与单元打卡进度的跨设备同步命名空间（不以 __ 开头，允许跨端同步并集） */
+export const HOME_PROGRESS_PLUGIN_ID = 'core-study';
+export const HOME_PROGRESS_KEY = 'home_revealed_progress_v1';
+
+export interface HomeRevealedProgressSnapshot {
+  revealedByUnitKey: Record<string, Record<string, boolean>>;
+  checkedUnitIds: Record<string, boolean>;
+  updatedAt: number;
+}
+
+const MAX_SYNCED_HOME_UNIT_KEYS = 45;
+
+/** 双端并集合并首页已揭开单词进度，避免手机与平板互相覆盖当日已学进度 */
+export function mergeHomeRevealedProgressSnapshot(
+  localRaw: unknown,
+  incomingRaw: unknown
+): HomeRevealedProgressSnapshot {
+  const readSnapshot = (raw: unknown): HomeRevealedProgressSnapshot => {
+    const rec = asRecord(raw);
+    const revealedByUnitKey: Record<string, Record<string, boolean>> = {};
+    const rawRev = rec ? asRecord(rec.revealedByUnitKey) : null;
+    if (rawRev) {
+      for (const [unitKey, unitVal] of Object.entries(rawRev)) {
+        const map = asRecord(unitVal);
+        if (!map) continue;
+        const clean: Record<string, boolean> = {};
+        for (const [wid, flag] of Object.entries(map)) {
+          if (flag === true && wid.length > 0) clean[wid] = true;
+        }
+        if (Object.keys(clean).length > 0) revealedByUnitKey[unitKey] = clean;
+      }
+    }
+    const checkedUnitIds: Record<string, boolean> = {};
+    const rawChecked = rec ? asRecord(rec.checkedUnitIds) : null;
+    if (rawChecked) {
+      for (const [uid, flag] of Object.entries(rawChecked)) {
+        if (flag === true && uid.length > 0) checkedUnitIds[uid] = true;
+      }
+    }
+    const updatedAt = rec ? Math.trunc(readNumber(rec, 'updatedAt', 0)) : 0;
+    return { revealedByUnitKey, checkedUnitIds, updatedAt };
+  };
+
+  const a = readSnapshot(localRaw);
+  const b = readSnapshot(incomingRaw);
+  const mergedUnitKeys = new Set<string>([
+    ...Object.keys(a.revealedByUnitKey),
+    ...Object.keys(b.revealedByUnitKey),
+  ]);
+  const sortedKeys = Array.from(mergedUnitKeys)
+    .sort((x, y) => y.localeCompare(x))
+    .slice(0, MAX_SYNCED_HOME_UNIT_KEYS);
+
+  const revealedByUnitKey: Record<string, Record<string, boolean>> = {};
+  for (const unitKey of sortedKeys) {
+    revealedByUnitKey[unitKey] = {
+      ...(a.revealedByUnitKey[unitKey] ?? {}),
+      ...(b.revealedByUnitKey[unitKey] ?? {}),
+    };
+  }
+  const checkedUnitIds: Record<string, boolean> = {
+    ...a.checkedUnitIds,
+    ...b.checkedUnitIds,
+  };
+  return {
+    revealedByUnitKey,
+    checkedUnitIds,
+    updatedAt: Math.max(a.updatedAt, b.updatedAt),
+  };
+}
 
 /** 增量包命名：oplog_<deviceId>_<YYYYMMDD_HHmmss>.json */
 const FILE_PREFIX = 'oplog_';
@@ -1040,8 +1120,8 @@ const SQL_UPSERT_STUDY_LIST = [
 
 const SQL_UPSERT_PROGRESS = [
   'INSERT INTO word_progress (word_id, color_tag, in_vocab_notebook, ebbinghaus_stage, next_review_date,',
-  '  total_review_count, wrong_count, spelling_wrong_count, last_studied_at, last_practice_mode, device_id, updated_at)',
-  'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+  '  total_review_count, wrong_count, spelling_wrong_count, unfamiliar_count, last_studied_at, last_practice_mode, device_id, updated_at)',
+  'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
   'ON CONFLICT(word_id) DO UPDATE SET',
   '  color_tag = excluded.color_tag,',
   '  in_vocab_notebook = excluded.in_vocab_notebook,',
@@ -1050,6 +1130,7 @@ const SQL_UPSERT_PROGRESS = [
   '  total_review_count = excluded.total_review_count,',
   '  wrong_count = excluded.wrong_count,',
   '  spelling_wrong_count = excluded.spelling_wrong_count,',
+  '  unfamiliar_count = excluded.unfamiliar_count,',
   '  last_studied_at = excluded.last_studied_at,',
   '  last_practice_mode = excluded.last_practice_mode,',
   '  device_id = excluded.device_id,',
@@ -1269,11 +1350,22 @@ async function mergeWordProgress(
     return;
   }
   const wordId = readString(payload, 'wordId') ?? record.recordId;
-  const local = await db.getFirstAsync<{ updated_at: number }>(
-    'SELECT updated_at FROM word_progress WHERE word_id = ?;',
+  const local = await db.getFirstAsync<{ updated_at: number; unfamiliar_count: number | null }>(
+    'SELECT updated_at, unfamiliar_count FROM word_progress WHERE word_id = ?;',
     [wordId]
   );
-  if (!shouldApply(record.updatedAt, local !== null ? local.updated_at : undefined)) {
+  const incomingColorTag = coerceColorTag(readString(payload, 'colorTag'));
+  const incomingUnfamiliar =
+    incomingColorTag === 'mastered_green'
+      ? 0
+      : Math.max(0, Math.trunc(readNumber(payload, 'unfamiliarCount', 0)));
+  const needsUnfamiliarBackfill =
+    !record.isDeleted &&
+    local !== null &&
+    record.updatedAt === local.updated_at &&
+    incomingUnfamiliar > 0 &&
+    (local.unfamiliar_count ?? 0) === 0;
+  if (!shouldApply(record.updatedAt, local !== null ? local.updated_at : undefined) && !needsUnfamiliarBackfill) {
     stats.skipped += 1;
     return;
   }
@@ -1290,13 +1382,20 @@ async function mergeWordProgress(
   const nextReviewDate = readString(payload, 'nextReviewDate');
   const progress: WordStudyProgress = {
     wordId,
-    colorTag: coerceColorTag(readString(payload, 'colorTag')),
-    inVocabNotebook: readBoolean(payload, 'inVocabNotebook', false),
+    colorTag: incomingColorTag,
+    inVocabNotebook:
+      incomingColorTag === 'mastered_green' ? false : readBoolean(payload, 'inVocabNotebook', false),
     ebbinghausStage: Math.max(0, Math.trunc(readNumber(payload, 'ebbinghausStage', 0))),
-    nextReviewDate: nextReviewDate !== undefined && nextReviewDate.length > 0 ? nextReviewDate : null,
+    nextReviewDate:
+      incomingColorTag === 'mastered_green'
+        ? null
+        : nextReviewDate !== undefined && nextReviewDate.length > 0
+          ? nextReviewDate
+          : null,
     totalReviewCount: Math.max(0, Math.trunc(readNumber(payload, 'totalReviewCount', 0))),
     wrongCount: Math.max(0, Math.trunc(readNumber(payload, 'wrongCount', 0))),
     spellingWrongCount: Math.max(0, Math.trunc(readNumber(payload, 'spellingWrongCount', 0))),
+    unfamiliarCount: incomingUnfamiliar,
     lastStudiedAt: Math.trunc(readNumber(payload, 'lastStudiedAt', 0)),
     deviceId: readString(payload, 'deviceId') ?? record.deviceId,
     updatedAt: record.updatedAt,
@@ -1313,6 +1412,7 @@ async function mergeWordProgress(
     progress.totalReviewCount,
     progress.wrongCount,
     progress.spellingWrongCount,
+    progress.unfamiliarCount ?? 0,
     progress.lastStudiedAt,
     progress.lastPracticeMode !== undefined ? progress.lastPracticeMode : null,
     progress.deviceId,
@@ -1428,8 +1528,10 @@ async function mergePluginKv(
 
   if (pluginId === STUDIO_PLUGIN && key === 'episode_index') return;
   const episode = pluginId === STUDIO_PLUGIN && key.startsWith('ep:');
+  const isHomeProgress = pluginId === HOME_PROGRESS_PLUGIN_ID && key === HOME_PROGRESS_KEY;
+  const needLocalValue = episode || isHomeProgress;
   const local = await db.getFirstAsync<{ updated_at: number; json_value?: string }>(
-    'SELECT updated_at' + (episode ? ', json_value' : '') + ' FROM plugin_kv WHERE plugin_id = ? AND key = ?;',
+    'SELECT updated_at' + (needLocalValue ? ', json_value' : '') + ' FROM plugin_kv WHERE plugin_id = ? AND key = ?;',
     [pluginId, key]
   );
   if (episode && !local) {
@@ -1442,7 +1544,7 @@ async function mergePluginKv(
     }
   }
   const newer = shouldApply(record.updatedAt, local?.updated_at);
-  if (!newer && !(episode && !record.isDeleted)) {
+  if (!newer && !((episode || isHomeProgress) && !record.isDeleted)) {
     stats.skipped += 1;
     return;
   }
@@ -1475,6 +1577,14 @@ async function mergePluginKv(
     value = !newer && saved
       ? mergedStudioEpisode(saved, incoming)
       : mergedStudioEpisode(incoming, saved ?? undefined);
+    if (!newer && toJsonString(value) === local?.json_value) {
+      stats.skipped++;
+      return;
+    }
+  } else if (isHomeProgress) {
+    const saved = parseJsonValue<unknown>(local?.json_value);
+    const merged = mergeHomeRevealedProgressSnapshot(saved, value);
+    value = merged;
     if (!newer && toJsonString(value) === local?.json_value) {
       stats.skipped++;
       return;
@@ -1695,7 +1805,17 @@ export class WebDavSyncEngine {
       const uris = await withExclusiveTransaction(refreshStudioIndex);
       if (config.syncMedia) {
         try {
-          media = await syncStudioMedia(client.mediaRemote(), uris, onProgress);
+          const ledger =
+            (await PluginKVStore.get<SyncedMediaLedger>(SYNC_PLUGIN_ID, SYNCED_MEDIA_LEDGER_KEY)) ??
+            {};
+          const remoteScope = `${normalizeBaseUrl(config.baseUrl)}|${config.username}|${normalizeRemoteDir(config.remoteDir)}`;
+          media = await syncStudioMedia(client.mediaRemote(), uris, onProgress, {
+            ledger,
+            remoteScope,
+            onLedgerChange: async (nextLedger) => {
+              await PluginKVStore.set(SYNC_PLUGIN_ID, SYNCED_MEDIA_LEDGER_KEY, nextLedger);
+            },
+          });
         } catch (error) {
           const detail = error instanceof Error ? error.message : String(error);
           media = ' 精听原件未同步完成，请再次手动同步续传。' + detail;
@@ -1733,6 +1853,10 @@ export class WebDavSyncEngine {
         message: result.message,
       },
     });
+
+    if (result.applied > 0) {
+      void eventBus.emit('sync:completed', { applied: result.applied, at: finishedAt });
+    }
 
     return result;
   }
@@ -1819,10 +1943,31 @@ export class WebDavSyncEngine {
     await db.runAsync('DELETE FROM sync_oplog WHERE seq <= ? AND is_deleted = 0;', [watermark]);
   }
 
+  /** 一次性回填本机已标注过不熟度（unfamiliar_count > 0）的旧记录到增量队列，补齐历史遗漏同步 */
+  private async ensureUnfamiliarBackfillQueued(deviceId: string): Promise<void> {
+    const done = await PluginKVStore.get<boolean>(SYNC_PLUGIN_ID, UNFAMILIAR_BACKFILL_KEY);
+    if (done === true) return;
+    await withExclusiveTransaction(async (db) => {
+      const rows = await db.getAllAsync<WordProgressRow>(
+        'SELECT * FROM word_progress WHERE unfamiliar_count > 0 AND color_tag != ?;',
+        ['mastered_green']
+      );
+      for (const row of rows) {
+        const prog = wordProgressRowToProgress(row);
+        await db.runAsync(
+          'INSERT INTO sync_oplog (table_name, record_id, payload_json, is_deleted, device_id, updated_at) VALUES (?, ?, ?, 0, ?, ?);',
+          ['word_progress', row.word_id, toJsonString(prog), deviceId, row.updated_at]
+        );
+      }
+    });
+    await PluginKVStore.set(SYNC_PLUGIN_ID, UNFAMILIAR_BACKFILL_KEY, true);
+  }
+
   private async pushChanges(
     client: WebDavClient,
     deviceId: string
   ): Promise<{ records: number; files: string[] }> {
+    await this.ensureUnfamiliarBackfillQueued(deviceId);
     const state = await this.loadState();
     const rows = await this.listOpsAfter(state.lastPushedSeq, deviceId);
     if (rows.length === 0) return { records: 0, files: [] };
@@ -2168,6 +2313,9 @@ export class WebDavSyncEngine {
       );
     }
     const merge = await this.applyRecords(pkg.records);
+    if (merge.applied > 0) {
+      void eventBus.emit('sync:completed', { applied: merge.applied, at: nowMs() });
+    }
     return {
       fileName: asset.name.length > 0 ? asset.name : 'imported.tansync',
       records: pkg.records.length,
@@ -2175,9 +2323,10 @@ export class WebDavSyncEngine {
     };
   }
 
-  /** 云盘被误清空时：清空「已合并文件」游标，下一次同步会重新拉取全部增量包 */
+  /** 云盘被误清空时：清空「已合并文件」游标与本地音视频已同步记账，下一次同步会重新核验与拉取 */
   async resetRemoteCursor(): Promise<void> {
     await this.saveState({ appliedFiles: {} });
+    await PluginKVStore.set(SYNC_PLUGIN_ID, SYNCED_MEDIA_LEDGER_KEY, {});
   }
 
   // --------------------------------------------------------

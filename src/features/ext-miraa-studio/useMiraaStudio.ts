@@ -161,6 +161,15 @@ export function useMiraaStudio() {
   const subtitleProgress = episode && task?.episodeId === episode.id
     ? task : episode?.subtitleProgress ? { ...episode.subtitleProgress, active: false } : null;
   const [preparingTrack, setPreparingTrack] = useState<string | null>(null);
+  const [trackTask, setTrackTask] = useState<{
+    episodeId: string;
+    active: boolean;
+    done: number;
+    total: number;
+    failed: number;
+    message: string;
+  } | null>(null);
+  const trackProgress = episode && trackTask?.episodeId === episode.id ? trackTask : null;
   const [toast, setToast] = useState<string | null>(null);
   const [wordSheet, setWordSheet] = useState<WordSheetState | null>(null);
   const [videoPlayer, setVideoPlayer] = useState<VideoPlayer | null>(null);
@@ -627,24 +636,84 @@ export function useMiraaStudio() {
     [engine]
   );
 
-  /** 一次性生成并永久保存本篇全部本地音轨 + 波形/ASR 词级校准（保存后不再重复生成） */
+  /** 一次性生成并永久保存本篇全部本地音轨 + 词级时间戳校准（保存后不再重复生成） */
   const prepareLocalAudioTrack = useCallback(async () => {
     const ep = episodeRef.current;
     if (ep === null || ep.cues.length === 0 || preparingTrack !== null) return;
-    setPreparingTrack('正在生成本地音轨并校准词级时间轴…');
+    // 每次点击「生成」前拉取最新统一 AI 配置，避免刚改完 API Key/TTS 音色未生效
+    const latestAi = await loadAiCoachSettings();
+    const freshPrefs: StudioPrefs = {
+      ...prefsRef.current,
+      ai: {
+        ...prefsRef.current.ai,
+        baseUrl: latestAi.baseUrl.trim() || prefsRef.current.ai.baseUrl,
+        apiKey: latestAi.apiKey.trim() || prefsRef.current.ai.apiKey,
+        ocrModel: latestAi.visionModel.trim() || latestAi.model.trim() || prefsRef.current.ai.ocrModel,
+        ttsModel: latestAi.ttsModel.trim() || prefsRef.current.ai.ttsModel,
+        ttsVoice: latestAi.ttsVoice.trim() || prefsRef.current.ai.ttsVoice,
+        ttsStyle: latestAi.ttsStyle ?? prefsRef.current.ai.ttsStyle ?? 'natural',
+        remoteTtsEnabled: true,
+      },
+    };
+    prefsRef.current = freshPrefs;
+    setPrefs(freshPrefs);
+    engine.setPrefs(freshPrefs);
+
+    const total = ep.cues.length;
+    setPreparingTrack(`正在生成本地音轨 0/${total} 句…`);
+    setTrackTask({
+      episodeId: ep.id,
+      active: true,
+      done: 0,
+      total,
+      failed: 0,
+      message: `正在生成本地音轨 0 / ${total} 句…`,
+    });
     try {
-      const alignedCues = await engine.prepareAndAlignAllCues((cur, total) => {
-        setPreparingTrack(`生成并校准本地音轨 ${cur}/${total} 句…`);
+      const res = await engine.prepareAndAlignAllCues((info) => {
+        setPreparingTrack(info.message);
+        setTrackTask({
+          episodeId: ep.id,
+          active: true,
+          done: info.done,
+          total: info.total,
+          failed: info.failed,
+          message: info.message,
+        });
       });
-      if (alignedCues && alignedCues.length > 0) {
-        const updated = await saveEpisode({ ...ep, cues: alignedCues });
+      if (res && res.cues.length > 0) {
+        const updated = await saveEpisode({ ...ep, cues: res.cues });
         episodeRef.current = updated;
         setEpisode(updated);
         engine.updateEpisode(updated);
-        showToast('本地音轨已永久保存并完成同步校准！');
+        const doneMsg =
+          res.failed === 0
+            ? '本地音轨已永久保存并完成同步校准！'
+            : `已保存 ${res.done}/${total} 句，${res.failed} 句失败（点右上圆环可重试）`;
+        setTrackTask({
+          episodeId: ep.id,
+          active: false,
+          done: res.done,
+          total,
+          failed: res.failed,
+          message:
+            res.failed === 0
+              ? '本地音轨已永久缓存，词级时间轴已对齐。'
+              : `已成功 ${res.done} / ${total} 句，失败 ${res.failed} 句：${res.lastError ?? '请检查网络或 TTS 模型'}`,
+        });
+        showToast(doneMsg);
       }
     } catch (error: unknown) {
-      showToast(error instanceof Error ? error.message : String(error));
+      const errMsg = error instanceof Error ? error.message : String(error);
+      setTrackTask({
+        episodeId: ep.id,
+        active: false,
+        done: 0,
+        total,
+        failed: total,
+        message: `生成失败：${errMsg}`,
+      });
+      showToast(errMsg);
     } finally {
       setPreparingTrack(null);
     }
@@ -918,6 +987,7 @@ export function useMiraaStudio() {
     pendingImport,
     generatingSubtitles,
     subtitleProgress,
+    trackProgress,
     seekToTime,
     syncVideoPlayer,
     preparingTrack,

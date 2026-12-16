@@ -147,8 +147,29 @@ async function download(remote: MediaRemote, file: File, m: Manifest, report: Re
   await tmp.move(file);
 }
 
+export interface SyncedMediaReceipt {
+  size: number;
+  sha256: string;
+  remoteScope: string;
+  syncedAt: number;
+}
+
+export type SyncedMediaLedger = Record<string, SyncedMediaReceipt>;
+
+export interface SyncStudioMediaOptions {
+  /** 本机已同步音视频记账表（按文件名记录 size/sha256/remoteScope，命中则 0 磁盘读、0 网络跳过） */
+  ledger?: SyncedMediaLedger;
+  /** 当前网盘账号与目录标识；切换网盘或目录时旧记账自动失效 */
+  remoteScope?: string;
+  /** 每完成/核对完一个文件立即落盘记账，即使中途中断下次也可跳过已完成文件 */
+  onLedgerChange?: (nextLedger: SyncedMediaLedger) => Promise<void> | void;
+}
+
 export async function syncStudioMedia(
-  remote: MediaRemote, uris: string[], progress?: (message: string) => void
+  remote: MediaRemote,
+  uris: string[],
+  progress?: (message: string) => void,
+  options?: SyncStudioMediaOptions
 ): Promise<string> {
   if (Platform.OS === 'web' || !uris.length) return '';
   const files = new Map<string, File>();
@@ -157,13 +178,63 @@ export async function syncStudioMedia(
     if (file) files.set(file.name, file);
   }
   if (!files.size) return '';
+
+  const remoteScope = options?.remoteScope ?? '';
+  const ledger: SyncedMediaLedger = { ...(options?.ledger ?? {}) };
+  let ledgerDirty = false;
+
+  // 清理已删除素材的历史记账条目，防止记账表膨胀
+  for (const key of Object.keys(ledger)) {
+    if (!files.has(key)) {
+      delete ledger[key];
+      ledgerDirty = true;
+    }
+  }
+
+  // 快速筛选：本机已存在且文件大小与当前网盘记账一致的音视频直接跳过，不读盘、不算 SHA-256、不发网络请求
+  const pendingFiles: File[] = [];
+  let skipped = 0;
+  for (const file of files.values()) {
+    const receipt = ledger[file.name];
+    if (
+      receipt &&
+      remoteScope.length > 0 &&
+      receipt.remoteScope === remoteScope &&
+      file.exists &&
+      file.size > 0 &&
+      file.size === receipt.size
+    ) {
+      skipped += 1;
+      continue;
+    }
+    pendingFiles.push(file);
+  }
+
+  const persistLedger = async () => {
+    if (!ledgerDirty || !options?.onLedgerChange) return;
+    ledgerDirty = false;
+    await options.onLedgerChange({ ...ledger });
+  };
+
+  if (pendingFiles.length === 0) {
+    await persistLedger();
+    return skipped > 0 ? ` 已跳过 ${skipped} 个已同步音视频。` : '';
+  }
+
+  const recordSynced = async (name: string, size: number, sha256: string) => {
+    if (!remoteScope) return;
+    ledger[name] = { size, sha256, remoteScope, syncedAt: Date.now() };
+    ledgerDirty = true;
+    await persistLedger();
+  };
+
   await remote.prepare();
   let uploaded = 0, downloaded = 0, waiting = 0, index = 0, conflicts = 0;
-  for (const file of files.values()) {
+  for (const file of pendingFiles) {
     index++;
     const report: Report = (action, bytes, total) =>
-      progress?.(`精听 ${index}/${files.size} · ${action} ${Math.floor(bytes / total * 100)}%`);
-    progress?.(`检查精听音视频 ${index}/${files.size}`);
+      progress?.(`精听 ${index}/${pendingFiles.length} · ${action} ${Math.floor(bytes / total * 100)}%`);
+    progress?.(`检查精听音视频 ${index}/${pendingFiles.length}`);
     const raw = await remote.manifest(file.name);
     const manifest = raw === null ? null : parseManifest(raw);
     if (file.exists && file.size > 0) {
@@ -171,14 +242,27 @@ export async function syncStudioMedia(
       const hash = await file.digest('SHA-256');
       if (!manifest) {
         await upload(remote, file, size, hash, report);
+        await recordSynced(file.name, size, hash);
         uploaded++;
-      } else if (size !== manifest.size || hash !== manifest.sha256) conflicts++;
+      } else if (size !== manifest.size || hash !== manifest.sha256) {
+        conflicts++;
+      } else {
+        // 云端与本机完全一致：补记一笔账，下次同步直接秒过
+        await recordSynced(file.name, size, hash);
+        skipped++;
+      }
     } else if (manifest) {
       await download(remote, file, manifest, report);
+      await recordSynced(file.name, manifest.size, manifest.sha256);
       downloaded++;
     } else waiting++;
   }
-  return ' 精听原件上传 ' + uploaded + ' 个，下载 ' + downloaded + ' 个。'
+  await persistLedger();
+  if (uploaded === 0 && downloaded === 0 && waiting === 0 && conflicts === 0) {
+    return skipped > 0 ? ` 已跳过 ${skipped} 个已同步音视频。` : '';
+  }
+  return ' 精听原件上传 ' + uploaded + ' 个，下载 ' + downloaded + ' 个'
+    + (skipped > 0 ? `，跳过已同步 ${skipped} 个。` : '。')
     + (waiting ? `${waiting} 个待上传，请先同步有原件的设备。` : '')
     + (conflicts ? `${conflicts} 个同名文件内容不同，已保留两端原件。` : '');
 }
