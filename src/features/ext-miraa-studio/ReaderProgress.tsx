@@ -34,10 +34,7 @@ export function ReaderProgress({
   if (!episode) return null;
   const media = !!episode.localUriOrUrl;
   const cues = episode.cues;
-  const hasAiForTts =
-    studio.prefs.ai.remoteTtsEnabled ||
-    (studio.prefs.ai.baseUrl.trim().length > 0 && studio.prefs.ai.apiKey.trim().length > 0);
-  if (media ? !canGenerate : !cues.length || !hasAiForTts) return null;
+  if (media ? !canGenerate : !cues.length) return null;
 
   const progress = media ? subtitleProgress : trackProgress;
   const track = media ? null : preparingTrack?.match(/(\d+)\s*\/\s*(\d+)/);
@@ -60,7 +57,7 @@ export function ReaderProgress({
   const action = !media
     ? failed > 0
       ? '重试生成音轨'
-      : '生成并校准音轨'
+      : aligned ? '检查并补齐本地音轨' : '生成并校准音轨'
     : !cues.length
       ? '生成双语字幕'
       : failed
@@ -119,11 +116,11 @@ export function ReaderProgress({
                 已保存 {cues.length} 句 · 已翻译 {cues.length - missingZh} 句
               </Text>
             )}
-            {!active && (media || !aligned || needsRetry) && (
+            {!active && (
               <Button
                 size="sm" label={action} disabled={translating || (media && studio.generatingSubtitles !== null)}
                 onPress={() => {
-                  setOpen(false);
+                  if (media) setOpen(false);
                   if (media) void studio.generateAiSubtitlesForEpisode();
                   else void studio.prepareLocalAudioTrack();
                 }}

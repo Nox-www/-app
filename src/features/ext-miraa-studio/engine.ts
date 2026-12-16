@@ -190,9 +190,10 @@ export class MiraaStudioEngine {
 
   public loadEpisode(ep: MediaEpisode, prefs: StudioPrefs): void {
     this.cancelSession();
+    this.cachedEpisodeId = null;
     this.episode = ep;
     this.prefs = prefs;
-    this.ttsDriver = isRemoteTtsReady(prefs.ai) ? 'remote' : 'system';
+    this.ttsDriver = (this.cachedEpisodeId && this.cachedEpisodeId === this.episode?.id) || isRemoteTtsReady(prefs.ai) ? 'remote' : 'system';
     this.emit({
       status: 'idle',
       sourceKind: ep.localUriOrUrl.length > 0 ? 'media' : 'tts',
@@ -229,7 +230,7 @@ export class MiraaStudioEngine {
   public setPrefs(prefs: StudioPrefs): void {
     const rateChanged = prefs.rate !== this.prefs.rate;
     this.prefs = prefs;
-    this.ttsDriver = isRemoteTtsReady(prefs.ai) ? 'remote' : 'system';
+    this.ttsDriver = (this.cachedEpisodeId && this.cachedEpisodeId === this.episode?.id) || isRemoteTtsReady(prefs.ai) ? 'remote' : 'system';
     if (rateChanged) this.setRate(prefs.rate);
   }
 
@@ -761,6 +762,19 @@ export class MiraaStudioEngine {
 
   // ---------- 远程 TTS 驱动（句级流水线） ----------
 
+  private cachedEpisodeId: string | null = null;
+
+  public async hasLocalTrack(ep: MediaEpisode): Promise<boolean> {
+    if (ep.localUriOrUrl || !ep.cues.length) return false;
+    for (const cue of ep.cues) {
+      if (this.episode?.id !== ep.id || !await getPersistedAudioUri(this.ttsCacheKey(cue.enText))) return false;
+    }
+    if (this.episode?.id !== ep.id) return false;
+    this.cachedEpisodeId = ep.id;
+    this.ttsDriver = 'remote';
+    return true;
+  }
+
   private ttsCacheKey(text: string): string {
     const style = this.prefs.ai.ttsStyle ?? 'natural';
     return shortHash(this.prefs.ai.ttsModel + '|' + this.prefs.ai.ttsVoice + '|' + style + '|' + text);
@@ -822,6 +836,7 @@ export class MiraaStudioEngine {
     let lastError: string | null = null;
 
     for (let i = 0; i < total; i += 1) {
+      if (this.episode?.id !== ep.id) throw new Error('已暂停，重新打开原文可续传音轨');
       const cue = ep.cues[i];
       onProgress?.({
         done,
@@ -914,6 +929,7 @@ export class MiraaStudioEngine {
       throw new Error(lastError ?? '本地音轨生成失败，请检查 AI 接口与 TTS 模型配置');
     }
 
+    if (!failed && this.episode?.id === ep.id) this.cachedEpisodeId = ep.id;
     return { cues: nextCues, done, failed, lastError };
   }
 
@@ -1317,7 +1333,7 @@ export class MiraaStudioEngine {
     if (ep === null) return false;
     const cue = ep.cues[cueIndex];
     if (cue === undefined) return false;
-    if (this.prefs.ai.ttsStyle === 'word_by_word') {
+    if (this.prefs.ai.ttsStyle === 'word_by_word' && this.cachedEpisodeId !== ep.id) {
       const spans = tokenizeWithSpans(cue.enText);
       const startIdx = Math.max(0, Math.min(spans.length - 1, Math.floor(startRatio * spans.length)));
       return this.playCueWordByWord(token, cueIndex, spans, startIdx, true);

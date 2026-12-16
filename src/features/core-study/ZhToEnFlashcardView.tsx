@@ -6,7 +6,7 @@
  *       · 点击卡片右侧：始终顺时针 +180° 翻转（右缘压入，12→3→6）
  *       · 点击卡片左侧：始终逆时针 -180° 翻转（左缘压入，12→9→6）
  *       · 切换「中文/英文」模式：顺时针 +180° 翻转到对应语言面
- *       · 点击「洗牌」：顺时针完整旋转 360° 一圈，翻转中切换为洗牌后的第 1 个单词并直接展示中文面
+ *       · 点击「洗牌」：保留当前语言方向，切换到新顺序的首张卡片
  *   - 正反严格等大（固定 376px 舞台，绝不因背面内容撑高跳动）
  *   - 英文模式下英文面严格隐藏中文释义，防止透题
  */
@@ -164,36 +164,30 @@ export function ZhToEnFlashcardView({
     setExpandedOpen(false);
     advancingRef.current = false;
 
-    const currentlyZh = isZhFacingAngle(angleRef.current);
-    const wantZh = cardMode === 'zh';
-    // 若当前已在所选正面方向（英文模式朝英文 / 中文模式朝中文）-> 顺时针转整圈 +360°；
-    // 若当前卡片被翻到了背面 -> 顺时针 +540° 落回当前所选正面方向
-    const delta = currentlyZh === wantZh ? 360 : 540;
-    const duration = delta === 360 ? SHUFFLE_SPIN_MS : SHUFFLE_SPIN_MS + 100;
-    const target = angleRef.current + delta;
-    angleRef.current = target;
+    if (advanceTimerRef.current) clearTimeout(advanceTimerRef.current);
+    const nextList = itemsRef.current;
+    setDisplayItems(nextList);
+    setIndex(0);
+    // Lock the chosen face while the order changes. A Y-axis spin exposes the answer.
+    const front = cardMode === 'en' ? 180 : 0;
+    angleRef.current = front;
+    angle.value = front;
     setVisibleSide(cardMode);
-
-    angle.value = withTiming(target, {
-      duration,
-      easing: Easing.inOut(Easing.cubic),
-    });
-
-    // 卡片转至背对用户时悄然换入洗牌后的新词表第 1 词
-    swapTimerRef.current = setTimeout(() => {
-      const nextList = itemsRef.current;
-      setDisplayItems(nextList);
-      setIndex(0);
-      if (cardMode === 'en' && autoSpeakOnFlip && nextList[0]) {
-        onSpeak(nextList[0].word);
-      }
-    }, Math.round(duration * 0.42));
+    cardOpacity.value = 0.65;
+    cardSlide.value = 12;
+    cardOpacity.value = withTiming(1, { duration: CARD_IN_MS });
+    cardSlide.value = withTiming(0, { duration: CARD_IN_MS });
+    if (cardMode === 'en' && autoSpeakOnFlip && nextList[0]) onSpeak(nextList[0].word);
   }, [shuffleSeq, angle, cardMode, autoSpeakOnFlip, onSpeak]);
 
   // 响应「中文 ↔ 英文」模式切换：始终顺时针 +180° 旋转切到目标语言面
   useEffect(() => {
     if (modeSwitchSeq === prevModeSwitchSeqRef.current) return;
     prevModeSwitchSeqRef.current = modeSwitchSeq;
+    if (advanceTimerRef.current) clearTimeout(advanceTimerRef.current);
+    advancingRef.current = false;
+    cardOpacity.value = 1;
+    cardSlide.value = 0;
     setExpandedOpen(false);
 
     const currentlyZh = isZhFacingAngle(angleRef.current);
@@ -464,6 +458,12 @@ export function ZhToEnFlashcardView({
               </View>
 
               <View style={styles.centerBlock} pointerEvents={cardMode === 'en' ? 'box-none' : 'none'}>
+                {cardMode === 'en' && (
+                  <Text pointerEvents="none" numberOfLines={1} adjustsFontSizeToFit
+                    style={[styles.backSpelling, { color: theme.textPrimary, marginBottom: 14 }]}>
+                    {current.word.spelling}
+                  </Text>
+                )}
                 {frontMeanings.length === 0 ? (
                   <Text style={[styles.frontMeaning, { color: theme.textPrimary }]}>暂无释义</Text>
                 ) : cardMode === 'en' ? (

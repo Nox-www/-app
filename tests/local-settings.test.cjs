@@ -242,3 +242,25 @@ test('syncStudioMedia skips already-recorded synced files with zero hashing and 
   assert.equal(prepareCalls, 2);
   assert.equal(digestCalls, 2);
 });
+
+test('SQLite applies unfamiliar count, preserves it on legacy reviews and clears on mastery', async () => {
+  const { DatabaseSync } = require('node:sqlite');
+  const db = new DatabaseSync(':memory:');
+  db.exec('CREATE TABLE word_progress(word_id TEXT PRIMARY KEY,color_tag,in_vocab_notebook,ebbinghaus_stage,next_review_date,total_review_count,wrong_count,spelling_wrong_count,unfamiliar_count,last_studied_at,last_practice_mode,device_id,updated_at)');
+  const adapter = {
+    getFirstAsync: async (q,args)=>db.prepare(q).get(...args) ?? null,
+    runAsync: async (q,args)=>db.prepare(q).run(...args),
+  };
+  const src = readFileSync('src/core/sync/WebDavSyncEngine.ts','utf8')+'\nexport { mergeWordProgress, emptyStats };';
+  const mod = {};
+  new Function('exports','require',ts.transpileModule(src,{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText)(mod,()=>new Proxy({}, {get:()=>()=>({})}));
+  async function apply(updatedAt, payload, expected) {
+    await mod.mergeWordProgress(adapter,{recordId:'one',deviceId:'phone',updatedAt,payload},mod.emptyStats());
+    assert.equal(db.prepare('SELECT unfamiliar_count FROM word_progress').get().unfamiliar_count,expected);
+  }
+  await apply(1,{colorTag:'unfamiliar_red',unfamiliarCount:3},3);
+  await apply(2,{colorTag:'unfamiliar_red'},3);
+  await apply(3,{colorTag:'unfamiliar_red',unfamiliarCount:1},1);
+  await apply(4,{colorTag:'mastered_green',unfamiliarCount:3},0);
+  db.close();
+});

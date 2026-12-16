@@ -139,11 +139,12 @@ export default function MainWordListScreen() {
   const persistProgressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const activeSwipeRef = useRef<{ wordId: string; close: () => void } | null>(null);
 
-  const persistHomeProgressSoon = useCallback(() => {
+  const focused = useRef(false);
+  const persistHomeProgressSoon = useCallback((flush = false) => {
     if (persistProgressTimerRef.current !== null) {
       clearTimeout(persistProgressTimerRef.current);
     }
-    persistProgressTimerRef.current = setTimeout(() => {
+    const save = () => {
       persistProgressTimerRef.current = null;
       const snapshot = mergeHomeRevealedProgressSnapshot(null, {
         revealedByUnitKey: persistedRevealedByUnitKey,
@@ -151,7 +152,9 @@ export default function MainWordListScreen() {
         updatedAt: Date.now(),
       });
       void PluginKVStore.set(HOME_PROGRESS_PLUGIN_ID, HOME_PROGRESS_KEY, snapshot);
-    }, 240);
+    };
+    if (flush) save();
+    else persistProgressTimerRef.current = setTimeout(save, 180);
   }, []);
 
   useEffect(() => {
@@ -197,7 +200,7 @@ export default function MainWordListScreen() {
       }
       return next;
     });
-    if (currentUnitRevealKey) {
+    if (currentUnitRevealKey && unitRevealKeyRef.current === currentUnitRevealKey) {
       const saved = persistedRevealedByUnitKey[currentUnitRevealKey];
       if (saved) {
         setRevealedIds((prev) => {
@@ -250,7 +253,7 @@ export default function MainWordListScreen() {
   );
 
   const loadDayUnits = useCallback(async () => {
-    setLoading((prev) => (units.length === 0 ? true : prev));
+    // Keep the mounted list and its native scroll position during background refresh.
     try {
       const [books, allProg, reviewIntervals] = await Promise.all([
         listWordBooks(),
@@ -379,12 +382,17 @@ export default function MainWordListScreen() {
     const revKey = unitRevealKeyRef.current;
     await hydrateSyncedHomeProgress(revKey);
     if (!unit || unit.wordIds.length === 0) return;
-    const progMap = await listProgressByWordIds(unit.wordIds);
+    const [progMap, candidates] = await Promise.all([
+      listProgressByWordIds(unit.wordIds), getWordsByIds(unit.wordIds),
+    ]);
+    if (unitRevealKeyRef.current !== revKey) return;
     setProgressMap(progMap);
     // 仅剔除已在其他端/闪卡/测验中被标「熟」的词，其余词保持原顺序与数组引用
     setWords((prev) => {
-      const next = prev.filter((w) => progMap[w.id]?.colorTag !== 'mastered_green');
-      return next.length === prev.length ? prev : next;
+      const next = prev.filter(w => progMap[w.id]?.colorTag !== 'mastered_green');
+      const retained = new Set(next.map(w => w.id));
+      const missing = candidates.filter(w => !retained.has(w.id) && progMap[w.id]?.colorTag !== 'mastered_green');
+      return missing.length ? next.concat(missing) : next.length === prev.length ? prev : next;
     });
   }, [hydrateSyncedHomeProgress]);
 
@@ -404,6 +412,7 @@ export default function MainWordListScreen() {
       getWordsByIds(activeUnit.wordIds),
       listProgressByWordIds(activeUnit.wordIds),
     ]);
+    if (activeUnitRef.current !== activeUnit || unitRevealKeyRef.current !== unitRevealKey) return;
     const byId = new Map(loadedWords.map((w) => [w.id, w]));
     // 过滤已标记为「熟」的单词，保持待背列表清爽重排
     const ordered: Word[] = [];
@@ -477,6 +486,7 @@ export default function MainWordListScreen() {
 
   useFocusEffect(
     useCallback(() => {
+      focused.current = true;
       resetUnfamiliarSessionCooldowns();
       void loadDayUnits().then(() => refreshCurrentUnitProgressInPlace());
       // 切回背词 Tab 时防御性恢复此前滚动位置，绝不跳回第一个单词
@@ -484,13 +494,14 @@ export default function MainWordListScreen() {
         (unitRevealKeyRef.current
           ? persistedScrollOffsetByUnitKey[unitRevealKeyRef.current]
           : undefined) ?? scrollOffsetRef.current;
-      if (targetOffset > 0) {
-        const raf = requestAnimationFrame(() => {
-          flatListRef.current?.scrollToOffset({ offset: targetOffset, animated: false });
-        });
-        return () => cancelAnimationFrame(raf);
-      }
-      return undefined;
+      const raf = requestAnimationFrame(() => {
+        if (targetOffset > 0) flatListRef.current?.scrollToOffset({ offset: targetOffset, animated: false });
+      });
+      return () => {
+        focused.current = false;
+        cancelAnimationFrame(raf);
+        if (persistProgressTimerRef.current) persistHomeProgressSoon(true);
+      };
     }, [loadDayUnits, refreshCurrentUnitProgressInPlace])
   );
 
@@ -514,24 +525,26 @@ export default function MainWordListScreen() {
 
   // ---------- 单词行交互 ----------
 
-  /** 点击灰色遮挡区：揭开释义或单词，同时自动播放一遍有道发音，不增加不熟悉度 */
+  const recordStudied = useCallback((wordId: string) => {
+    if (!unitRevealKey || unitRevealKeyRef.current !== unitRevealKey) return;
+    const prior = persistedRevealedByUnitKey[unitRevealKey] ?? {};
+    if (!prior[wordId]) {
+      persistedRevealedByUnitKey[unitRevealKey] = { ...prior, [wordId]: true };
+      persistHomeProgressSoon();
+    }
+    setRevealedIds(prev => prev[wordId] ? prev : { ...prev, [wordId]: true });
+  }, [unitRevealKey, persistHomeProgressSoon]);
+
   const handleRevealOnly = useCallback(
     (wordId: string) => {
       closeActiveSwipe();
-      setRevealedIds((prev) => {
-        const next = { ...prev, [wordId]: true };
-        if (unitRevealKey) {
-          persistedRevealedByUnitKey[unitRevealKey] = next;
-        }
-        return next;
-      });
-      persistHomeProgressSoon();
+      recordStudied(wordId);
       const target = words.find((w) => w.id === wordId);
       if (target) {
         void audioService.speakWord(target.spelling, settings.accent, 1.0);
       }
     },
-    [closeActiveSwipe, persistHomeProgressSoon, settings.accent, unitRevealKey, words]
+    [closeActiveSwipe, recordStudied, settings.accent, words]
   );
 
   /** 点击单词本体（或遮挡状态下点非遮罩区）：仅播放发音，不揭开遮罩、不增加不熟悉度 */
@@ -548,6 +561,7 @@ export default function MainWordListScreen() {
     async (word: Word) => {
       closeActiveSwipe();
       void audioService.speakWord(word.spelling, settings.accent, 1.0);
+      recordStudied(word.id);
       const gate = tryConsumeUnfamiliarIncrement(word.id);
       if (gate.allowed) {
         hapticSelection();
@@ -555,7 +569,7 @@ export default function MainWordListScreen() {
         setProgressMap((prev) => ({ ...prev, [word.id]: updated }));
       }
     },
-    [closeActiveSwipe, settings.accent]
+    [closeActiveSwipe, settings.accent, recordStudied]
   );
 
   const handleLongPress = useCallback(
@@ -570,10 +584,11 @@ export default function MainWordListScreen() {
   const handleIncrementUnfamiliar = useCallback(
     async (word: Word) => {
       const updated = await adjustWordUnfamiliarCount(word.id, 1);
+      recordStudied(word.id);
       setProgressMap((prev) => ({ ...prev, [word.id]: updated }));
       showToast(`${word.spelling} 不熟 +1`);
     },
-    [showToast]
+    [recordStudied, showToast]
   );
 
   const handleDecrementUnfamiliar = useCallback(
@@ -691,7 +706,6 @@ export default function MainWordListScreen() {
     displayMode === 'mask_zh' ? '遮单词' : displayMode === 'mask_en' ? '全不遮' : '遮中文';
 
   const cycleDisplayMode = useCallback(() => {
-    setRevealedIds({});
     setDisplayMode((prev) => {
       if (prev === 'mask_zh') return 'mask_en';
       if (prev === 'mask_en') return 'show_all';
@@ -921,11 +935,18 @@ export default function MainWordListScreen() {
         <FlatList<Word>
           ref={flatListRef}
           data={words}
+          extraData={{ progressMap, revealedIds }}
+          onContentSizeChange={() => {
+            if (!focused.current) return;
+            const y = persistedScrollOffsetByUnitKey[unitRevealKey] ?? 0;
+            if (y > 0) flatListRef.current?.scrollToOffset({ offset: y, animated: false });
+          }}
           keyExtractor={(item) => item.id}
           contentContainerStyle={styles.listContent}
           showsVerticalScrollIndicator={false}
           scrollEventThrottle={16}
           onScroll={(e) => {
+            if (!focused.current) return;
             const y = Math.max(0, e.nativeEvent.contentOffset.y);
             scrollOffsetRef.current = y;
             if (unitRevealKeyRef.current) {

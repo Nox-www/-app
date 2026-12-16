@@ -30,7 +30,7 @@ import { VideoView } from 'expo-video';
 
 import { LineIcon } from '@core/components/LineIcon';
 import type { SubtitleCue, WordTimingToken } from '@core/contracts/types';
-import { listAllWordProgress, wordIdForSpelling } from '@core/database/repositories';
+import { listAllWordProgress, getWordsByIds, normalizeSpellingKey } from '@core/database/repositories';
 import { eventBus } from '@core/event-bus/EventBus';
 import { useAppTheme } from '@core/state/appStore';
 import { useUserContentStore } from '@core/state/userContentStore';
@@ -317,14 +317,11 @@ export function MiraaReaderScreen({ studio, onAttachText }: MiraaReaderScreenPro
   // 仅加载用户明确标记过「不熟悉度 > 0」的未标熟单词，在精听中用淡黄底高亮
   const reloadUnfamiliarHighlights = useCallback(() => {
     void listAllWordProgress()
-      .then((rows) => {
-        const ids = new Set<string>();
-        for (const r of rows) {
-          if (r.colorTag !== 'mastered_green' && (r.unfamiliarCount ?? 0) > 0) {
-            ids.add(r.wordId);
-          }
-        }
-        setUnfamiliarWordIds(ids);
+      .then(async (rows) => {
+        const ids = rows.filter(r => r.colorTag !== 'mastered_green' && (r.unfamiliarCount ?? 0) > 0)
+          .map(r => r.wordId);
+        const marked = await getWordsByIds(ids);
+        setUnfamiliarWordIds(new Set(marked.map(w => normalizeSpellingKey(w.spelling))));
       })
       .catch(() => undefined);
   }, []);
@@ -614,14 +611,7 @@ export function MiraaReaderScreen({ studio, onAttachText }: MiraaReaderScreenPro
 
   const echoActive = studio.echo.cueId !== null;
   const isRecordingEcho = studio.echo.isRecording || studio.recorderState.isRecording;
-  const isLocalTrackAligned =
-    episode.localUriOrUrl.length === 0 &&
-    episode.cues.length > 0 &&
-    episode.cues.every(
-      (c) =>
-        Array.isArray(c.wordTokens) &&
-        c.wordTokens.some((t) => typeof t.endMs === 'number' && t.endMs > (t.startMs ?? 0))
-    );
+  const isLocalTrackAligned = studio.localTrackReady;
 
   return (
     <SafeAreaView
@@ -845,7 +835,7 @@ export function MiraaReaderScreen({ studio, onAttachText }: MiraaReaderScreenPro
                           const isActWord = isActiveCue && activeTokenIndex === tokenIndex;
                           // 仅对用户标记过「不熟悉度 > 0」的单词做高亮
                           const isKeyWord =
-                            norm !== undefined && unfamiliarWordIds.has(wordIdForSpelling(norm));
+                            norm !== undefined && unfamiliarWordIds.has(normalizeSpellingKey(norm));
                           const rubyParts = parseRubyParts(token.text);
 
                           let bg = 'transparent';

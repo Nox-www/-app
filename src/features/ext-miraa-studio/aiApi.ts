@@ -54,7 +54,9 @@ export function isRemoteTtsReady(cfg: AiApiConfig): boolean {
 // ==========================================================
 
 function joinUrl(baseUrl: string, path: string): string {
-  return baseUrl.replace(/\/+$/, '') + path;
+  const url = baseUrl.trim().replace(/\/+$/, '').replace(/\/(chat\/completions|audio\/speech)$/i, '');
+  const root = /^https?:\/\//i.test(url) ? url : 'https://' + url;
+  return (/^https?:\/\/[^/]+$/i.test(root) ? root + '/v1' : root) + path;
 }
 
 async function postWithTimeout(
@@ -314,7 +316,10 @@ export async function synthesizeSentenceAudioBuffer(
           'TTS'
         );
         const buffer = await response.arrayBuffer();
-        if (buffer.byteLength < 128) {
+        if (/json|text\//i.test(response.headers.get('content-type') ?? '')) {
+          throw new Error('[TTS] 接口返回了文本，请检查语音合成模型、音色及接口地址');
+        }
+        if (buffer.byteLength <= 128) {
           throw new Error('[TTS] 返回音频为空，请检查 TTS 模型与音色配置');
         }
         if (isSiliconFlow) {

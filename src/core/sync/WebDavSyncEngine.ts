@@ -101,7 +101,7 @@ export const DEFAULT_REMOTE_DIR = 'TanMiraaSync';
 /** 本地配置 / 游标在 plugin_kv 中的 key */
 const CONFIG_KEY = 'webdav_config';
 const STATE_KEY = 'sync_state';
-const UNFAMILIAR_BACKFILL_KEY = 'unfamiliar_oplog_backfill_v1';
+const UNFAMILIAR_BACKFILL_KEY = 'unfamiliar_oplog_backfill_v2';
 const SYNCED_MEDIA_LEDGER_KEY = 'synced_studio_media_v1';
 
 /** 首页已揭开单词与单元打卡进度的跨设备同步命名空间（不以 __ 开头，允许跨端同步并集） */
@@ -192,7 +192,7 @@ const MAX_PUSH_ROWS = 4000;
 const MAX_PULL_FILES = 20;
 
 /** appliedFiles 游标表最多保留多少条（防止 plugin_kv 无限膨胀） */
-const MAX_APPLIED_FILE_ENTRIES = 400;
+const MAX_APPLIED_FILE_ENTRIES = 4096;
 
 /** PROPFIND 请求体：只取文件大小与修改时间，减少流量 */
 const PROPFIND_BODY = [
@@ -1358,7 +1358,7 @@ async function mergeWordProgress(
   const incomingUnfamiliar =
     incomingColorTag === 'mastered_green'
       ? 0
-      : Math.max(0, Math.trunc(readNumber(payload, 'unfamiliarCount', 0)));
+      : Math.max(0, Math.trunc(readNumber(payload, 'unfamiliarCount', readNumber(payload, 'unfamiliar_count', local?.unfamiliar_count ?? 0))));
   const needsUnfamiliarBackfill =
     !record.isDeleted &&
     local !== null &&
@@ -1783,7 +1783,21 @@ export class WebDavSyncEngine {
     await client.ensureRemoteDir();
 
     const push = await this.pushChanges(client, deviceId);
-    const pull = await this.pullChanges(client, deviceId);
+    if (trigger === 'manual') {
+      // Drain the initial backlog, without chasing changes written during this sync.
+      const db = await initDatabase();
+      const end = await db.getFirstAsync<{seq:number}>(
+        'SELECT max(seq) AS seq FROM sync_oplog WHERE device_id=?;', [deviceId]);
+      while (end?.seq) {
+        const before = (await this.loadState()).lastPushedSeq;
+        if (before >= end.seq) break;
+        const batch = await this.pushChanges(client, deviceId);
+        push.files.push(...batch.files);
+        push.records += batch.records;
+        if ((await this.loadState()).lastPushedSeq <= before) break;
+      }
+    }
+    const pull = await this.pullChanges(client, deviceId, trigger === 'manual');
 
     if (config.autoCleanupRemote) {
       try {
@@ -1802,9 +1816,21 @@ export class WebDavSyncEngine {
 
     let media = '';
     if (trigger === 'manual') {
-      const uris = await withExclusiveTransaction(refreshStudioIndex);
       if (config.syncMedia) {
         try {
+          // Only load episode JSON on a changed library. Receipts still check file existence/size.
+          const db = await initDatabase();
+          const revisions = await db.getAllAsync<{key:string;updated_at:number}>(
+            "SELECT key,updated_at FROM plugin_kv WHERE plugin_id=? AND key LIKE 'ep:%' ORDER BY key", [STUDIO_PLUGIN]);
+          const signature = JSON.stringify(revisions);
+          const cached = await PluginKVStore.get<{signature:string;uris:string[]}>(SYNC_PLUGIN_ID, 'media_index_v1');
+          let uris: string[];
+          if (cached?.signature === signature && Array.isArray(cached.uris)) {
+            uris = cached.uris;
+          } else {
+            uris = await withExclusiveTransaction(refreshStudioIndex);
+            await PluginKVStore.set(SYNC_PLUGIN_ID, 'media_index_v1', {signature, uris});
+          }
           const ledger =
             (await PluginKVStore.get<SyncedMediaLedger>(SYNC_PLUGIN_ID, SYNCED_MEDIA_LEDGER_KEY)) ??
             {};
@@ -1820,7 +1846,7 @@ export class WebDavSyncEngine {
           const detail = error instanceof Error ? error.message : String(error);
           media = ' 精听原件未同步完成，请再次手动同步续传。' + detail;
         }
-      } else if (uris.length) media = ' 音视频原件未传输，两端开启「同步精听音视频」后可手动同步。';
+      } else media = ' 音视频原件未传输，两端开启「同步精听音视频」后可手动同步。';
     }
     const finishedAt = nowMs();
     const message = buildResultMessage(push.records, push.files.length, pull.files, pull.records, pull.merge) + media;
@@ -1948,6 +1974,14 @@ export class WebDavSyncEngine {
     const done = await PluginKVStore.get<boolean>(SYNC_PLUGIN_ID, UNFAMILIAR_BACKFILL_KEY);
     if (done === true) return;
     await withExclusiveTransaction(async (db) => {
+      const home = await db.getFirstAsync<{json_value:string;updated_at:number}>(
+        'SELECT json_value,updated_at FROM plugin_kv WHERE plugin_id=? AND key=?',
+        [HOME_PROGRESS_PLUGIN_ID, HOME_PROGRESS_KEY]);
+      if (home) await db.runAsync(
+        'INSERT INTO sync_oplog (table_name, record_id, payload_json, is_deleted, device_id, updated_at) VALUES (?, ?, ?, 0, ?, ?)',
+        ['plugin_kv', HOME_PROGRESS_PLUGIN_ID+'::'+HOME_PROGRESS_KEY,
+         toJsonString({pluginId: HOME_PROGRESS_PLUGIN_ID,key: HOME_PROGRESS_KEY,value:JSON.parse(home.json_value)}),
+         deviceId, home.updated_at]);
       const rows = await db.getAllAsync<WordProgressRow>(
         'SELECT * FROM word_progress WHERE unfamiliar_count > 0 AND color_tag != ?;',
         ['mastered_green']
@@ -2014,7 +2048,8 @@ export class WebDavSyncEngine {
 
   private async pullChanges(
     client: WebDavClient,
-    deviceId: string
+    deviceId: string,
+    manual = false
   ): Promise<{ files: number; records: number; merge: MergeStats }> {
     const state = await this.loadState();
     const remoteFiles = await client.listFiles();
@@ -2025,7 +2060,7 @@ export class WebDavSyncEngine {
       .filter((file) => !file.name.startsWith(ownPrefix))
       .filter((file) => state.appliedFiles[file.name] === undefined)
       .sort((a, b) => a.lastModified - b.lastModified)
-      .slice(0, MAX_PULL_FILES);
+      .slice(0, manual ? remoteFiles.length : MAX_PULL_FILES);
 
     const appliedFiles: Record<string, number> = { ...state.appliedFiles };
     const mergeTotal = emptyStats();
@@ -2399,6 +2434,13 @@ function dedupeRecords(records: readonly TansyncRecord[]): TansyncRecord[] {
     const previous = map.get(key);
     if (previous === undefined) {
       map.set(key, record);
+      continue;
+    }
+    if (record.tableName === 'plugin_kv' && record.recordId === HOME_PROGRESS_PLUGIN_ID + '::' + HOME_PROGRESS_KEY &&
+        !record.isDeleted && !previous.isDeleted) {
+      const recent = record.updatedAt >= previous.updatedAt ? record : previous;
+      const value = mergeHomeRevealedProgressSnapshot(asRecord(previous.payload)?.value, asRecord(record.payload)?.value);
+      map.set(key, { ...recent, payload: { ...asRecord(recent.payload), value } });
       continue;
     }
     if (

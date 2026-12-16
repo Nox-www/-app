@@ -183,6 +183,16 @@ export function useMiraaStudio() {
   const prefsRef = useRef<StudioPrefs>(prefs);
   const prefsLoadedRef = useRef(false);
   const episodeRef = useRef<MediaEpisode | null>(null);
+  const [localTrackReady, setLocalTrackReady] = useState(false);
+  useEffect(() => {
+    let current = true;
+    setLocalTrackReady(false);
+    if (episode && !episode.localUriOrUrl && !preparingTrack) {
+      void engine.hasLocalTrack(episode).then(ok => { if (current) setLocalTrackReady(ok); })
+        .catch(() => { if (current) setLocalTrackReady(false); });
+    }
+    return () => { current = false; };
+  }, [episode, engine, preparingTrack, prefs.ai.ttsModel, prefs.ai.ttsVoice, prefs.ai.ttsStyle]);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const recorder = useAudioRecorder(RecordingPresets.HIGH_QUALITY);
@@ -682,7 +692,12 @@ export function useMiraaStudio() {
         });
       });
       if (res && res.cues.length > 0) {
-        const updated = await saveEpisode({ ...ep, cues: res.cues });
+        const latest = episodeRef.current;
+        if (!latest || latest.id !== ep.id || latest.cues.length !== ep.cues.length ||
+            latest.cues.some((c,i) => c.id !== ep.cues[i].id)) return;
+        const updated = await saveEpisode({ ...latest, cues: latest.cues.map((c,i) =>
+          ({ ...c, wordTokens: res.cues[i].wordTokens })) });
+        if (episodeRef.current?.id !== ep.id) return;
         episodeRef.current = updated;
         setEpisode(updated);
         engine.updateEpisode(updated);
@@ -713,7 +728,7 @@ export function useMiraaStudio() {
         failed: total,
         message: `生成失败：${errMsg}`,
       });
-      showToast(errMsg);
+      if (episodeRef.current?.id === ep.id) parroAlert('音轨生成失败', errMsg);
     } finally {
       setPreparingTrack(null);
     }
@@ -988,6 +1003,7 @@ export function useMiraaStudio() {
     generatingSubtitles,
     subtitleProgress,
     trackProgress,
+    localTrackReady,
     seekToTime,
     syncVideoPlayer,
     preparingTrack,
