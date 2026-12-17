@@ -1,0 +1,7 @@
+{
+  "name": "parro-walkman",
+  "version": "1.0.0",
+  "description": "Android Media3 MediaSessionService + offline TextToSpeech synthesizer for Parro Walkman background and lockscreen playback",
+  "main": "index.ts",
+  "types": "index.ts"
+}

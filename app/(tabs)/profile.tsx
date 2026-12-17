@@ -25,18 +25,22 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 
 import { LineIcon } from '@core/components/LineIcon';
 import {
-  listAllStudyLists,
   listAllWordProgress,
   listStudyListsByBook,
   listWordBooks,
 } from '@core/database/repositories';
-import { PluginKVStore } from '@core/database/PluginKVStore';
 import { eventBus } from '@core/event-bus/EventBus';
+import { todayDateKey } from '@core/scheduler/EbbinghausScheduler';
 import {
-  HOME_PROGRESS_KEY,
-  HOME_PROGRESS_PLUGIN_ID,
-  type HomeRevealedProgressSnapshot,
-} from '@core/sync/WebDavSyncEngine';
+  collectFullDayCheckInDates,
+  computeConsecutiveStreakDays,
+  formatDayPillLabel,
+} from '@core/scheduler/bookPlanCalendar';
+import {
+  collectAllBooksDayCheckInDates,
+  loadOrMigrateBookPlan,
+} from '@core/scheduler/flexiblePlanRepository';
+import { loadActiveReviewOffsets } from '@core/scheduler/reviewScheduleConfig';
 import { useAppStore, useAppTheme } from '@core/state/appStore';
 import { hslToHex, radius } from '@core/theme/theme';
 import { Card, hapticSelection } from '@core/ui';
@@ -211,6 +215,7 @@ export default function ParroProfileScreen() {
   const theme = useAppTheme();
   const router = useRouter();
   const activeBookId = useAppStore((s) => s.settings.activeBookId);
+  const dailyNewListQuota = useAppStore((s) => s.settings.dailyNewListQuota);
   const planRevision = useAppStore((s) => s.planRevision);
   const tomorrowExtraCount = useAppStore((s) => s.tomorrowExtraCount);
   const targetVocabGoal = useAppStore((s) => s.settings.targetVocabGoal);
@@ -224,12 +229,13 @@ export default function ParroProfileScreen() {
   const latestTag = useAppUpdateStore((s) => s.latestRelease?.tagName ?? null);
 
   const [activeBookTitle, setActiveBookTitle] = useState('未选择词书');
-  const [currentUnitNumber, setCurrentUnitNumber] = useState(1);
+  const [currentDayLabel, setCurrentDayLabel] = useState('Day 1');
   const [bookTotalWords, setBookTotalWords] = useState(0);
   const [bookLearnedCount, setBookLearnedCount] = useState(0);
   const [totalLearnedCount, setTotalLearnedCount] = useState(0);
   const [notebookCount, setNotebookCount] = useState(0);
-  const [activeDaysCount, setActiveDaysCount] = useState(1);
+  const [checkedInDaysCount, setCheckedInDaysCount] = useState(0);
+  const [consecutiveStreakDays, setConsecutiveStreakDays] = useState(0);
   const [bookMasteryDist, setBookMasteryDist] = useState({
     mastered: 0,
     known: 0,
@@ -251,14 +257,10 @@ export default function ParroProfileScreen() {
       let alive = true;
       void (async () => {
         try {
-          const [allProgress, allBooks, allListsGlobal, storedHome] = await Promise.all([
+          const [allProgress, allBooks, reviewOffsets] = await Promise.all([
             listAllWordProgress(),
             listWordBooks(),
-            listAllStudyLists(),
-            PluginKVStore.get<HomeRevealedProgressSnapshot>(
-              HOME_PROGRESS_PLUGIN_ID,
-              HOME_PROGRESS_KEY
-            ),
+            loadActiveReviewOffsets(),
           ]);
 
           const activeBook =
@@ -268,9 +270,7 @@ export default function ParroProfileScreen() {
             : [];
 
           const bookWordIdSet = new Set<string>();
-          let studiedListsCount = 0;
           for (const l of bookLists) {
-            if (l.firstStudiedDate) studiedListsCount += 1;
             for (const wid of l.wordIds) bookWordIdSet.add(wid);
           }
 
@@ -280,7 +280,6 @@ export default function ParroProfileScreen() {
           let bKnown = 0;
           let bFuzzy = 0;
           let bUnfamiliar = 0;
-          const days = new Set<string>();
 
           for (const p of allProgress) {
             let bucket: 'mastered' | 'known' | 'fuzzy' | 'unfamiliar' | null = null;
@@ -307,24 +306,36 @@ export default function ParroProfileScreen() {
                 else bUnfamiliar += 1;
               }
             }
+          }
 
-            if (p.lastStudiedAt > 0) {
-              const d = new Date(p.lastStudiedAt);
-              const m = String(d.getMonth() + 1).padStart(2, '0');
-              const day = String(d.getDate()).padStart(2, '0');
-              days.add(`${d.getFullYear()}-${m}-${day}`);
-            }
+          const todayLimit = todayDateKey();
+          let activeDayLabel = 'Day 1';
+          let activeBookDayDates: Record<string, string> = {};
+          if (activeBook) {
+            const loaded = await loadOrMigrateBookPlan({
+              bookId: activeBook.id,
+              lists: bookLists,
+              reviewIntervals: reviewOffsets,
+              dailyNewListQuota,
+              todayKey: todayLimit,
+              activateTodayIfNeeded: false,
+            });
+            activeBookDayDates = loaded.completedDayDates;
+            activeDayLabel = formatDayPillLabel(
+              loaded.activeDay,
+              loaded.completedDayDates[String(loaded.activeDay)]
+            );
           }
-          for (const l of allListsGlobal) {
-            if (l.firstStudiedDate && /^\d{4}-\d{2}-\d{2}$/.test(l.firstStudiedDate)) {
-              days.add(l.firstStudiedDate);
-            }
+
+          const allBookDayDates = await collectAllBooksDayCheckInDates();
+          if (activeBook) {
+            allBookDayDates[activeBook.id] = {
+              ...(allBookDayDates[activeBook.id] ?? {}),
+              ...activeBookDayDates,
+            };
           }
-          if (storedHome?.checkedDates) {
-            for (const [dk, flag] of Object.entries(storedHome.checkedDates)) {
-              if (flag && /^\d{4}-\d{2}-\d{2}$/.test(dk)) days.add(dk);
-            }
-          }
+          const fullDayCheckInDates = collectFullDayCheckInDates(allBookDayDates, todayLimit);
+          const streak = computeConsecutiveStreakDays(fullDayCheckInDates, todayLimit);
 
           if (!alive) return;
           const bookTotal =
@@ -332,18 +343,15 @@ export default function ParroProfileScreen() {
               ? bookWordIdSet.size
               : activeBook?.totalWords ?? 0;
           const bookLearned = bMastered + bKnown + bFuzzy + bUnfamiliar;
-          const unitNum =
-            bookLists.length > 0
-              ? Math.min(bookLists.length, Math.max(1, studiedListsCount > 0 ? studiedListsCount : 1))
-              : 1;
 
           setActiveBookTitle(activeBook?.title ?? '未选择词书');
-          setCurrentUnitNumber(unitNum);
+          setCurrentDayLabel(activeDayLabel);
           setBookTotalWords(bookTotal);
           setBookLearnedCount(bookLearned);
           setTotalLearnedCount(globalLearned);
           setNotebookCount(nb);
-          setActiveDaysCount(Math.max(1, days.size));
+          setCheckedInDaysCount(fullDayCheckInDates.length);
+          setConsecutiveStreakDays(streak);
           setBookMasteryDist({
             mastered: bMastered,
             known: bKnown,
@@ -357,7 +365,7 @@ export default function ParroProfileScreen() {
       return () => {
         alive = false;
       };
-    }, [activeBookId, planRevision, syncRefreshTick])
+    }, [activeBookId, dailyNewListQuota, planRevision, syncRefreshTick])
   );
 
   const bookRawPct =
@@ -431,7 +439,7 @@ export default function ParroProfileScreen() {
                 style={{ color: theme.textSecondary, fontSize: 12.5, marginTop: 2 }}
                 numberOfLines={1}
               >
-                {activeBookTitle} · 第 {currentUnitNumber} 单元
+                {activeBookTitle} · {currentDayLabel}
               </Text>
               <Text style={{ color: theme.textSecondary, fontSize: 12, marginTop: 1 }}>
                 已学 {bookLearnedCount} / {bookTotalWords} 词
@@ -461,9 +469,11 @@ export default function ParroProfileScreen() {
             </View>
             <View style={[styles.statBox, { backgroundColor: theme.semantic.peach.bg }]}>
               <Text style={[styles.statVal, { color: theme.semantic.peach.fg }]}>
-                {activeDaysCount}天
+                {checkedInDaysCount}天
               </Text>
-              <Text style={[styles.statLabel, { color: theme.semantic.peach.fg }]}>坚持天数</Text>
+              <Text style={[styles.statLabel, { color: theme.semantic.peach.fg }]}>
+                {consecutiveStreakDays > 0 ? `打卡 · 连续${consecutiveStreakDays}天` : '打卡天数'}
+              </Text>
             </View>
             <View style={[styles.statBox, { backgroundColor: theme.accentSoft }]}>
               <Text style={[styles.statVal, { color: theme.textPrimary }]}>

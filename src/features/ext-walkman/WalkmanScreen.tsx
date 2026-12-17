@@ -1,38 +1,37 @@
 /**
  * src/features/ext-walkman/WalkmanScreen.tsx
  * --------------------------------------------------------
- * 图5「单词听读 / 随身听」极简沉浸页（100% 跟随双主题）：
- *   - 顶栏：✕ 关闭 | 单词听读 | ⏱ 定时关闭
- *   - 居中：大号青色单词 + 音标胶囊 + 可显隐中文释义
- *   - 下部：1/N 进度 + 右侧圆形参数设置键（语速/播报遍数/循环）
- *   - 底栏：列表 | ← | ▶/⏸ | → | 👁 显隐释义
+ * 「单词听读 / 随身听」极简沉浸页（100% 跟随双主题，应用级 WalkmanService 驱动）：
+ *   - 顶栏：← 返回（后台播放开时不中断） | 单词听读 + 定时倒计时 | ⏱ 定时关闭
+ *   - 快捷模式栏：[只听英文 | 英文＋中文] + 独立 [拼写单词] 开关
+ *   - 居中：大号单词 + 实时逐字母拼写高亮条 + 音标 + 可显隐中文释义（显隐不影响朗读语言）
+ *   - 下部：1/N 进度 + 主动停止键 + 参数设置键（语言/拼写/自动下一词/后台播放/遍数/倍速/循环）
+ *   - 底栏：列表（含今日任务/指定List/生词本切换） | ← | ▶/⏸ | → | 👁 显隐释义
  */
 
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import {
   ActivityIndicator,
   FlatList,
   Modal,
   Pressable,
+  ScrollView,
   StyleSheet,
   Text,
   View,
 } from 'react-native';
 import { useLocalSearchParams, useRouter } from 'expo-router';
+import { SafeAreaView } from 'react-native-safe-area-context';
 
+import { LineIcon } from '@core/components/LineIcon';
 import { useAppStore, useAppTheme } from '@core/state/appStore';
 import { fontSize, radius, spacing } from '@core/theme/theme';
 
+import { walkmanService } from './WalkmanService';
 import {
-  WalkmanEngine,
-  loadWalkmanPrefs,
-  saveWalkmanPrefs,
-} from './engine';
-import { loadWalkmanTracks } from './tracks';
-import {
-  DEFAULT_WALKMAN_PREFS,
   type EnglishRepeat,
   type SleepMinutes,
+  type WalkmanLanguageMode,
   type WalkmanPrefs,
   type WalkmanRate,
   type WalkmanSnapshot,
@@ -43,17 +42,6 @@ import {
 const REPEAT_OPTIONS: readonly EnglishRepeat[] = [1, 2, 3];
 const RATE_OPTIONS: readonly WalkmanRate[] = [0.75, 1, 1.25, 1.5];
 const SLEEP_OPTIONS: readonly SleepMinutes[] = [0, 15, 30, 60];
-
-const INITIAL_SNAPSHOT: WalkmanSnapshot = {
-  status: 'idle',
-  phase: 'idle',
-  index: 0,
-  total: 0,
-  title: '',
-  current: null,
-  sleepRemainingMs: null,
-  error: null,
-};
 
 function firstParam(value: string | string[] | undefined): string {
   if (typeof value === 'string') return value;
@@ -77,15 +65,20 @@ export function WalkmanScreen() {
   const theme = useAppTheme();
   const router = useRouter();
   const params = useLocalSearchParams();
-  const accent = useAppStore((s) => s.settings.accent);
+  const appAccent = useAppStore((s) => s.settings.accent);
 
-  const listId = firstParam(params.listId).trim();
-  const source: WalkmanSource = listId.length > 0 ? 'list' : toSource(firstParam(params.source));
+  const initialListId = firstParam(params.listId).trim();
+  const initialSource: WalkmanSource =
+    initialListId.length > 0 ? 'list' : toSource(firstParam(params.source));
 
-  const engineRef = useRef<WalkmanEngine | null>(null);
-  const [snapshot, setSnapshot] = useState<WalkmanSnapshot>(INITIAL_SNAPSHOT);
-  const [prefs, setPrefs] = useState<WalkmanPrefs>(DEFAULT_WALKMAN_PREFS);
-  const [tracks, setTracks] = useState<WalkmanTrack[]>([]);
+  const [selectedSource, setSelectedSource] = useState<WalkmanSource>(initialSource);
+  const [selectedListId, setSelectedListId] = useState<string | null>(
+    initialListId.length > 0 ? initialListId : null
+  );
+
+  const [snapshot, setSnapshot] = useState<WalkmanSnapshot>(() => walkmanService.getSnapshot());
+  const [prefs, setPrefs] = useState<WalkmanPrefs>(() => walkmanService.getPrefs());
+  const [tracks, setTracks] = useState<readonly WalkmanTrack[]>(() => walkmanService.getTracks());
   const [loading, setLoading] = useState(true);
   const [showMeaning, setShowMeaning] = useState(true);
 
@@ -94,77 +87,104 @@ export function WalkmanScreen() {
   const [listModalOpen, setListModalOpen] = useState(false);
 
   const updatePrefs = useCallback((patch: Partial<WalkmanPrefs>) => {
-    setPrefs((prev) => {
-      const next = { ...prev, ...patch };
-      engineRef.current?.updatePrefs(next);
-      void saveWalkmanPrefs(next);
-      return next;
-    });
+    walkmanService.updatePrefs(patch);
+  }, []);
+
+  useEffect(() => {
+    walkmanService.onScreenMount();
+    const unsubSnap = walkmanService.subscribeSnapshot(setSnapshot);
+    const unsubPrefs = walkmanService.subscribePrefs(setPrefs);
+    const unsubTracks = walkmanService.subscribeTracks(setTracks);
+
+    return () => {
+      unsubSnap();
+      unsubPrefs();
+      unsubTracks();
+      // 仅取消订阅与通知服务离开页面：后台播放开启时绝不销毁正在播放的队列！
+      walkmanService.onScreenUnmount();
+    };
   }, []);
 
   useEffect(() => {
     let alive = true;
-    const engine = new WalkmanEngine();
-    const unsub = engine.subscribe((nextSnap) => {
-      if (alive) setSnapshot(nextSnap);
-    });
-    engineRef.current = engine;
-
-    (async () => {
-      setLoading(true);
-      try {
-        const [loadedPrefs, loaded] = await Promise.all([
-          loadWalkmanPrefs(),
-          loadWalkmanTracks(source, listId.length > 0 ? listId : null),
-        ]);
-        if (!alive) return;
-        setPrefs(loadedPrefs);
-        setTracks(loaded.tracks);
-        engine.updatePrefs(loadedPrefs);
-        engine.load(loaded.tracks, loaded.title);
-      } finally {
+    setLoading(true);
+    void walkmanService
+      .openSource(selectedSource, selectedListId)
+      .finally(() => {
         if (alive) setLoading(false);
-      }
-    })();
-
+      });
     return () => {
       alive = false;
-      unsub();
-      engine.dispose();
-      engineRef.current = null;
     };
-  }, [source, listId]);
+  }, [selectedSource, selectedListId]);
 
   const currentTrack = snapshot.current ?? tracks[snapshot.index] ?? null;
   const word = currentTrack?.word ?? null;
+  const effectiveAccent = prefs.accent || appAccent;
   const phonetic =
-    accent === 'uk'
+    effectiveAccent === 'uk'
       ? word?.phoneticUk ?? word?.phoneticUs ?? ''
       : word?.phoneticUs ?? word?.phoneticUk ?? '';
 
   const isPlaying = snapshot.status === 'playing';
+  const isPaused = snapshot.status === 'paused';
 
-  const handleClose = () => {
-    engineRef.current?.stop();
+  const handleBack = () => {
+    // 后台播放开启时返回首页继续播放；关闭时暂停并保留位置（由 onScreenUnmount 统一处理）
     if (router.canGoBack()) router.back();
     else router.replace('/');
   };
 
+  const handleSelectSource = (nextSrc: WalkmanSource) => {
+    setSelectedSource(nextSrc);
+    if (nextSrc !== 'list') {
+      setSelectedListId(null);
+    } else if (initialListId) {
+      setSelectedListId(initialListId);
+    }
+    setListModalOpen(false);
+  };
+
+  const phaseHint =
+    snapshot.phase === 'en'
+      ? '朗读英文'
+      : snapshot.phase === 'spell'
+        ? '逐字母拼写'
+        : snapshot.phase === 'pause'
+          ? '思考停顿'
+          : snapshot.phase === 'zh'
+            ? '中文释义'
+            : isPaused
+              ? '已暂停'
+              : snapshot.status === 'finished'
+                ? '本轮已完成'
+                : '点击播放开始听读';
+
   return (
-    <View style={[styles.container, { backgroundColor: theme.bg }]}>
-      {/* 顶栏：✕ | 单词听读 | ⏱ */}
+    <SafeAreaView style={[styles.container, { backgroundColor: theme.bg }]} edges={['top', 'bottom']}>
+      {/* 顶栏：← 返回 | 单词听读 | ⏱ 定时关闭 */}
       <View style={styles.topBar}>
-        <Pressable style={styles.iconBtn} hitSlop={8} onPress={handleClose}>
+        <Pressable style={styles.iconBtn} hitSlop={8} onPress={handleBack} accessibilityLabel="返回">
           <Text style={[styles.closeGlyph, { color: theme.textPrimary }]}>✕</Text>
         </Pressable>
 
         <View style={styles.titleWrap}>
-          <Text style={[styles.topTitle, { color: theme.textPrimary }]}>单词听读</Text>
-          {snapshot.sleepRemainingMs !== null && snapshot.sleepRemainingMs > 0 && (
-            <Text style={[styles.timerBadge, { color: theme.accent }]}>
-              {formatRemaining(snapshot.sleepRemainingMs)}
-            </Text>
-          )}
+          <Text style={[styles.topTitle, { color: theme.textPrimary }]} numberOfLines={1}>
+            {snapshot.title || '单词听读'}
+          </Text>
+          <View style={styles.subtitleRow}>
+            <Text style={[styles.subText, { color: theme.textSecondary }]}>{phaseHint}</Text>
+            {isPlaying && prefs.backgroundEnabled && (
+              <View style={[styles.bgBadge, { backgroundColor: theme.accentSoft }]}>
+                <Text style={{ color: theme.accent, fontSize: 10, fontWeight: '700' }}>后台可播</Text>
+              </View>
+            )}
+            {snapshot.sleepRemainingMs !== null && snapshot.sleepRemainingMs > 0 && (
+              <Text style={[styles.timerBadge, { color: theme.accent }]}>
+                ⏱ {formatRemaining(snapshot.sleepRemainingMs)}
+              </Text>
+            )}
+          </View>
         </View>
 
         <Pressable style={styles.iconBtn} hitSlop={8} onPress={() => setTimerModalOpen(true)}>
@@ -173,6 +193,84 @@ export function WalkmanScreen() {
           </Text>
         </Pressable>
       </View>
+
+      {/* 快捷模式栏：只听英文 / 英文＋中文 + 独立「拼写单词」开关 */}
+      <View style={styles.quickModeBar}>
+        <View style={[styles.langSegment, { backgroundColor: theme.sunken, borderColor: theme.cardBorder }]}>
+          {(
+            [
+              { key: 'en', label: '只听英文' },
+              { key: 'en_zh', label: '英文＋中文' },
+            ] as readonly { key: WalkmanLanguageMode; label: string }[]
+          ).map((item) => {
+            const active = prefs.languageMode === item.key;
+            return (
+              <Pressable
+                key={item.key}
+                style={[styles.langSegBtn, active && { backgroundColor: theme.accent }]}
+                onPress={() => updatePrefs({ languageMode: item.key })}
+              >
+                <Text
+                  style={{
+                    color: active ? theme.onAccent : theme.textSecondary,
+                    fontSize: 12.5,
+                    fontWeight: '700',
+                  }}
+                >
+                  {item.label}
+                </Text>
+              </Pressable>
+            );
+          })}
+        </View>
+
+        <Pressable
+          style={[
+            styles.spellPill,
+            {
+              backgroundColor: prefs.spellEnabled ? theme.accentSoft : theme.sunken,
+              borderColor: prefs.spellEnabled ? theme.accent : theme.cardBorder,
+            },
+          ]}
+          onPress={() => updatePrefs({ spellEnabled: !prefs.spellEnabled })}
+        >
+          <Text
+            style={{
+              color: prefs.spellEnabled ? theme.accent : theme.textSecondary,
+              fontSize: 12.5,
+              fontWeight: '700',
+            }}
+          >
+            拼写单词 {prefs.spellEnabled ? '开' : '关'}
+          </Text>
+        </Pressable>
+      </View>
+
+      {/* 错误提示（语音包缺失/引擎无响应/来源已删等可操作提示） */}
+      {snapshot.error ? (
+        <View style={[styles.errorBanner, { backgroundColor: theme.semantic.pink.bg, borderColor: theme.semantic.pink.border }]}>
+          <Text style={[styles.errorText, { color: theme.semantic.pink.fg }]}>{snapshot.error}</Text>
+          <View style={styles.errorActions}>
+            <Pressable
+              style={[styles.errorBtn, { backgroundColor: theme.card }]}
+              onPress={() => walkmanService.play()}
+            >
+              <Text style={{ color: theme.textPrimary, fontSize: 12, fontWeight: '600' }}>重试</Text>
+            </Pressable>
+            {prefs.languageMode === 'en_zh' && (
+              <Pressable
+                style={[styles.errorBtn, { backgroundColor: theme.card }]}
+                onPress={() => {
+                  updatePrefs({ languageMode: 'en' });
+                  walkmanService.play();
+                }}
+              >
+                <Text style={{ color: theme.accent, fontSize: 12, fontWeight: '600' }}>切至只听英文</Text>
+              </Pressable>
+            )}
+          </View>
+        </View>
+      ) : null}
 
       {/* 居中单词展示区 */}
       {loading ? (
@@ -185,11 +283,50 @@ export function WalkmanScreen() {
             {word.spelling}
           </Text>
 
+          {/* 拼写字母实时进度高亮 */}
+          {prefs.spellEnabled && snapshot.spellLetters.length > 0 && (
+            <View style={styles.spellRow}>
+              {snapshot.spellLetters.map((ch, idx) => {
+                const isCurrent = snapshot.phase === 'spell' && snapshot.spellLetterIndex === idx;
+                const isPassed = snapshot.phase === 'spell' && snapshot.spellLetterIndex > idx;
+                return (
+                  <View
+                    key={`${ch}_${idx}`}
+                    style={[
+                      styles.spellChip,
+                      {
+                        backgroundColor: isCurrent
+                          ? theme.accent
+                          : isPassed
+                            ? theme.accentSoft
+                            : theme.sunken,
+                      },
+                    ]}
+                  >
+                    <Text
+                      style={{
+                        color: isCurrent
+                          ? theme.onAccent
+                          : isPassed
+                            ? theme.accent
+                            : theme.textSecondary,
+                        fontSize: 13,
+                        fontWeight: '700',
+                      }}
+                    >
+                      {ch}
+                    </Text>
+                  </View>
+                );
+              })}
+            </View>
+          )}
+
           {phonetic.length > 0 && (
             <View style={styles.phoneticRow}>
               <View style={[styles.accentTag, { backgroundColor: theme.sunken }]}>
                 <Text style={{ color: theme.textSecondary, fontSize: 11 }}>
-                  {accent === 'uk' ? '英' : '美'}
+                  {effectiveAccent === 'uk' ? '英' : '美'}
                 </Text>
               </View>
               <Text style={[styles.phoneticText, { color: theme.textSecondary }]}>
@@ -206,13 +343,13 @@ export function WalkmanScreen() {
         </View>
       ) : (
         <View style={styles.centerStage}>
-          <Text style={{ color: theme.textSecondary }}>当前单元暂无可听读的单词</Text>
+          <Text style={{ color: theme.textSecondary }}>当前来源暂无可听读的单词</Text>
         </View>
       )}
 
-      {/* 下部进度 + 右侧参数键 */}
+      {/* 下部进度 + 参数键（仅保留底部播放/暂停键，不再显示多余停止按钮） */}
       <View style={styles.metaRow}>
-        <View style={styles.metaSpacer} />
+        <View style={styles.metaLeft} />
         <Text style={[styles.counterText, { color: theme.textSecondary }]}>
           <Text style={{ color: theme.textPrimary, fontWeight: '700' }}>
             {snapshot.total > 0 ? snapshot.index + 1 : 0}
@@ -223,39 +360,45 @@ export function WalkmanScreen() {
           <Pressable
             style={[styles.tuneBtn, { backgroundColor: theme.card, borderColor: theme.cardBorder }]}
             onPress={() => setSettingsModalOpen(true)}
+            accessibilityLabel="听读参数"
           >
             <Text style={{ color: theme.textPrimary, fontSize: 17 }}>⚙</Text>
           </Pressable>
         </View>
       </View>
 
-      {/* 底栏：列表 | ← | ▶ | → | 👁 */}
+      {/* 底栏：列表 | ← | ▶/⏸ | → | 👁 */}
       <View style={[styles.bottomControls, { borderTopColor: theme.divider }]}>
-        <Pressable style={styles.ctrlBtn} onPress={() => setListModalOpen(true)}>
+        <Pressable style={styles.ctrlBtn} onPress={() => setListModalOpen(true)} accessibilityLabel="听读列表">
           <Text style={[styles.ctrlIcon, { color: theme.textPrimary }]}>☰</Text>
         </Pressable>
 
-        <Pressable style={styles.ctrlBtn} onPress={() => engineRef.current?.prev()}>
+        <Pressable style={styles.ctrlBtn} onPress={() => walkmanService.prev()} accessibilityLabel="上一个单词">
           <Text style={[styles.ctrlIcon, { color: theme.textPrimary }]}>←</Text>
         </Pressable>
 
         <Pressable
           style={[styles.playCircle, { backgroundColor: theme.card, borderColor: theme.cardBorder }]}
           onPress={() => {
-            if (isPlaying) engineRef.current?.pause();
-            else engineRef.current?.play();
+            if (isPlaying) walkmanService.pause();
+            else walkmanService.play();
           }}
+          onLongPress={() => walkmanService.stop()}
+          accessibilityLabel={isPlaying ? '暂停播放' : '开始播放'}
         >
-          <Text style={[styles.playGlyph, { color: theme.textPrimary }]}>
-            {isPlaying ? '⏸' : '▶'}
-          </Text>
+          <LineIcon
+            name={isPlaying ? 'pause' : 'play'}
+            size={24}
+            color={theme.textPrimary}
+            filled
+          />
         </Pressable>
 
-        <Pressable style={styles.ctrlBtn} onPress={() => engineRef.current?.next()}>
+        <Pressable style={styles.ctrlBtn} onPress={() => walkmanService.next()} accessibilityLabel="下一个单词">
           <Text style={[styles.ctrlIcon, { color: theme.textPrimary }]}>→</Text>
         </Pressable>
 
-        <Pressable style={styles.ctrlBtn} onPress={() => setShowMeaning((v) => !v)}>
+        <Pressable style={styles.ctrlBtn} onPress={() => setShowMeaning((v) => !v)} accessibilityLabel="显隐释义">
           <Text style={[styles.ctrlIcon, { color: showMeaning ? theme.textPrimary : theme.textTertiary }]}>
             👁
           </Text>
@@ -294,64 +437,203 @@ export function WalkmanScreen() {
       <Modal visible={settingsModalOpen} transparent animationType="fade" onRequestClose={() => setSettingsModalOpen(false)}>
         <Pressable style={styles.sheetOverlay} onPress={() => setSettingsModalOpen(false)}>
           <Pressable style={[styles.sheetCard, { backgroundColor: theme.card }]} onPress={() => undefined}>
-            <Text style={[styles.sheetTitle, { color: theme.textPrimary }]}>听读参数</Text>
+            <ScrollView showsVerticalScrollIndicator={false} style={{ maxHeight: 520 }}>
+              <Text style={[styles.sheetTitle, { color: theme.textPrimary }]}>听读参数</Text>
 
-            <Text style={[styles.label, { color: theme.textSecondary }]}>英文朗读遍数</Text>
-            <View style={styles.pillRow}>
-              {REPEAT_OPTIONS.map((rep) => {
-                const active = prefs.englishRepeat === rep;
-                return (
-                  <Pressable
-                    key={rep}
-                    style={[styles.pill, { backgroundColor: active ? theme.accent : theme.sunken }]}
-                    onPress={() => updatePrefs({ englishRepeat: rep })}
-                  >
-                    <Text style={{ color: active ? theme.onAccent : theme.textPrimary, fontWeight: '600' }}>
-                      {rep} 遍
+              <Text style={[styles.label, { color: theme.textSecondary }]}>播报语言（下个词生效）</Text>
+              <View style={styles.pillRow}>
+                {(
+                  [
+                    { key: 'en', label: '只听英文' },
+                    { key: 'en_zh', label: '英文＋中文' },
+                  ] as readonly { key: WalkmanLanguageMode; label: string }[]
+                ).map((item) => {
+                  const active = prefs.languageMode === item.key;
+                  return (
+                    <Pressable
+                      key={item.key}
+                      style={[styles.pill, { backgroundColor: active ? theme.accent : theme.sunken }]}
+                      onPress={() => updatePrefs({ languageMode: item.key })}
+                    >
+                      <Text style={{ color: active ? theme.onAccent : theme.textPrimary, fontWeight: '600' }}>
+                        {item.label}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+
+              <Text style={[styles.label, { color: theme.textSecondary, marginTop: 14 }]}>英文朗读遍数</Text>
+              <View style={styles.pillRow}>
+                {REPEAT_OPTIONS.map((rep) => {
+                  const active = prefs.englishRepeat === rep;
+                  return (
+                    <Pressable
+                      key={rep}
+                      style={[styles.pill, { backgroundColor: active ? theme.accent : theme.sunken }]}
+                      onPress={() => updatePrefs({ englishRepeat: rep })}
+                    >
+                      <Text style={{ color: active ? theme.onAccent : theme.textPrimary, fontWeight: '600' }}>
+                        {rep} 遍
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+
+              <Text style={[styles.label, { color: theme.textSecondary, marginTop: 14 }]}>英美口音</Text>
+              <View style={styles.pillRow}>
+                {(
+                  [
+                    { key: 'us', label: '美音 (en-US)' },
+                    { key: 'uk', label: '英音 (en-GB)' },
+                  ] as const
+                ).map((item) => {
+                  const active = prefs.accent === item.key;
+                  return (
+                    <Pressable
+                      key={item.key}
+                      style={[styles.pill, { backgroundColor: active ? theme.accent : theme.sunken }]}
+                      onPress={() => updatePrefs({ accent: item.key })}
+                    >
+                      <Text style={{ color: active ? theme.onAccent : theme.textPrimary, fontWeight: '600' }}>
+                        {item.label}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+
+              <Text style={[styles.label, { color: theme.textSecondary, marginTop: 14 }]}>播报倍速</Text>
+              <View style={styles.pillRow}>
+                {RATE_OPTIONS.map((rate) => {
+                  const active = prefs.rate === rate;
+                  return (
+                    <Pressable
+                      key={rate}
+                      style={[styles.pill, { backgroundColor: active ? theme.accent : theme.sunken }]}
+                      onPress={() => updatePrefs({ rate })}
+                    >
+                      <Text style={{ color: active ? theme.onAccent : theme.textPrimary, fontWeight: '600' }}>
+                        {rate}x
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+
+              <View style={{ gap: 10, marginTop: 16 }}>
+                <Pressable
+                  style={[styles.toggleRow, { backgroundColor: theme.sunken }]}
+                  onPress={() => updatePrefs({ spellEnabled: !prefs.spellEnabled })}
+                >
+                  <View>
+                    <Text style={{ color: theme.textPrimary, fontWeight: '600' }}>拼写单词</Text>
+                    <Text style={{ color: theme.textTertiary, fontSize: 11, marginTop: 2 }}>
+                      英文读完后逐个字母拼读一遍
                     </Text>
-                  </Pressable>
-                );
-              })}
-            </View>
+                  </View>
+                  <Text style={{ color: prefs.spellEnabled ? theme.accent : theme.textTertiary, fontWeight: '700' }}>
+                    {prefs.spellEnabled ? '已开启' : '已关闭'}
+                  </Text>
+                </Pressable>
 
-            <Text style={[styles.label, { color: theme.textSecondary, marginTop: 16 }]}>播报倍速</Text>
-            <View style={styles.pillRow}>
-              {RATE_OPTIONS.map((rate) => {
-                const active = prefs.rate === rate;
-                return (
-                  <Pressable
-                    key={rate}
-                    style={[styles.pill, { backgroundColor: active ? theme.accent : theme.sunken }]}
-                    onPress={() => updatePrefs({ rate })}
-                  >
-                    <Text style={{ color: active ? theme.onAccent : theme.textPrimary, fontWeight: '600' }}>
-                      {rate}x
+                <Pressable
+                  style={[styles.toggleRow, { backgroundColor: theme.sunken }]}
+                  onPress={() => updatePrefs({ autoAdvance: !prefs.autoAdvance })}
+                >
+                  <View>
+                    <Text style={{ color: theme.textPrimary, fontWeight: '600' }}>自动播放下一词</Text>
+                    <Text style={{ color: theme.textTertiary, fontSize: 11, marginTop: 2 }}>
+                      关闭时播完当前词后停在原词
                     </Text>
-                  </Pressable>
-                );
-              })}
-            </View>
+                  </View>
+                  <Text style={{ color: prefs.autoAdvance ? theme.accent : theme.textTertiary, fontWeight: '700' }}>
+                    {prefs.autoAdvance ? '已开启' : '已关闭'}
+                  </Text>
+                </Pressable>
 
-            <Pressable
-              style={[styles.toggleRow, { backgroundColor: theme.sunken, marginTop: 16 }]}
-              onPress={() => updatePrefs({ loop: !prefs.loop })}
-            >
-              <Text style={{ color: theme.textPrimary, fontWeight: '500' }}>列表循环播放</Text>
-              <Text style={{ color: prefs.loop ? theme.accent : theme.textTertiary, fontWeight: '700' }}>
-                {prefs.loop ? '已开启' : '已关闭'}
-              </Text>
-            </Pressable>
+                <Pressable
+                  style={[styles.toggleRow, { backgroundColor: theme.sunken }]}
+                  onPress={() => updatePrefs({ loop: !prefs.loop })}
+                >
+                  <View>
+                    <Text style={{ color: theme.textPrimary, fontWeight: '600' }}>列表循环播放</Text>
+                    <Text style={{ color: theme.textTertiary, fontSize: 11, marginTop: 2 }}>
+                      仅在自动播放开启时控制末词是否回第一词
+                    </Text>
+                  </View>
+                  <Text style={{ color: prefs.loop ? theme.accent : theme.textTertiary, fontWeight: '700' }}>
+                    {prefs.loop ? '已开启' : '已关闭'}
+                  </Text>
+                </Pressable>
+
+                <Pressable
+                  style={[styles.toggleRow, { backgroundColor: theme.sunken }]}
+                  onPress={() => updatePrefs({ backgroundEnabled: !prefs.backgroundEnabled })}
+                >
+                  <View>
+                    <Text style={{ color: theme.textPrimary, fontWeight: '600' }}>后台播放</Text>
+                    <Text style={{ color: theme.textTertiary, fontSize: 11, marginTop: 2 }}>
+                      开启后切页面或锁屏继续播报，关闭时离开即暂停
+                    </Text>
+                  </View>
+                  <Text style={{ color: prefs.backgroundEnabled ? theme.accent : theme.textTertiary, fontWeight: '700' }}>
+                    {prefs.backgroundEnabled ? '已开启' : '已关闭'}
+                  </Text>
+                </Pressable>
+
+                {(isPlaying || isPaused) && (
+                  <Pressable
+                    style={[styles.toggleRow, { backgroundColor: theme.semantic.pink.bg }]}
+                    onPress={() => {
+                      walkmanService.stop();
+                      setSettingsModalOpen(false);
+                    }}
+                  >
+                    <View>
+                      <Text style={{ color: theme.semantic.pink.fg, fontWeight: '600' }}>结束后台播报</Text>
+                      <Text style={{ color: theme.textSecondary, fontSize: 11, marginTop: 2 }}>
+                        释放后台服务并关闭通知栏媒体卡片（也可长按底部暂停键）
+                      </Text>
+                    </View>
+                  </Pressable>
+                )}
+              </View>
+            </ScrollView>
           </Pressable>
         </Pressable>
       </Modal>
 
-      {/* 播放列表弹窗 */}
+      {/* 播放列表与来源切换弹窗 */}
       <Modal visible={listModalOpen} transparent animationType="fade" onRequestClose={() => setListModalOpen(false)}>
         <Pressable style={styles.sheetOverlay} onPress={() => setListModalOpen(false)}>
           <Pressable style={[styles.listSheet, { backgroundColor: theme.card }]} onPress={() => undefined}>
             <Text style={[styles.sheetTitle, { color: theme.textPrimary }]}>
               听读列表（{tracks.length} 词）
             </Text>
+            <View style={[styles.pillRow, { marginBottom: 12 }]}>
+              {(
+                [
+                  { key: 'today' as const, label: '今日任务' },
+                  ...(initialListId ? [{ key: 'list' as const, label: '当前单元' }] : []),
+                  { key: 'notebook' as const, label: '生词本' },
+                ]
+              ).map((item) => {
+                const active = selectedSource === item.key;
+                return (
+                  <Pressable
+                    key={item.key}
+                    style={[styles.sourcePill, { backgroundColor: active ? theme.accent : theme.sunken }]}
+                    onPress={() => handleSelectSource(item.key)}
+                  >
+                    <Text style={{ color: active ? theme.onAccent : theme.textPrimary, fontSize: 12, fontWeight: '600' }}>
+                      {item.label}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
             <FlatList
               data={tracks}
               keyExtractor={(item) => item.word.id}
@@ -361,7 +643,7 @@ export function WalkmanScreen() {
                   <Pressable
                     style={[styles.trackRow, { borderBottomColor: theme.divider }]}
                     onPress={() => {
-                      engineRef.current?.jumpTo(index);
+                      walkmanService.jumpTo(index);
                       setListModalOpen(false);
                     }}
                   >
@@ -375,7 +657,7 @@ export function WalkmanScreen() {
                       {index + 1}. {item.word.spelling}
                     </Text>
                     <Text style={{ color: theme.textSecondary, fontSize: 12 }} numberOfLines={1}>
-                      {item.zhText}
+                      {item.zhText || '（无中文释义）'}
                     </Text>
                   </Pressable>
                 );
@@ -384,7 +666,7 @@ export function WalkmanScreen() {
           </Pressable>
         </Pressable>
       </Modal>
-    </View>
+    </SafeAreaView>
   );
 }
 
@@ -395,7 +677,7 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'space-between',
     paddingHorizontal: spacing.lg,
-    paddingVertical: 12,
+    paddingVertical: 10,
   },
   iconBtn: {
     width: 38,
@@ -404,10 +686,62 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   closeGlyph: { fontSize: 22 },
-  titleWrap: { alignItems: 'center' },
+  titleWrap: { flex: 1, alignItems: 'center', paddingHorizontal: 8 },
   topTitle: { fontSize: fontSize.title, fontWeight: '600' },
-  timerBadge: { fontSize: 11, marginTop: 2 },
+  subtitleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    marginTop: 2,
+  },
+  subText: { fontSize: 11.5 },
+  bgBadge: {
+    paddingHorizontal: 6,
+    paddingVertical: 1,
+    borderRadius: radius.pill,
+  },
+  timerBadge: { fontSize: 11, fontWeight: '600' },
   timerIcon: { fontSize: 20 },
+  quickModeBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 10,
+    paddingHorizontal: spacing.lg,
+    paddingVertical: 6,
+  },
+  langSegment: {
+    flexDirection: 'row',
+    borderRadius: radius.pill,
+    borderWidth: StyleSheet.hairlineWidth,
+    padding: 3,
+  },
+  langSegBtn: {
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    borderRadius: radius.pill,
+  },
+  spellPill: {
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    borderRadius: radius.pill,
+    borderWidth: 1,
+  },
+  errorBanner: {
+    marginHorizontal: spacing.lg,
+    marginTop: 6,
+    padding: 12,
+    borderRadius: radius.md,
+    borderWidth: StyleSheet.hairlineWidth,
+    gap: 8,
+  },
+  errorText: { fontSize: 12.5, lineHeight: 18 },
+  errorActions: { flexDirection: 'row', gap: 8 },
+  errorBtn: {
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    borderRadius: radius.pill,
+  },
   centerStage: {
     flex: 1,
     alignItems: 'center',
@@ -419,6 +753,21 @@ const styles = StyleSheet.create({
     fontWeight: '600',
     textAlign: 'center',
     letterSpacing: 0.4,
+  },
+  spellRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    justifyContent: 'center',
+    gap: 6,
+    marginTop: 14,
+  },
+  spellChip: {
+    minWidth: 26,
+    height: 28,
+    paddingHorizontal: 6,
+    borderRadius: 8,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   phoneticRow: {
     flexDirection: 'row',
@@ -444,7 +793,13 @@ const styles = StyleSheet.create({
     paddingHorizontal: spacing.xl,
     paddingBottom: 16,
   },
-  metaSpacer: { flex: 1 },
+  metaLeft: { flex: 1, alignItems: 'flex-start' },
+  stopPill: {
+    paddingHorizontal: 12,
+    paddingVertical: 7,
+    borderRadius: radius.pill,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
   counterText: { fontSize: 13 },
   metaRight: { flex: 1, alignItems: 'flex-end' },
   tuneBtn: {
@@ -494,7 +849,7 @@ const styles = StyleSheet.create({
     borderTopLeftRadius: 22,
     borderTopRightRadius: 22,
     padding: 20,
-    maxHeight: '68%',
+    maxHeight: '72%',
   },
   sheetTitle: { fontSize: 16, fontWeight: '700', marginBottom: 14 },
   label: { fontSize: 12, fontWeight: '600', marginBottom: 8 },
@@ -502,6 +857,11 @@ const styles = StyleSheet.create({
   pill: {
     paddingHorizontal: 16,
     paddingVertical: 9,
+    borderRadius: radius.pill,
+  },
+  sourcePill: {
+    paddingHorizontal: 13,
+    paddingVertical: 7,
     borderRadius: radius.pill,
   },
   toggleRow: {

@@ -14,19 +14,19 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import { audioService } from '@core/audio/AudioService';
-import type { PracticeMode, StudyList, Word } from '@core/contracts/types';
+import type { PracticeMode, Word } from '@core/contracts/types';
 import { getDeviceId } from '@core/database/schema';
 import {
   consumeExtraWordsForDate,
   formatDateKey,
-  studyListRepository,
   wordProgressRepository,
 } from '@core/database/repositories';
 import { eventBus } from '@core/event-bus/EventBus';
+import { applyFeedbackToProgress } from '@core/scheduler/EbbinghausScheduler';
 import {
-  applyFeedbackToProgress,
-  ebbinghausScheduler,
-} from '@core/scheduler/EbbinghausScheduler';
+  completeStudyUnit,
+  saveUnitRevealProgress,
+} from '@core/scheduler/flexiblePlanRepository';
 import { useAppStore } from '@core/state/appStore';
 
 import { loadStudySession } from './sessionData';
@@ -77,28 +77,55 @@ function colorTagToFeedback(tag: string): StudyFeedback | undefined {
   return undefined;
 }
 
-/** 整组收尾：List 状态落库 + 广播完成事件 */
-async function finalizeStudySession(payload: SessionPayload, dateKey: string): Promise<void> {
-  for (const list of payload.lists) {
-    const touched = payload.items.some((item) => item.listId === list.id);
-    if (!touched) continue;
-
-    const isNewList = list.firstStudiedDate === undefined || list.firstStudiedDate === dateKey;
-    if (isNewList) {
-      // 新学 List：登记首学日期（否则刷新后会被判定为「未开始」而重复排进今日计划）
-      if (list.firstStudiedDate === undefined) {
-        const record: StudyList = { ...list, firstStudiedDate: dateKey };
-        await studyListRepository.upsert(record);
-      }
-    } else {
-      // 复习 List：把今天到期的艾宾浩斯阶段打勾
-      const dueStages = ebbinghausScheduler.getDueStages(list, dateKey);
-      for (const stage of dueStages) {
-        await studyListRepository.markReviewStageCompleted(list.id, stage, dateKey);
+/**
+ * 整组收尾：
+ * - 指定 List 练习绝不自动代打卡或登记整日完成；
+ * - 今日任务模式：严格校验某单元的全部词均已完成反馈（绝不凭 touched 误判整组完成，
+ *   也不会因跨组词去重而误把另一组标为已完成），并通过与首页共用的 completeStudyUnit 落盘。
+ */
+async function finalizeStudySession(
+  payload: SessionPayload,
+  feedbackById: FeedbackMap,
+  dateKey: string
+): Promise<void> {
+  if (!payload.isTargetedListPractice && payload.planContext) {
+    const { bookId, activeDay, lists, reviewIntervals, dailyNewListQuota, units } =
+      payload.planContext;
+    // 仅记录本次会话中真正被学习过且归属该 listId 的词，避免去重跨组误判
+    const completedWordIdsByList = new Map<string, Set<string>>();
+    for (const item of payload.items) {
+      if (feedbackById[item.key] === undefined) continue;
+      if (item.listId) {
+        const set = completedWordIdsByList.get(item.listId) ?? new Set<string>();
+        set.add(item.word.id);
+        completedWordIdsByList.set(item.listId, set);
       }
     }
 
-    await eventBus.emit('list:completed', { listId: list.id, date: dateKey });
+    for (const unit of units) {
+      if (!unit.listId || unit.wordIds.length === 0) continue;
+      const doneInThisList = completedWordIdsByList.get(unit.listId);
+      if (!doneInThisList) continue;
+      const allWordsCompleted = unit.wordIds.every((wid) => doneInThisList.has(wid));
+      if (!allWordsCompleted) continue;
+
+      const revealedWordIds: Record<string, boolean> = {};
+      for (const wid of unit.wordIds) revealedWordIds[wid] = true;
+
+      await completeStudyUnit({
+        bookId,
+        day: activeDay,
+        unit,
+        lists,
+        reviewIntervals,
+        dailyNewListQuota,
+        todayKey: dateKey,
+        source: 'study_session',
+        revealedWordIds,
+      });
+
+      await eventBus.emit('list:completed', { listId: unit.listId, date: dateKey });
+    }
   }
 
   await eventBus.emit('session:finished', { studiedCount: payload.items.length, date: dateKey });
@@ -114,7 +141,6 @@ export function useStudySession(options: UseStudySessionOptions): StudySessionCo
   const [feedbackById, setFeedbackById] = useState<FeedbackMap>(EMPTY_FEEDBACK);
 
   const finishedRef = useRef(false);
-  const startedListIdsRef = useRef<Set<string>>(new Set());
   const practiceModeRef = useRef<PracticeMode>(practiceMode);
   practiceModeRef.current = practiceMode;
 
@@ -124,7 +150,6 @@ export function useStudySession(options: UseStudySessionOptions): StudySessionCo
 
   const load = useCallback(async () => {
     finishedRef.current = false;
-    startedListIdsRef.current = new Set();
     setStatus('loading');
     setErrorMessage(null);
     setFeedbackById(EMPTY_FEEDBACK);
@@ -132,11 +157,6 @@ export function useStudySession(options: UseStudySessionOptions): StudySessionCo
 
     try {
       const loaded = await loadStudySession({ dateKey, bookId, dailyNewListQuota, listId });
-      for (const list of loaded.lists) {
-        if (list.firstStudiedDate !== undefined) {
-          startedListIdsRef.current.add(list.id);
-        }
-      }
 
       const entries = await Promise.all(
         loaded.items.map(async (item) => {
@@ -207,13 +227,19 @@ export function useStudySession(options: UseStudySessionOptions): StudySessionCo
           mode: practiceModeRef.current,
         });
 
-        // 若属于新学 List，背下第一个词即刻锁定该 List 首学日期（防止中途退出丢失计划进度）
-        if (item.listId !== null && !startedListIdsRef.current.has(item.listId) && payload !== null) {
-          const targetList = payload.lists.find((l) => l.id === item.listId);
-          if (targetList !== undefined && targetList.firstStudiedDate === undefined) {
-            startedListIdsRef.current.add(item.listId);
-            targetList.firstStudiedDate = dateKey;
-            await studyListRepository.upsert({ ...targetList, firstStudiedDate: dateKey });
+        // 首个词反馈仅记录「已开始」（写入单元揭词进度，绝不提前登记首学完成或打卡）
+        if (
+          !payload?.isTargetedListPractice &&
+          payload?.planContext &&
+          item.listId !== null
+        ) {
+          const matchingUnit = payload.planContext.units.find((u) => u.listId === item.listId);
+          if (matchingUnit) {
+            void saveUnitRevealProgress({
+              bookId: payload.planContext.bookId,
+              unitId: matchingUnit.id,
+              revealedWordIds: { [item.word.id]: true },
+            });
           }
         }
 
@@ -236,10 +262,10 @@ export function useStudySession(options: UseStudySessionOptions): StudySessionCo
     if (!allDone) return;
 
     finishedRef.current = true;
-    void finalizeStudySession(payload, dateKey)
+    void finalizeStudySession(payload, feedbackById, dateKey)
       .then(() => {
         setStatus('finished');
-        // 让首页今日任务 / 明日加餐计数立刻反映最新进度
+        useAppStore.getState().bumpPlanRevision();
         void useAppStore.getState().refreshToday();
       })
       .catch((error: unknown) => {

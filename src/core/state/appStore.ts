@@ -35,6 +35,7 @@ import { loadActiveReviewOffsets } from '../scheduler/reviewScheduleConfig';
 import { syncDailyReminders } from '../notifications/ReminderService';
 import { bootstrapAllPlugins } from '../../features/registerAllPlugins';
 import { audioService } from '../audio/AudioService';
+import { eventBus } from '../event-bus/EventBus';
 import { useUserContentStore } from './userContentStore';
 import {
   DEFAULT_THEME_SEED,
@@ -276,6 +277,11 @@ export const useAppStore = create<AppStoreState>()((set, get) => ({
       await bootstrapAllPlugins();
       void audioService.init();
 
+      // 跨设备 WebDAV 同步或离线导入完成后，统一刷新今日任务（不触发词书重排清缓存）
+      eventBus.on('sync:completed', () => {
+        void get().refreshToday();
+      });
+
       await get().refreshToday();
       set({ bootstrapStatus: 'ready' });
     })().catch((error: unknown) => {
@@ -382,7 +388,7 @@ export const useAppStore = create<AppStoreState>()((set, get) => ({
 
   setDailyNewListQuota: (quota) => {
     const settings = { ...get().settings, dailyNewListQuota: normalizeQuota(quota) };
-    set({ settings });
+    set((state) => ({ settings, planRevision: state.planRevision + 1 }));
     persistSettings(settings);
     void get().refreshToday();
   },

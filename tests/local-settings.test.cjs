@@ -113,18 +113,24 @@ test('WebDavSyncEngine syncs unfamiliar_count with independent unfamiliar_update
       revealedByUnitKey: { '2026-12-16:new_list_1': { w1: true, w2: true } },
       checkedUnitIds: { new_list_0: true },
       checkedDates: { '2026-12-15': true },
+      dayCheckInDatesByBookId: { book_cet4: { '1': '2026-12-17' } },
       updatedAt: 100,
     },
     {
       revealedByUnitKey: { '2026-12-16:new_list_1': { w2: true, w3: true } },
       checkedUnitIds: { new_list_1: true },
       checkedDates: { '2026-12-16': true, bad_date: true },
+      dayCheckInDatesByBookId: { book_cet4: { '1': '2026-12-16', '2': '2026-12-17' }, book_ielts: { '1': '2026-12-14' } },
       updatedAt: 200,
     }
   );
   assert.deepEqual(merged.revealedByUnitKey['2026-12-16:new_list_1'], { w1: true, w2: true, w3: true });
   assert.deepEqual(merged.checkedUnitIds, { new_list_0: true, new_list_1: true });
   assert.deepEqual(merged.checkedDates, { '2026-12-15': true, '2026-12-16': true });
+  assert.deepEqual(merged.dayCheckInDatesByBookId, {
+    book_cet4: { '1': '2026-12-16', '2': '2026-12-17' },
+    book_ielts: { '1': '2026-12-14' },
+  });
   assert.equal(merged.updatedAt, 200);
 });
 
@@ -646,10 +652,92 @@ test('markStudyListFirstStudied persists first_studied_date to sync_oplog idempo
 
   const homeSrc = readFileSync('app/(tabs)/index.tsx', 'utf8');
   assert.match(homeSrc, /isRevealed=\{Boolean\(unmaskedIds\[item\.id\]\)\}/);
-  assert.match(homeSrc, /await persistHomeProgressNow\(\)/);
-  assert.match(homeSrc, /await markStudyListFirstStudied\(/);
+  assert.match(homeSrc, /await completeStudyUnit\(/);
   assert.ok(
-    homeSrc.indexOf('await persistHomeProgressNow()') < homeSrc.indexOf("await eventBus.emit('session:finished'"),
-    'Check-in must persist checkedUnitIds/checkedDates before emitting session:finished'
+    homeSrc.indexOf('await completeStudyUnit(') < homeSrc.indexOf("await eventBus.emit('session:finished'"),
+    'Check-in must atomically commit plan facts + study_lists + home snapshot via completeStudyUnit before emitting session:finished'
   );
+});
+
+test('bookPlanCalendar records date only after full day check-in, lands on Day 2 today, and auto-advances without cross-book pollution', () => {
+  const schedMod = {};
+  new Function(
+    'exports',
+    'require',
+    ts.transpileModule(readFileSync('src/core/scheduler/EbbinghausScheduler.ts', 'utf8'), {
+      compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+    }).outputText
+  )(schedMod, () => ({}));
+
+  const calMod = {};
+  new Function(
+    'exports',
+    'require',
+    ts.transpileModule(readFileSync('src/core/scheduler/bookPlanCalendar.ts', 'utf8'), {
+      compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+    }).outputText
+  )(calMod, id => {
+    if (id === './EbbinghausScheduler') return schedMod;
+    throw Error('Missing stub ' + id);
+  });
+
+  const lists = [
+    { id: 'cet4_l1', bookId: 'cet4', listIndex: 1, title: 'List 1', wordIds: ['w1', 'w2'], completedReviewStages: [], updatedAt: 100 },
+    { id: 'cet4_l2', bookId: 'cet4', listIndex: 2, title: 'List 2', wordIds: ['w3', 'w4'], completedReviewStages: [], updatedAt: 100 },
+    { id: 'cet4_l3', bookId: 'cet4', listIndex: 3, title: 'List 3', wordIds: ['w5', 'w6'], completedReviewStages: [], updatedAt: 100 },
+  ];
+  const intervals = [1, 2, 3, 4];
+
+  // 1. Day 1 checked in on Dec 16; Day 2 has List 2 checked in but List 1 (1天后) NOT checked in yet -> only Day 1 has a date!
+  const resolved = calMod.resolveBookCompletedDayDates({
+    lists,
+    reviewIntervals: intervals,
+    savedCompletedDayDates: null,
+    checkedUnitIds: { new_cet4_l1: true, new_cet4_l2: true },
+    revealedByUnitKey: {
+      '2026-12-16:new_cet4_l1': { w1: true, w2: true },
+      '2026-12-18:new_cet4_l2': { w3: true, w4: true },
+    },
+    todayKey: '2026-12-17',
+  });
+  assert.deepEqual(resolved.completedDayDates, { '1': '2026-12-16' });
+  assert.equal(resolved.completedDayDates['2'], undefined, 'Unfinished Day 2 must NOT display a check-in date');
+  assert.equal(resolved.shouldPersist, true);
+
+  // 2. Today (2026-12-17) lands strictly on Day 2 (idx=1: List 2 + List 1 1天后), NEVER Day 3!
+  assert.equal(calMod.computeAutoActiveDayIndex(resolved.completedDayDates, '2026-12-17', 20), 1);
+
+  // 3. Completing both List 2 and List 1 (1天后) completes Day 2 -> stays on Day 2 today, auto-advances to Day 3 tomorrow!
+  assert.equal(calMod.isDayFullyCheckedIn(lists, intervals, 1, { new_cet4_l2: true }), false);
+  assert.equal(calMod.isDayFullyCheckedIn(lists, intervals, 1, { new_cet4_l2: true, rev_cet4_l1_s0: true }), true);
+  const afterDay2 = { '1': '2026-12-16', '2': '2026-12-17' };
+  assert.equal(calMod.computeAutoActiveDayIndex(afterDay2, '2026-12-17', 20), 1, 'Stays on Day 2 on the same day it was completed');
+  assert.equal(calMod.computeAutoActiveDayIndex(afterDay2, '2026-12-18', 20), 2, 'Auto-advances to Day 3 next morning');
+  assert.equal(calMod.computeAutoActiveDayIndex(afterDay2, '2026-12-23', 20), 2, 'Does not skip Day 3 even after a 5-day break');
+
+  // 3b. Even if Day 2 had an accidental 2026-12-16 key AND a 2026-12-17/2026-12-18 key, Day 2 infers LATEST (2026-12-17) and stays on Day 2 today!
+  const bothDone = calMod.resolveBookCompletedDayDates({
+    lists,
+    reviewIntervals: intervals,
+    savedCompletedDayDates: null,
+    checkedUnitIds: { new_cet4_l1: true, new_cet4_l2: true, rev_cet4_l1_s0: true },
+    revealedByUnitKey: {
+      '2026-12-16:new_cet4_l1': { w1: true, w2: true },
+      '2026-12-16:new_cet4_l2': { w3: true, w4: true },
+      '2026-12-17:new_cet4_l2': { w3: true, w4: true },
+      '2026-12-16:rev_cet4_l1_s0': { w1: true, w2: true },
+    },
+    todayKey: '2026-12-17',
+  });
+  assert.deepEqual(bothDone.completedDayDates, { '1': '2026-12-16', '2': '2026-12-17' });
+  assert.equal(calMod.computeAutoActiveDayIndex(bothDone.completedDayDates, '2026-12-17', 20), 1, 'Stays on Day 2 today');
+  assert.equal(calMod.computeAutoActiveDayIndex(bothDone.completedDayDates, '2026-12-18', 20), 2, 'Advances to Day 3 tomorrow');
+
+  // 4. Preserves Day 2 revealed words regardless of legacy date prefix
+  const preserved = calMod.collectRevealedForUnit(
+    { '2026-12-18:new_cet4_l2': { w3: true, w4: true } },
+    '2026-12-17:new_cet4_l2',
+    'new_cet4_l2'
+  );
+  assert.deepEqual(preserved, { w3: true, w4: true });
 });

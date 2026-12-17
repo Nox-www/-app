@@ -22,6 +22,7 @@ import { audioService } from '@core/audio/AudioService';
 import type { MediaEpisode, SubtitleCue } from '@core/contracts/types';
 import { PluginKVStore } from '@core/database/PluginKVStore';
 import { shortHash } from '@core/database/repositories';
+import { eventBus } from '@core/event-bus/EventBus';
 
 import {
   isRemoteTtsReady,
@@ -154,6 +155,15 @@ export class MiraaStudioEngine {
   private estimateTimer: ReturnType<typeof setInterval> | null = null;
   private boundaryReceived = false;
   private loopMode: StudioLoopMode = 'off';
+  private unsubAudioFocus: (() => void) | null = null;
+
+  constructor() {
+    this.unsubAudioFocus = eventBus.on('audio:focus-claim', ({ owner }) => {
+      if (owner === 'walkman' && this.snapshot.status === 'playing') {
+        this.pause();
+      }
+    });
+  }
 
   public setLoopMode(mode: StudioLoopMode): void {
     this.loopMode = mode;
@@ -260,6 +270,7 @@ export class MiraaStudioEngine {
   public play(): void {
     const ep = this.episode;
     if (ep === null) return;
+    void eventBus.emit('audio:focus-claim', { owner: 'miraa' });
     if (this.snapshot.sourceKind === 'media') {
       if (this.mediaClock === null) {
         this.emit({ status: 'error', error: '原声播放器未就绪，请重新打开本篇' });
@@ -1447,6 +1458,8 @@ export class MiraaStudioEngine {
       this.ttsPlayer = null;
     }
     this.mediaClock = null;
+    this.unsubAudioFocus?.();
+    this.unsubAudioFocus = null;
     this.listeners.clear();
   }
 }

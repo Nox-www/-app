@@ -63,6 +63,11 @@ import type {
 } from '../contracts/types';
 import { PluginKVStore } from '../database/PluginKVStore';
 import {
+  PLAN_V2_PLUGIN_ID,
+  PLAN_V2_PREFIX,
+  mergePlanV2ValueByKey,
+} from '../scheduler/flexiblePlan';
+import {
   extraScheduledWordRowToExtra,
   normalizeSpellingKey,
   studyListRowToStudyList,
@@ -113,12 +118,16 @@ export interface HomeRevealedProgressSnapshot {
   revealedByUnitKey: Record<string, Record<string, boolean>>;
   checkedUnitIds: Record<string, boolean>;
   checkedDates?: Record<string, boolean>;
+  /** 每本词书各计划日（"1"/"2"/...）完成全部单元打卡后的真实日期 YYYY-MM-DD（仅打卡完成后写入并双端同步） */
+  dayCheckInDatesByBookId?: Record<string, Record<string, string>>;
+  /** 旧版字段保留兼容，不再用于驱动自动切日 */
+  planStartDateByBookId?: Record<string, string>;
   updatedAt: number;
 }
 
 const MAX_SYNCED_HOME_UNIT_KEYS = 45;
 
-/** 双端并集合并首页已揭开单词与单元打卡进度，避免手机与平板互相覆盖当日已学进度 */
+/** 双端并集合并首页已揭开单词、单元打卡与各 Day 完成打卡日期，避免手机与平板互相覆盖当日已学进度 */
 export function mergeHomeRevealedProgressSnapshot(
   localRaw: unknown,
   incomingRaw: unknown
@@ -152,8 +161,32 @@ export function mergeHomeRevealedProgressSnapshot(
         if (flag === true && /^\d{4}-\d{2}-\d{2}$/.test(dk)) checkedDates[dk] = true;
       }
     }
+    const dayCheckInDatesByBookId: Record<string, Record<string, string>> = {};
+    const rawCompletedDays = rec ? asRecord(rec.dayCheckInDatesByBookId) : null;
+    if (rawCompletedDays) {
+      for (const [bid, dayMapVal] of Object.entries(rawCompletedDays)) {
+        if (bid.length === 0) continue;
+        const dayMap = asRecord(dayMapVal);
+        if (!dayMap) continue;
+        const cleanDays: Record<string, string> = {};
+        for (const [dayKey, dk] of Object.entries(dayMap)) {
+          if (/^\d+$/.test(dayKey) && typeof dk === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(dk)) {
+            cleanDays[dayKey] = dk;
+          }
+        }
+        if (Object.keys(cleanDays).length > 0) {
+          dayCheckInDatesByBookId[bid] = cleanDays;
+        }
+      }
+    }
     const updatedAt = rec ? Math.trunc(readNumber(rec, 'updatedAt', 0)) : 0;
-    return { revealedByUnitKey, checkedUnitIds, checkedDates, updatedAt };
+    return {
+      revealedByUnitKey,
+      checkedUnitIds,
+      checkedDates,
+      dayCheckInDatesByBookId,
+      updatedAt,
+    };
   };
 
   const a = readSnapshot(localRaw);
@@ -181,10 +214,30 @@ export function mergeHomeRevealedProgressSnapshot(
     ...(a.checkedDates ?? {}),
     ...(b.checkedDates ?? {}),
   };
+  const dayCheckInDatesByBookId: Record<string, Record<string, string>> = {};
+  const allBookIds = new Set<string>([
+    ...Object.keys(a.dayCheckInDatesByBookId ?? {}),
+    ...Object.keys(b.dayCheckInDatesByBookId ?? {}),
+  ]);
+  for (const bid of allBookIds) {
+    const mergedDays: Record<string, string> = {
+      ...(a.dayCheckInDatesByBookId?.[bid] ?? {}),
+    };
+    for (const [dayKey, dk] of Object.entries(b.dayCheckInDatesByBookId?.[bid] ?? {})) {
+      const existing = mergedDays[dayKey];
+      if (!existing || dk < existing) {
+        mergedDays[dayKey] = dk;
+      }
+    }
+    if (Object.keys(mergedDays).length > 0) {
+      dayCheckInDatesByBookId[bid] = mergedDays;
+    }
+  }
   return {
     revealedByUnitKey,
     checkedUnitIds,
     checkedDates,
+    dayCheckInDatesByBookId,
     updatedAt: Math.max(a.updatedAt, b.updatedAt),
   };
 }
@@ -1312,21 +1365,62 @@ async function mergeStudyList(
     return;
   }
   const id = readString(payload, 'id') ?? record.recordId;
-  const local = await db.getFirstAsync<{ updated_at: number }>(
-    'SELECT updated_at FROM study_lists WHERE id = ?;',
+  const local = await db.getFirstAsync<{
+    updated_at: number;
+    first_studied_date: string | null;
+    completed_review_stages: string;
+  }>(
+    'SELECT updated_at, first_studied_date, completed_review_stages FROM study_lists WHERE id = ?;',
     [id]
   );
-  if (!shouldApply(record.updatedAt, local !== null ? local.updated_at : undefined)) {
-    stats.skipped += 1;
-    return;
-  }
+  const newer = shouldApply(record.updatedAt, local !== null ? local.updated_at : undefined);
   if (record.isDeleted) {
-    if (local === null) {
+    if (!newer || local === null) {
       stats.skipped += 1;
       return;
     }
     await db.runAsync('DELETE FROM study_lists WHERE id = ?;', [id]);
     bumpStats(stats, 'study_lists', 'deleted');
+    return;
+  }
+
+  const incomingFirst = readString(payload, 'firstStudiedDate');
+  const incomingStages = readNumberArray(payload, 'completedReviewStages');
+  const localFirst = local?.first_studied_date ?? undefined;
+  const localStages = local
+    ? (parseJsonValue<number[]>(local.completed_review_stages) ?? []).filter(
+        (n) => typeof n === 'number' && Number.isFinite(n)
+      )
+    : [];
+
+  // 合并 study_lists 兼容进度字段：firstStudiedDate 保留较早合法日期，completedReviewStages 取并集
+  const mergedStages = Array.from(new Set([...localStages, ...incomingStages])).sort(
+    (a, b) => a - b
+  );
+  const pickEarlierDate = (a?: string, b?: string): string | null => {
+    const va = a && /^\d{4}-\d{2}-\d{2}$/.test(a) ? a : null;
+    const vb = b && /^\d{4}-\d{2}-\d{2}$/.test(b) ? b : null;
+    if (va && vb) return va <= vb ? va : vb;
+    return va ?? vb;
+  };
+  const finalFirst = pickEarlierDate(localFirst, incomingFirst);
+  const stageChanged =
+    local !== null &&
+    (mergedStages.length !== localStages.length ||
+      mergedStages.some((s, i) => s !== localStages[i]) ||
+      finalFirst !== (local.first_studied_date ?? null));
+
+  if (!newer && !stageChanged) {
+    stats.skipped += 1;
+    return;
+  }
+
+  if (!newer && local !== null) {
+    await db.runAsync(
+      'UPDATE study_lists SET first_studied_date = ?, completed_review_stages = ?, updated_at = ? WHERE id = ?;',
+      [finalFirst, toJsonString(mergedStages), Math.max(local.updated_at, record.updatedAt), id]
+    );
+    bumpStats(stats, 'study_lists', 'updated');
     return;
   }
 
@@ -1336,10 +1430,9 @@ async function mergeStudyList(
     listIndex: Math.trunc(readNumber(payload, 'listIndex', 0)),
     title: readString(payload, 'title') ?? id,
     wordIds: readStringArray(payload, 'wordIds'),
-    completedReviewStages: readNumberArray(payload, 'completedReviewStages'),
-    updatedAt: record.updatedAt,
+    completedReviewStages: mergedStages,
+    updatedAt: Math.max(record.updatedAt, local?.updated_at ?? 0),
   };
-  const firstStudiedDate = readString(payload, 'firstStudiedDate');
 
   await db.runAsync(SQL_UPSERT_STUDY_LIST, [
     list.id,
@@ -1347,7 +1440,7 @@ async function mergeStudyList(
     list.listIndex,
     list.title,
     toJsonString(list.wordIds),
-    firstStudiedDate !== undefined && firstStudiedDate.length > 0 ? firstStudiedDate : null,
+    finalFirst,
     toJsonString(list.completedReviewStages),
     list.updatedAt,
   ]);
@@ -1702,7 +1795,8 @@ async function mergePluginKv(
   if (pluginId === STUDIO_PLUGIN && key === 'episode_index') return;
   const episode = pluginId === STUDIO_PLUGIN && key.startsWith('ep:');
   const isHomeProgress = pluginId === HOME_PROGRESS_PLUGIN_ID && key === HOME_PROGRESS_KEY;
-  const needLocalValue = episode || isHomeProgress;
+  const isPlanV2 = pluginId === PLAN_V2_PLUGIN_ID && key.startsWith(PLAN_V2_PREFIX);
+  const needLocalValue = episode || isHomeProgress || isPlanV2;
   const local = await db.getFirstAsync<{ updated_at: number; json_value?: string }>(
     'SELECT updated_at' + (needLocalValue ? ', json_value' : '') + ' FROM plugin_kv WHERE plugin_id = ? AND key = ?;',
     [pluginId, key]
@@ -1717,7 +1811,7 @@ async function mergePluginKv(
     }
   }
   const newer = shouldApply(record.updatedAt, local?.updated_at);
-  if (!newer && !((episode || isHomeProgress) && !record.isDeleted)) {
+  if (!newer && !((episode || isHomeProgress || isPlanV2) && !record.isDeleted)) {
     stats.skipped += 1;
     return;
   }
@@ -1762,6 +1856,15 @@ async function mergePluginKv(
       stats.skipped++;
       return;
     }
+  } else if (isPlanV2) {
+    const saved = parseJsonValue<unknown>(local?.json_value);
+    const merged = mergePlanV2ValueByKey(key, saved, value);
+    value = merged;
+    // 无变化的第二次同步绝不重复写入
+    if (local !== null && toJsonString(value) === local.json_value) {
+      stats.skipped++;
+      return;
+    }
   }
   await db.runAsync(SQL_UPSERT_PLUGIN_KV, [
     pluginId,
@@ -1772,7 +1875,7 @@ async function mergePluginKv(
   bumpStats(stats, 'plugin_kv', local !== null ? 'updated' : 'created');
 }
 
-async function mergeOneRecord(
+export async function mergeOneRecord(
   db: SQLiteDatabase,
   record: TansyncRecord,
   stats: MergeStats
@@ -2612,7 +2715,7 @@ export class WebDavSyncEngine {
 // 9. 包内去重 / 过滤 / 文案
 // ==========================================================
 
-function shouldSyncRecord(record: TansyncRecord): boolean {
+export function shouldSyncRecord(record: TansyncRecord): boolean {
   if (record.tableName !== 'plugin_kv') return true;
   const payload = asRecord(record.payload);
   if (!payload) return false;
@@ -2644,8 +2747,8 @@ function dedupeRows(rows: readonly SyncOpLogRow[]): TansyncRecord[] {
   );
 }
 
-/** 同一 (表, 主键) 只保留 updatedAt 最新的一条；同一时间戳保留 deviceId 更大者，保证双端收敛一致 */
-function dedupeRecords(records: readonly TansyncRecord[]): TansyncRecord[] {
+/** 同一 (表, 主键) 按语义规则去重合并（与入库层完全一致，绝不因时间戳较新丢失有效事实） */
+export function dedupeRecords(records: readonly TansyncRecord[]): TansyncRecord[] {
   const map = new Map<string, TansyncRecord>();
   for (const record of records) {
     if (!shouldSyncRecord(record)) continue;
@@ -2659,6 +2762,22 @@ function dedupeRecords(records: readonly TansyncRecord[]): TansyncRecord[] {
         !record.isDeleted && !previous.isDeleted) {
       const recent = record.updatedAt >= previous.updatedAt ? record : previous;
       const value = mergeHomeRevealedProgressSnapshot(asRecord(previous.payload)?.value, asRecord(record.payload)?.value);
+      map.set(key, { ...recent, payload: { ...asRecord(recent.payload), value } });
+      continue;
+    }
+    if (
+      record.tableName === 'plugin_kv' &&
+      record.recordId.startsWith(PLAN_V2_PLUGIN_ID + '::' + PLAN_V2_PREFIX) &&
+      !record.isDeleted &&
+      !previous.isDeleted
+    ) {
+      const recent = record.updatedAt >= previous.updatedAt ? record : previous;
+      const planKey = record.recordId.slice((PLAN_V2_PLUGIN_ID + '::').length);
+      const value = mergePlanV2ValueByKey(
+        planKey,
+        asRecord(previous.payload)?.value,
+        asRecord(record.payload)?.value
+      );
       map.set(key, { ...recent, payload: { ...asRecord(recent.payload), value } });
       continue;
     }

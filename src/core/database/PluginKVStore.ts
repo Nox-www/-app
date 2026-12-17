@@ -12,6 +12,8 @@
  *      record_id = 'pluginId::key'），供双安卓 WebDAV 增量 LWW 合并。
  */
 
+import type { SQLiteDatabase } from 'expo-sqlite';
+
 import {
   appendSyncOp,
   getDeviceId,
@@ -50,6 +52,82 @@ function safeParse<T>(raw: string, pluginId: string, key: string): T | null {
   }
 }
 
+export async function getInTxn<T>(
+  txn: SQLiteDatabase,
+  pluginId: string,
+  key: string
+): Promise<T | null> {
+  assertPluginId(pluginId);
+  assertKey(key);
+  const row = await txn.getFirstAsync<{ json_value: string }>(
+    'SELECT json_value FROM plugin_kv WHERE plugin_id = ? AND key = ?;',
+    [pluginId, key]
+  );
+  if (!row) return null;
+  return safeParse<T>(row.json_value, pluginId, key);
+}
+
+export async function getByPrefixInTxn<T>(
+  txn: SQLiteDatabase,
+  pluginId: string,
+  prefix: string
+): Promise<Record<string, T>> {
+  assertPluginId(pluginId);
+  const rows = await txn.getAllAsync<{ key: string; json_value: string }>(
+    'SELECT key, json_value FROM plugin_kv WHERE plugin_id = ? AND key >= ? AND key < ? ORDER BY key ASC;',
+    [pluginId, prefix, prefix + '\uffff']
+  );
+  const result: Record<string, T> = {};
+  for (const row of rows) {
+    if (!row.key.startsWith(prefix)) continue;
+    const parsed = safeParse<T>(row.json_value, pluginId, row.key);
+    if (parsed === null) continue;
+    result[row.key] = parsed;
+  }
+  return result;
+}
+
+export async function getByPrefix<T>(
+  pluginId: string,
+  prefix: string
+): Promise<Record<string, T>> {
+  assertPluginId(pluginId);
+  const db = await initDatabase();
+  return getByPrefixInTxn<T>(db, pluginId, prefix);
+}
+
+export async function setInTxn<T>(
+  txn: SQLiteDatabase,
+  pluginId: string,
+  key: string,
+  value: T,
+  options?: { deviceId?: string; updatedAt?: number }
+): Promise<void> {
+  assertPluginId(pluginId);
+  assertKey(key);
+  const deviceId = options?.deviceId ?? (await getDeviceId());
+  const updatedAt = options?.updatedAt ?? nowMs();
+  const jsonValue = toJsonString(value);
+  await txn.runAsync(
+    'INSERT INTO plugin_kv (plugin_id, key, json_value, updated_at) VALUES (?, ?, ?, ?) ' +
+      'ON CONFLICT(plugin_id, key) DO UPDATE SET json_value = excluded.json_value, updated_at = excluded.updated_at;',
+    [pluginId, key, jsonValue, updatedAt]
+  );
+  await appendSyncOp(txn, {
+    tableName: PLUGIN_KV_SYNC_TABLE,
+    recordId: kvRecordId(pluginId, key),
+    payload: {
+      pluginId,
+      key,
+      value: safeParse<unknown>(jsonValue, pluginId, key),
+      updatedAt,
+    },
+    isDeleted: false,
+    deviceId,
+    updatedAt,
+  });
+}
+
 /**
  * 读取一个插件的某个 key。
  * - 不存在返回 null；存储内容损坏时返回 null 并打印警告，永不抛错（防崩）。
@@ -59,12 +137,7 @@ export async function get<T>(pluginId: string, key: string): Promise<T | null> {
   assertPluginId(pluginId);
   assertKey(key);
   const db = await initDatabase();
-  const row = await db.getFirstAsync<{ json_value: string }>(
-    'SELECT json_value FROM plugin_kv WHERE plugin_id = ? AND key = ?;',
-    [pluginId, key]
-  );
-  if (!row) return null;
-  return safeParse<T>(row.json_value, pluginId, key);
+  return getInTxn<T>(db, pluginId, key);
 }
 
 /**
@@ -252,7 +325,11 @@ export async function getAll(pluginId: string): Promise<Record<string, unknown>>
  */
 export const PluginKVStore = {
   get,
+  getInTxn,
+  getByPrefix,
+  getByPrefixInTxn,
   set,
+  setInTxn,
   setMany,
   remove,
   clear,

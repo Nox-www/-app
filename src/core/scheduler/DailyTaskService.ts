@@ -30,6 +30,8 @@ import {
 
 import {
   extraScheduledWordRowToExtra,
+  listStudyListsByBook,
+  listWordBooks,
   studyListRowToStudyList,
   wordRowToWord,
 } from '../database/repositories';
@@ -42,6 +44,7 @@ import {
   ebbinghausScheduler,
   todayDateKey,
 } from './EbbinghausScheduler';
+import { loadOrMigrateBookPlan, type LoadedBookPlan } from './flexiblePlanRepository';
 import { loadActiveReviewOffsets } from './reviewScheduleConfig';
 
 /** 默认每日新学 List 配额（1 组 ≈ 30~50 词，便于每天稳定推进） */
@@ -306,8 +309,101 @@ export async function listDueReviewLists(
 // 5. 每日任务总装
 // ==========================================================
 
+export interface TodayFlexiblePlanBundle {
+  date: string;
+  bookId: string | null;
+  activeDay: number;
+  reviewIntervals: readonly number[];
+  lists: StudyList[];
+  loadedPlan: LoadedBookPlan | null;
+  bundle: DailyTaskBundle;
+}
+
 /**
- * 今日任务总装（核心背词页一天只调这一个方法）。
+ * 统一读取「今日弹性计划 + 今日任务总装」：
+ * 首页、词书计划、背词会话、随身听、测验、AI 快照共用同一套计算逻辑，
+ * 绝不再按 `firstStudiedDate` 独立重算另一张 List 排期表。
+ */
+export async function getTodayFlexiblePlanBundle(
+  todayDate: string,
+  bookId: string | null = null,
+  dailyNewListQuota: number = DEFAULT_DAILY_NEW_LIST_QUOTA
+): Promise<TodayFlexiblePlanBundle> {
+  const dateKey = resolveTodayDateKey(todayDate);
+  const quota = normalizeQuota(dailyNewListQuota);
+  const reviewIntervals = await loadActiveReviewOffsets();
+
+  const trimmedBookId = bookId !== null ? bookId.trim() : '';
+  let targetBookIds: string[] = [];
+  if (trimmedBookId.length > 0) {
+    targetBookIds = [trimmedBookId];
+  } else {
+    const allBooks = await listWordBooks();
+    targetBookIds = allBooks.map((b) => b.id);
+  }
+
+  const plannedNewLists: StudyList[] = [];
+  const dueReviewLists: StudyList[] = [];
+  const seenNewIds = new Set<string>();
+  const seenRevIds = new Set<string>();
+  let primaryLoaded: LoadedBookPlan | null = null;
+  let primaryLists: StudyList[] = [];
+
+  for (const bid of targetBookIds) {
+    const bookLists = await listStudyListsByBook(bid);
+    if (bookLists.length === 0) continue;
+    const loaded = await loadOrMigrateBookPlan({
+      bookId: bid,
+      lists: bookLists,
+      reviewIntervals,
+      dailyNewListQuota: quota,
+      todayKey: dateKey,
+      activateTodayIfNeeded: false,
+    });
+    if (primaryLoaded === null) {
+      primaryLoaded = loaded;
+      primaryLists = bookLists;
+    }
+    for (const unit of loaded.todayPlan.units) {
+      if (!unit.list) continue;
+      if (unit.tag === '新学') {
+        if (!seenNewIds.has(unit.list.id)) {
+          seenNewIds.add(unit.list.id);
+          plannedNewLists.push(unit.list);
+        }
+      } else if (unit.tag === '复习') {
+        if (!seenRevIds.has(unit.list.id)) {
+          seenRevIds.add(unit.list.id);
+          dueReviewLists.push(unit.list);
+        }
+      }
+    }
+  }
+
+  const extraNewWords = await listPendingExtraWords(dateKey);
+  const dueReviewWords = await listDueReviewWords(dateKey);
+
+  const bundle: DailyTaskBundle = {
+    date: dateKey,
+    plannedNewLists,
+    extraNewWords,
+    dueReviewWords,
+    dueReviewLists,
+  };
+
+  return {
+    date: dateKey,
+    bookId: trimmedBookId.length > 0 ? trimmedBookId : targetBookIds[0] ?? null,
+    activeDay: primaryLoaded?.activeDay ?? 1,
+    reviewIntervals,
+    lists: primaryLists,
+    loadedPlan: primaryLoaded,
+    bundle,
+  };
+}
+
+/**
+ * 今日任务总装（核心背词页、随身听、测验、AI 快照统一入口）。
  *
  * @param todayDate        "YYYY-MM-DD"（调用方传入，避免服务内部多次取时钟导致跨零点不一致）
  * @param bookId           只看某本词书；传 null / '' 表示跨词书全量
@@ -318,23 +414,8 @@ export async function getTodayTaskBundle(
   bookId: string | null = null,
   dailyNewListQuota: number = DEFAULT_DAILY_NEW_LIST_QUOTA
 ): Promise<DailyTaskBundle> {
-  const dateKey = resolveTodayDateKey(todayDate);
-  const quota = normalizeQuota(dailyNewListQuota);
-
-  const lists = await loadStudyLists(bookId);
-
-  const plannedNewLists = selectPlannedNewLists(lists, dateKey, quota);
-  const extraNewWords = await listPendingExtraWords(dateKey);
-  const dueReviewWords = await listDueReviewWords(dateKey);
-  const dueReviewLists = await collectDueReviewLists(lists, dateKey);
-
-  return {
-    date: dateKey,
-    plannedNewLists,
-    extraNewWords,
-    dueReviewWords,
-    dueReviewLists,
-  };
+  const res = await getTodayFlexiblePlanBundle(todayDate, bookId, dailyNewListQuota);
+  return res.bundle;
 }
 
 /** 今日任务体量与预估耗时（首页/统计卡片用，纯计算不打库） */
@@ -375,6 +456,7 @@ export function summarizeBundle(bundle: DailyTaskBundle): DailyTaskStats {
 }
 
 export const dailyTaskService = {
+  getTodayFlexiblePlanBundle,
   getTodayTaskBundle,
   summarizeBundle,
   selectPlannedNewLists,

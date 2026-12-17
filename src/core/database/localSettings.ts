@@ -14,6 +14,8 @@ const deviceOnly = new Set([
   'user_center::linked_devices_cache_v1',
   'ext-ai-coach::skill_export_meta_v1',
   'ext-ai-coach::skill_sync_pending_v1',
+  'ext-walkman::local_playback_state_v1',
+  'ext-walkman::native_cache_index_v1',
 ]);
 
 export function isConnectionSetting(pluginId: string, key: string): boolean {

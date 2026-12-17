@@ -195,7 +195,14 @@ export async function loadTodayLearningSnapshot(): Promise<TodayLearningSnapshot
 
   const plannedIds = flattenListWordIds(bundle);
   const extraIds = uniqueStrings(bundle.extraNewWords.map((extra) => extra.wordId));
-  const dueIds = uniqueStrings(bundle.dueReviewWords.map((word) => word.id));
+  const dueListWordIds: string[] = [];
+  for (const list of bundle.dueReviewLists) {
+    for (const wid of list.wordIds) dueListWordIds.push(wid);
+  }
+  const dueIds = uniqueStrings([
+    ...bundle.dueReviewWords.map((word) => word.id),
+    ...dueListWordIds,
+  ]);
   const allIds = uniqueStrings([...plannedIds, ...extraIds, ...dueIds]).slice(0, MAX_SNAPSHOT_WORDS);
 
   let words: Word[] = [];

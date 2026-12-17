@@ -12,7 +12,7 @@
 
 import type { ExtraScheduledWord, StudyList, Word } from '@core/contracts/types';
 import { getStudyListById, getWordsByIds } from '@core/database/repositories';
-import { getTodayTaskBundle } from '@core/scheduler/DailyTaskService';
+import { getTodayFlexiblePlanBundle } from '@core/scheduler/DailyTaskService';
 
 import type { SessionPayload, SessionSourceKind, SessionWordItem } from './types';
 
@@ -84,16 +84,19 @@ async function loadListSession(listId: string, dateKey: string): Promise<Session
     lists: [list],
     primaryList: list,
     primaryListWords: words,
+    isTargetedListPractice: true,
+    planContext: null,
   };
 }
 
-/** 今日任务会话（复习 + 新学 + 加餐） */
+/** 今日任务会话（统一读取弹性计划的今日必做/追加新学 + 到期复习 + 独立复习词与加餐） */
 async function loadTodaySession(options: LoadSessionOptions): Promise<SessionPayload> {
-  const bundle = await getTodayTaskBundle(
+  const flex = await getTodayFlexiblePlanBundle(
     options.dateKey,
     options.bookId,
     options.dailyNewListQuota
   );
+  const { bundle } = flex;
 
   const listIdByWordId = new Map<string, string>();
   for (const list of bundle.dueReviewLists) {
@@ -110,7 +113,7 @@ async function loadTodaySession(options: LoadSessionOptions): Promise<SessionPay
   const seen = new Set<string>();
   const items: SessionWordItem[] = [];
 
-  // ① 到期复习词
+  // ① 独立艾宾浩斯到期复习词
   for (const word of bundle.dueReviewWords) {
     if (seen.has(word.id)) continue;
     seen.add(word.id);
@@ -118,7 +121,17 @@ async function loadTodaySession(options: LoadSessionOptions): Promise<SessionPay
     items.push(makeItem(word, 'review_word', listId !== undefined ? listId : null, null));
   }
 
-  // ② 计划新学 List
+  // ② 弹性计划今日到期复习 List（按原词序，按稳定 word.id 去重）
+  for (const list of bundle.dueReviewLists) {
+    const words = orderWordsByIds(list.wordIds, await getWordsByIds(list.wordIds));
+    for (const word of words) {
+      if (seen.has(word.id)) continue;
+      seen.add(word.id);
+      items.push(makeItem(word, 'review_word', list.id, null));
+    }
+  }
+
+  // ③ 弹性计划今日新学 List（含必做新学、当日追加及待续结转组）
   for (const list of bundle.plannedNewLists) {
     const words = orderWordsByIds(list.wordIds, await getWordsByIds(list.wordIds));
     for (const word of words) {
@@ -128,7 +141,7 @@ async function loadTodaySession(options: LoadSessionOptions): Promise<SessionPay
     }
   }
 
-  // ③ 额外加餐词（携带上下文原句 / 译文）
+  // ④ 额外加餐词（携带上下文原句 / 译文）
   const extraWordIds = bundle.extraNewWords.map((extra) => extra.wordId);
   const extraWords = await getWordsByIds(extraWordIds);
   const extraWordById = new Map<string, Word>();
@@ -159,6 +172,18 @@ async function loadTodaySession(options: LoadSessionOptions): Promise<SessionPay
     );
   }
 
+  const planContext =
+    flex.bookId && flex.loadedPlan
+      ? {
+          bookId: flex.bookId,
+          activeDay: flex.activeDay,
+          lists: flex.lists,
+          reviewIntervals: flex.reviewIntervals,
+          dailyNewListQuota: options.dailyNewListQuota,
+          units: flex.loadedPlan.todayPlan.units,
+        }
+      : null;
+
   return {
     dateKey: bundle.date,
     title: primaryList !== null ? primaryList.title : '今日背词',
@@ -166,6 +191,8 @@ async function loadTodaySession(options: LoadSessionOptions): Promise<SessionPay
     lists,
     primaryList,
     primaryListWords,
+    isTargetedListPractice: false,
+    planContext,
   };
 }
 

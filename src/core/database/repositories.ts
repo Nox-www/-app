@@ -1955,6 +1955,45 @@ export async function listAllStudyLists(): Promise<StudyList[]> {
   return rows.map(studyListRowToStudyList);
 }
 
+/** 在调用方已有独占事务内标记某个 List 已完成首学（幂等，自动写 sync_oplog） */
+export async function markStudyListFirstStudiedInTxn(
+  txn: SQLiteDatabase,
+  listId: string,
+  studiedDate: string | undefined,
+  deviceId: string,
+  stamp: number
+): Promise<StudyList | null> {
+  const dateKey = studiedDate !== undefined && isDateKey(studiedDate) ? studiedDate : todayKey();
+  const row = await txn.getFirstAsync<StudyListRow>('SELECT * FROM study_lists WHERE id = ?;', [
+    listId,
+  ]);
+  if (row === null) return null;
+  if (row.first_studied_date !== null && row.first_studied_date.trim().length > 0) {
+    return studyListRowToStudyList(row);
+  }
+
+  const record: StudyList = {
+    id: row.id,
+    bookId: row.book_id,
+    listIndex: row.list_index,
+    title: row.title,
+    wordIds: toStringArray(row.word_ids),
+    firstStudiedDate: dateKey,
+    completedReviewStages: toNumberArray(row.completed_review_stages),
+    updatedAt: Math.max(stamp, row.updated_at + 1),
+  };
+  await writeStudyListRow(txn, record);
+  await appendSyncOp(txn, {
+    tableName: 'study_lists',
+    recordId: record.id,
+    payload: record,
+    isDeleted: false,
+    deviceId,
+    updatedAt: record.updatedAt,
+  });
+  return record;
+}
+
 /** 标记某个 List 已完成首学（幂等，自动写 study_lists 与 sync_oplog 供跨设备同步） */
 export async function markStudyListFirstStudied(
   listId: string,
@@ -1962,38 +2001,52 @@ export async function markStudyListFirstStudied(
 ): Promise<StudyList | null> {
   const deviceId = await getDeviceId();
   const stamp = nowMs();
+
+  return withExclusiveTransaction<StudyList | null>((txn) =>
+    markStudyListFirstStudiedInTxn(txn, listId, studiedDate, deviceId, stamp)
+  );
+}
+
+/** 在调用方已有独占事务内标记某个 List 完成第 N 个艾宾浩斯复习阶段（幂等） */
+export async function markReviewStageCompletedInTxn(
+  txn: SQLiteDatabase,
+  listId: string,
+  stage: number,
+  studiedDate: string | undefined,
+  deviceId: string,
+  stamp: number
+): Promise<StudyList | null> {
   const dateKey = studiedDate !== undefined && isDateKey(studiedDate) ? studiedDate : todayKey();
+  const row = await txn.getFirstAsync<StudyListRow>('SELECT * FROM study_lists WHERE id = ?;', [
+    listId,
+  ]);
+  if (row === null) return null;
 
-  return withExclusiveTransaction<StudyList | null>(async (txn) => {
-    const row = await txn.getFirstAsync<StudyListRow>('SELECT * FROM study_lists WHERE id = ?;', [
-      listId,
-    ]);
-    if (row === null) return null;
-    if (row.first_studied_date !== null && row.first_studied_date.trim().length > 0) {
-      return studyListRowToStudyList(row);
-    }
+  const stages = toNumberArray(row.completed_review_stages);
+  const hasStage = stages.some((item) => item === stage);
+  if (hasStage) return studyListRowToStudyList(row);
 
-    const record: StudyList = {
-      id: row.id,
-      bookId: row.book_id,
-      listIndex: row.list_index,
-      title: row.title,
-      wordIds: toStringArray(row.word_ids),
-      firstStudiedDate: dateKey,
-      completedReviewStages: toNumberArray(row.completed_review_stages),
-      updatedAt: Math.max(stamp, row.updated_at + 1),
-    };
-    await writeStudyListRow(txn, record);
-    await appendSyncOp(txn, {
-      tableName: 'study_lists',
-      recordId: record.id,
-      payload: record,
-      isDeleted: false,
-      deviceId,
-      updatedAt: record.updatedAt,
-    });
-    return record;
+  const nextStages = stages.concat([stage]).sort((a, b) => a - b);
+  const record: StudyList = {
+    id: row.id,
+    bookId: row.book_id,
+    listIndex: row.list_index,
+    title: row.title,
+    wordIds: toStringArray(row.word_ids),
+    firstStudiedDate: row.first_studied_date !== null ? row.first_studied_date : dateKey,
+    completedReviewStages: nextStages,
+    updatedAt: Math.max(stamp, row.updated_at + 1),
+  };
+  await writeStudyListRow(txn, record);
+  await appendSyncOp(txn, {
+    tableName: 'study_lists',
+    recordId: record.id,
+    payload: record,
+    isDeleted: false,
+    deviceId,
+    updatedAt: record.updatedAt,
   });
+  return record;
 }
 
 /** 标记某个 List 完成第 N 个艾宾浩斯复习阶段（幂等） */
@@ -2004,40 +2057,10 @@ export async function markReviewStageCompleted(
 ): Promise<StudyList | null> {
   const deviceId = await getDeviceId();
   const stamp = nowMs();
-  const dateKey = studiedDate !== undefined && isDateKey(studiedDate) ? studiedDate : todayKey();
 
-  return withExclusiveTransaction<StudyList | null>(async (txn) => {
-    const row = await txn.getFirstAsync<StudyListRow>('SELECT * FROM study_lists WHERE id = ?;', [
-      listId,
-    ]);
-    if (row === null) return null;
-
-    const stages = toNumberArray(row.completed_review_stages);
-    const hasStage = stages.some((item) => item === stage);
-    if (hasStage) return studyListRowToStudyList(row);
-
-    const nextStages = stages.concat([stage]).sort((a, b) => a - b);
-    const record: StudyList = {
-      id: row.id,
-      bookId: row.book_id,
-      listIndex: row.list_index,
-      title: row.title,
-      wordIds: toStringArray(row.word_ids),
-      firstStudiedDate: row.first_studied_date !== null ? row.first_studied_date : dateKey,
-      completedReviewStages: nextStages,
-      updatedAt: stamp,
-    };
-    await writeStudyListRow(txn, record);
-    await appendSyncOp(txn, {
-      tableName: 'study_lists',
-      recordId: record.id,
-      payload: record,
-      isDeleted: false,
-      deviceId,
-      updatedAt: stamp,
-    });
-    return record;
-  });
+  return withExclusiveTransaction<StudyList | null>((txn) =>
+    markReviewStageCompletedInTxn(txn, listId, stage, studiedDate, deviceId, stamp)
+  );
 }
 
 // ==========================================================

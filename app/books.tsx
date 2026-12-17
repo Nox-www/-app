@@ -48,6 +48,15 @@ import {
   reorganizeWordBookLists,
 } from '@core/database/repositories';
 import { CORE_PLUGIN_ID } from '@core/database/schema';
+import { eventBus } from '@core/event-bus/EventBus';
+import { todayDateKey } from '@core/scheduler/EbbinghausScheduler';
+import {
+  createEmptyBookPlanState,
+  projectFutureDays,
+  type BookPlanState,
+  type ProjectedPlanRow,
+} from '@core/scheduler/flexiblePlan';
+import { loadOrMigrateBookPlan } from '@core/scheduler/flexiblePlanRepository';
 import {
   PRESET_REVIEW_OFFSETS,
   formatReviewOffsetsLabel,
@@ -72,19 +81,7 @@ const BOOK_OPTION_GAP = 8;
 const BOOK_LIST_FIXED_HEIGHT = BOOK_OPTION_HEIGHT * 4 + BOOK_OPTION_GAP * 3;
 const BOOK_SWIPE_REVEAL_WIDTH = 112;
 
-interface PlanRow {
-  day: number;
-  newLabel: string;
-  reviews: string[];
-}
-
-function formatListShortLabel(list: StudyList, idx: number): string {
-  const numMatch = list.title.match(/\d+/);
-  if (numMatch) {
-    return `List${Number.parseInt(numMatch[0], 10)}`;
-  }
-  return `List${idx + 1}`;
-}
+type PlanRow = ProjectedPlanRow;
 
 function normalizeOffsets(raw: readonly number[]): number[] {
   return normalizeReviewOffsets(raw);
@@ -100,38 +97,6 @@ function parseOffsetsFromInput(raw: string): number[] {
 
 function formatOffsetsLabel(offsets: readonly number[]): string {
   return formatReviewOffsetsLabel(offsets);
-}
-
-/** 根据某词书的各 List 词数与复习间隔，精确推算「最高单词日」与「完成计划所需天数」 */
-function computePlanMetrics(
-  bookLists: readonly StudyList[],
-  offsets: readonly number[]
-): { peakDailyWords: number; totalDays: number } {
-  const totalLists = bookLists.length;
-  if (totalLists === 0) {
-    return { peakDailyWords: 0, totalDays: 0 };
-  }
-  const maxOffset = offsets.length > 0 ? offsets[offsets.length - 1] : 0;
-  const totalDays = totalLists + maxOffset;
-  let peakDailyWords = 0;
-
-  for (let day = 1; day <= totalDays; day += 1) {
-    let wordsToday = 0;
-    if (day <= totalLists) {
-      wordsToday += bookLists[day - 1].wordIds.length;
-    }
-    for (const offset of offsets) {
-      const srcDay = day - offset;
-      if (srcDay >= 1 && srcDay <= totalLists) {
-        wordsToday += bookLists[srcDay - 1].wordIds.length;
-      }
-    }
-    if (wordsToday > peakDailyWords) {
-      peakDailyWords = wordsToday;
-    }
-  }
-
-  return { peakDailyWords, totalDays };
 }
 
 /** 词书卡片左滑行：左滑露出「收藏图标 + 删除图标（删除位于屏幕最右侧）」 */
@@ -344,7 +309,9 @@ export default function StudyPlanScreen() {
   const theme = useAppTheme();
   const router = useRouter();
   const settings = useAppStore((s) => s.settings);
+  const planRevision = useAppStore((s) => s.planRevision);
   const setActiveBookId = useAppStore((s) => s.setActiveBookId);
+  const setDailyNewListQuota = useAppStore((s) => s.setDailyNewListQuota);
   const refreshToday = useAppStore((s) => s.refreshToday);
   const bumpPlanRevision = useAppStore((s) => s.bumpPlanRevision);
 
@@ -352,6 +319,9 @@ export default function StudyPlanScreen() {
   const [favoriteBookIds, setFavoriteBookIds] = useState<string[]>([]);
   const [lists, setLists] = useState<StudyList[]>([]);
   const [learnedInBook, setLearnedInBook] = useState(0);
+  const [bookPlanState, setBookPlanState] = useState<BookPlanState | null>(null);
+  const [activePlanDay, setActivePlanDay] = useState(1);
+  const [completedDayDates, setCompletedDayDates] = useState<Record<string, string>>({});
 
   const [activePlanId, setActivePlanId] = useState<ActivePlanId>('sprint_4');
   const [customPlans, setCustomPlans] = useState<SavedCustomPlan[]>([]);
@@ -422,9 +392,10 @@ export default function StudyPlanScreen() {
   );
 
   const loadPlan = useCallback(async () => {
-    const [allBooks, allProg] = await Promise.all([
+    const [allBooks, allProg, scheduleBundle] = await Promise.all([
       listWordBooks(),
       listAllWordProgress(),
+      loadScheduleBundle(),
     ]);
     setBooks(allBooks);
     const active =
@@ -432,10 +403,26 @@ export default function StudyPlanScreen() {
     if (!active) {
       setLists([]);
       setLearnedInBook(0);
+      setBookPlanState(null);
+      setActivePlanDay(1);
+      setCompletedDayDates({});
       return;
     }
     const bookLists = await listStudyListsByBook(active.id);
     setLists(bookLists);
+
+    const today = todayDateKey();
+    const loaded = await loadOrMigrateBookPlan({
+      bookId: active.id,
+      lists: bookLists,
+      reviewIntervals: scheduleBundle.offsets,
+      dailyNewListQuota: settings.dailyNewListQuota,
+      todayKey: today,
+      activateTodayIfNeeded: false,
+    });
+    setBookPlanState(loaded.state);
+    setActivePlanDay(loaded.activeDay);
+    setCompletedDayDates(loaded.completedDayDates);
 
     const progMap = new Map(allProg.map((p) => [p.wordId, p]));
     const wordSet = new Set<string>();
@@ -456,13 +443,19 @@ export default function StudyPlanScreen() {
       }
     }
     setLearnedInBook(learned);
-  }, [settings.activeBookId]);
+  }, [settings.activeBookId, settings.dailyNewListQuota]);
 
   useFocusEffect(
     useCallback(() => {
       void loadPlan();
-    }, [loadPlan])
+    }, [loadPlan, planRevision])
   );
+
+  useEffect(() => {
+    return eventBus.on('sync:completed', () => {
+      void loadPlan();
+    });
+  }, [loadPlan]);
 
   // 收藏的词书置顶排列
   const orderedBooks = useMemo(() => {
@@ -492,33 +485,32 @@ export default function StudyPlanScreen() {
     return found ? found.offsets : PRESET_OFFSETS.sprint_4;
   }, [activePlanId, customPlans]);
 
-  const { matrixRows, totalDays, peakDailyWords } = useMemo(() => {
-    const totalLists = lists.length;
-    if (totalLists === 0) {
-      return { matrixRows: [] as PlanRow[], totalDays: 0, peakDailyWords: 0 };
+  const { matrixRows, totalDays, peakDailyWords, projectedActiveDay } = useMemo(() => {
+    if (lists.length === 0) {
+      return {
+        matrixRows: [] as PlanRow[],
+        totalDays: 0,
+        peakDailyWords: 0,
+        projectedActiveDay: 1,
+      };
     }
-    const metrics = computePlanMetrics(lists, reviewOffsets);
-    const renderDays = Math.min(metrics.totalDays, 400);
-
-    const labelForNewDay = (d: number): string => {
-      if (d < 1 || d > totalLists) return '';
-      return formatListShortLabel(lists[d - 1], d - 1);
-    };
-
-    const rows: PlanRow[] = [];
-    for (let day = 1; day <= renderDays; day += 1) {
-      rows.push({
-        day,
-        newLabel: labelForNewDay(day),
-        reviews: reviewOffsets.map((offset) => labelForNewDay(day - offset)),
-      });
-    }
+    const effectiveState =
+      bookPlanState ?? createEmptyBookPlanState(activeBook?.id ?? 'default');
+    const projection = projectFutureDays({
+      state: effectiveState,
+      lists,
+      activeReviewIntervals: reviewOffsets,
+      dailyNewListQuota: settings.dailyNewListQuota,
+      todayKey: todayDateKey(),
+    });
     return {
-      matrixRows: rows,
-      totalDays: metrics.totalDays,
-      peakDailyWords: metrics.peakDailyWords,
+      // 渲染上限仅限制 UI 列表截断，绝不限制真实排期、totalDays 与 peakDailyWords
+      matrixRows: projection.rows.slice(0, 400),
+      totalDays: projection.totalDays,
+      peakDailyWords: projection.peakDailyWords,
+      projectedActiveDay: projection.activeDay,
     };
-  }, [lists, reviewOffsets]);
+  }, [activeBook?.id, bookPlanState, lists, reviewOffsets, settings.dailyNewListQuota]);
 
   const handleSelectPlan = (planId: ActivePlanId) => {
     hapticSelection();
@@ -702,10 +694,18 @@ export default function StudyPlanScreen() {
     return reviewOffsets;
   }, [customEditorOpen, customPlanInput, reviewOffsets]);
 
-  const sheetMetrics = useMemo(
-    () => computePlanMetrics(lists, previewOffsets),
-    [lists, previewOffsets]
-  );
+  const sheetMetrics = useMemo(() => {
+    const effectiveState =
+      bookPlanState ?? createEmptyBookPlanState(activeBook?.id ?? 'default');
+    const proj = projectFutureDays({
+      state: effectiveState,
+      lists,
+      activeReviewIntervals: previewOffsets,
+      dailyNewListQuota: settings.dailyNewListQuota,
+      todayKey: todayDateKey(),
+    });
+    return { peakDailyWords: proj.peakDailyWords, totalDays: proj.totalDays };
+  }, [activeBook?.id, bookPlanState, lists, previewOffsets, settings.dailyNewListQuota]);
 
   return (
     <SafeAreaView style={[styles.safe, { backgroundColor: theme.bg }]} edges={['top', 'bottom']}>
@@ -823,7 +823,15 @@ export default function StudyPlanScreen() {
             {/* 计划矩阵主体 */}
             <ScrollView contentContainerStyle={styles.tableBody}>
               {matrixRows.map((row) => {
-                const isCurrent = row.day === 1;
+                const currentPlanDay = projectedActiveDay || activePlanDay;
+                const isCurrent = row.day === currentPlanDay;
+                const completedDateKey = row.completedDate ?? completedDayDates[String(row.day)];
+                const dateParts = completedDateKey ? completedDateKey.split('-') : [];
+                const completedDateLabel =
+                  dateParts.length === 3
+                    ? `${Number.parseInt(dateParts[1], 10)}月${Number.parseInt(dateParts[2], 10)}日`
+                    : '';
+                const newCellText = row.newLabels.join(' + ');
                 return (
                   <Pressable
                     key={row.day}
@@ -851,30 +859,62 @@ export default function StudyPlanScreen() {
                       >
                         Day{row.day}
                       </Text>
+                      {completedDateLabel ? (
+                        <Text
+                          style={{
+                            fontSize: 10,
+                            marginTop: 2,
+                            color: isCurrent ? theme.accent : theme.textTertiary,
+                            fontWeight: isCurrent ? '700' : '500',
+                          }}
+                        >
+                          {completedDateLabel}
+                        </Text>
+                      ) : row.isProjected ? (
+                        <Text
+                          style={{
+                            fontSize: 9.5,
+                            marginTop: 2,
+                            color: theme.textTertiary,
+                            fontWeight: '400',
+                          }}
+                        >
+                          预计
+                        </Text>
+                      ) : null}
                     </View>
                     <Text
                       style={[
                         styles.colCell,
                         styles.cellText,
-                        { color: row.newLabel ? theme.textSecondary : 'transparent' },
+                        {
+                          color: newCellText
+                            ? row.appendedNewLabels.length > 0
+                              ? theme.accent
+                              : theme.textSecondary
+                            : 'transparent',
+                        },
                       ]}
-                      numberOfLines={1}
+                      numberOfLines={2}
                     >
-                      {row.newLabel || '-'}
+                      {newCellText || '-'}
                     </Text>
-                    {row.reviews.map((rev, idx) => (
-                      <Text
-                        key={idx}
-                        style={[
-                          styles.colCell,
-                          styles.cellText,
-                          { color: rev ? theme.textSecondary : 'transparent' },
-                        ]}
-                        numberOfLines={1}
-                      >
-                        {rev || '-'}
-                      </Text>
-                    ))}
+                    {row.reviewCellsByOffset.map((revList, idx) => {
+                      const revText = revList.join('·');
+                      return (
+                        <Text
+                          key={idx}
+                          style={[
+                            styles.colCell,
+                            styles.cellText,
+                            { color: revText ? theme.textSecondary : 'transparent' },
+                          ]}
+                          numberOfLines={2}
+                        >
+                          {revText || '-'}
+                        </Text>
+                      );
+                    })}
                   </Pressable>
                 );
               })}
@@ -986,6 +1026,55 @@ export default function StudyPlanScreen() {
                   <Text style={styles.forecastUnit}> 日</Text>
                 </Text>
               </View>
+            </View>
+
+            {/* 每日新学配额（0~3 组，修改后从下一个新计划日生效，不影响今日已锁定必做任务） */}
+            <View style={[styles.quotaRow, { marginBottom: 8 }]}>
+              <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
+                <Text style={{ color: theme.textSecondary, fontSize: 13, fontWeight: '600' }}>
+                  每日新学组数：
+                </Text>
+                <Text style={{ color: theme.textTertiary, fontSize: 11 }}>
+                  下个新计划日起生效
+                </Text>
+              </View>
+              <ScrollView
+                horizontal
+                showsHorizontalScrollIndicator={false}
+                contentContainerStyle={styles.quotaPillsScroll}
+              >
+                {[0, 1, 2, 3].map((q) => {
+                  const active = settings.dailyNewListQuota === q;
+                  return (
+                    <Pressable
+                      key={q}
+                      style={[
+                        styles.quotaPill,
+                        { backgroundColor: active ? theme.accent : theme.sunken },
+                      ]}
+                      onPress={() => {
+                        hapticSelection();
+                        setDailyNewListQuota(q);
+                        showToast(
+                          q === 0
+                            ? '已设为每日 0 组新学（仅复习，可手动追加），下个新计划日生效'
+                            : `已设为每日 ${q} 组新学，下个新计划日生效`
+                        );
+                      }}
+                    >
+                      <Text
+                        style={{
+                          color: active ? theme.onAccent : theme.textPrimary,
+                          fontWeight: '600',
+                          fontSize: 12,
+                        }}
+                      >
+                        {q === 0 ? '仅复习 (0组)' : `${q} 组 / 日`}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </ScrollView>
             </View>
 
             {/* 复习节奏行：预设 + 已保存自定义小胶囊（如 1/2/3/4）+ 添加自定义按钮 */}

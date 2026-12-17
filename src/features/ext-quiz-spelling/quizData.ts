@@ -275,7 +275,15 @@ async function loadFromToday(
     targets.push(word);
   }
 
-  // ② 今日计划新学 List
+  // ② 弹性计划今日到期复习 List（含当日已到期复习的整组词）
+  for (const list of bundle.dueReviewLists) {
+    const words = orderWordsByIds(list.wordIds, await getWordsByIds(list.wordIds));
+    for (const word of words) {
+      targets.push(word);
+    }
+  }
+
+  // ③ 今日计划新学 List（含必做新学、当日追加及结转待续组）
   for (const list of bundle.plannedNewLists) {
     const words = orderWordsByIds(list.wordIds, await getWordsByIds(list.wordIds));
     for (const word of words) {

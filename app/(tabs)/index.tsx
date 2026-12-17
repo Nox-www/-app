@@ -12,7 +12,7 @@
  */
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { FlatList, Pressable, StyleSheet, Text, View } from 'react-native';
+import { AppState, FlatList, Pressable, StyleSheet, Text, View } from 'react-native';
 import { useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
@@ -25,13 +25,10 @@ import {
   getOrCreateWordProgress,
   getWordsByIds,
   listAllStudyLists,
-  listAllWordProgress,
   listExtraWordsWithWordByDate,
   listProgressByWordIds,
   listStudyListsByBook,
   listWordBooks,
-  markReviewStageCompleted,
-  markStudyListFirstStudied,
   upsertWordProgress,
 } from '@core/database/repositories';
 import { eventBus } from '@core/event-bus/EventBus';
@@ -41,7 +38,30 @@ import {
   mergeHomeRevealedProgressSnapshot,
   type HomeRevealedProgressSnapshot,
 } from '@core/sync/WebDavSyncEngine';
-import { addDaysToDateKey, todayDateKey } from '@core/scheduler/EbbinghausScheduler';
+import { todayDateKey } from '@core/scheduler/EbbinghausScheduler';
+import {
+  collectFullDayCheckInDates,
+  collectRevealedForUnit,
+  computeConsecutiveStreakDays,
+  formatDayPillLabel,
+  formatMonthDayLabel,
+  resolveDateKeyForDayIndex,
+} from '@core/scheduler/bookPlanCalendar';
+import {
+  buildDayPlan,
+  projectFutureDays,
+  type AppendPreview,
+  type BookPlanState,
+  type PlanUnit,
+} from '@core/scheduler/flexiblePlan';
+import {
+  appendNextList,
+  collectAllBooksDayCheckInDates,
+  completeStudyUnit,
+  loadOrMigrateBookPlan,
+  saveUnitRevealProgress,
+  withdrawUnstartedAppend,
+} from '@core/scheduler/flexiblePlanRepository';
 import { loadActiveReviewOffsets } from '@core/scheduler/reviewScheduleConfig';
 import { useAppStore, useAppTheme } from '@core/state/appStore';
 import {
@@ -66,34 +86,7 @@ import {
   type RowDisplayMode,
 } from '@features/core-study/components/TantanWordRow';
 
-interface DayUnit {
-  id: string;
-  label: string;
-  shortLabel: string;
-  tag: '新学' | '复习' | '加餐';
-  list?: StudyList;
-  wordIds: string[];
-  reviewStageIndex?: number;
-}
-
-function formatShortListLabel(list: StudyList, idx: number): string {
-  const m = list.title.match(/\d+/);
-  return m ? `List ${Number.parseInt(m[0], 10)}` : `List ${idx + 1}`;
-}
-
-function formatDatePill(dateKey: string): string {
-  const parts = dateKey.split('-');
-  if (parts.length !== 3) return dateKey;
-  return `${Number.parseInt(parts[1], 10)}月${Number.parseInt(parts[2], 10)}日`;
-}
-
-function dateKeyFromTimestamp(ts: number): string {
-  const d = new Date(ts);
-  const y = d.getFullYear();
-  const m = String(d.getMonth() + 1).padStart(2, '0');
-  const day = String(d.getDate()).padStart(2, '0');
-  return `${y}-${m}-${day}`;
-}
+type DayUnit = PlanUnit;
 
 /** 跨 Tab 切换与跨设备同步的单元已学进度缓存（由 plugin_kv 持久化并同步，切换遮挡模式永不清零） */
 const persistedRevealedByUnitKey: Record<string, Record<string, boolean>> = {};
@@ -116,13 +109,30 @@ export default function MainWordListScreen() {
   const customMeanings = useUserContentStore((s) => s.customMeanings);
   const openWordSheet = useWordSheetStore((s) => s.openWordSheet);
 
+  const [todayKey, setTodayKey] = useState<string>(() => todayDateKey());
+  const todayKeyRef = useRef<string>(todayKey);
+  todayKeyRef.current = todayKey;
+  const [completedDayDates, setCompletedDayDates] = useState<Record<string, string>>({});
+  const completedDayDatesByBookIdRef = useRef<Record<string, Record<string, string>>>({});
+  const activeBookIdKeyRef = useRef<string>('default');
+  const bookListsRef = useRef<StudyList[]>([]);
+  const reviewIntervalsRef = useRef<readonly number[]>([]);
+  const bookPlanStateRef = useRef<BookPlanState | null>(null);
+  const autoAnchoredBookKeyRef = useRef<string>('');
+  const manualDaySelectedForTodayRef = useRef<string | null>(null);
+  const loadSeqRef = useRef(0);
+  const appendingRef = useRef(false);
+  const checkingInRef = useRef(false);
+
+  const [todayDayIdx, setTodayDayIdx] = useState(0);
   const [dayOffset, setDayOffset] = useState(0);
   const [units, setUnits] = useState<DayUnit[]>([]);
+  const [nextAppendCandidate, setNextAppendCandidate] = useState<AppendPreview | null>(null);
   const [activeUnitId, setActiveUnitId] = useState<string | null>(null);
   const [words, setWords] = useState<Word[]>([]);
   const [progressMap, setProgressMap] = useState<Record<string, WordStudyProgress>>({});
   const [loading, setLoading] = useState(true);
-  const [streakDays, setStreakDays] = useState(1);
+  const [streakDays, setStreakDays] = useState(0);
   const [totalPlanDays, setTotalPlanDays] = useState(18);
   const prevPlanRevisionRef = useRef(planRevision);
 
@@ -171,9 +181,27 @@ export default function MainWordListScreen() {
       revealedByUnitKey: persistedRevealedByUnitKey,
       checkedUnitIds: checkedUnitIdsRef.current,
       checkedDates: checkedDatesRef.current,
+      dayCheckInDatesByBookId: completedDayDatesByBookIdRef.current,
       updatedAt: Date.now(),
     });
     await PluginKVStore.set(HOME_PROGRESS_PLUGIN_ID, HOME_PROGRESS_KEY, snapshot);
+    // 同步持久化当前单元的独立 plan_v2 揭词进度，不受 45 键裁剪限制，跨天结转 0 丢失
+    const curUnit = activeUnitRef.current;
+    const curRevKey = unitRevealKeyRef.current;
+    const curBookId = activeBookIdKeyRef.current;
+    if (curUnit && curRevKey && curBookId && curBookId !== 'default' && curUnit.kind !== 'extra') {
+      const curRevealed = persistedRevealedByUnitKey[curRevKey];
+      if (curRevealed && Object.keys(curRevealed).length > 0) {
+        const fact = await saveUnitRevealProgress({
+          bookId: curBookId,
+          unitId: curUnit.id,
+          revealedWordIds: curRevealed,
+        });
+        if (bookPlanStateRef.current && bookPlanStateRef.current.bookId === curBookId) {
+          bookPlanStateRef.current.unitProgress[curUnit.id] = fact;
+        }
+      }
+    }
   }, []);
 
   const persistHomeProgressSoon = useCallback(
@@ -211,6 +239,7 @@ export default function MainWordListScreen() {
         revealedByUnitKey: persistedRevealedByUnitKey,
         checkedUnitIds: checkedUnitIdsRef.current,
         checkedDates: checkedDatesRef.current,
+        dayCheckInDatesByBookId: completedDayDatesByBookIdRef.current,
         updatedAt: 0,
       },
       stored
@@ -223,6 +252,12 @@ export default function MainWordListScreen() {
     }
     checkedUnitIdsRef.current = { ...checkedUnitIdsRef.current, ...merged.checkedUnitIds };
     checkedDatesRef.current = { ...checkedDatesRef.current, ...(merged.checkedDates ?? {}) };
+    completedDayDatesByBookIdRef.current = {
+      ...completedDayDatesByBookIdRef.current,
+      ...(merged.dayCheckInDatesByBookId ?? {}),
+    };
+    const syncedBookDays = completedDayDatesByBookIdRef.current[activeBookIdKeyRef.current];
+    setCompletedDayDates(syncedBookDays ? { ...syncedBookDays } : {});
     setCheckedUnitIds((prev) => {
       const next = { ...prev, ...merged.checkedUnitIds };
       if (Object.keys(next).length === Object.keys(prev).length) {
@@ -238,8 +273,13 @@ export default function MainWordListScreen() {
       return next;
     });
     if (currentUnitRevealKey && unitRevealKeyRef.current === currentUnitRevealKey) {
-      const saved = persistedRevealedByUnitKey[currentUnitRevealKey];
-      if (saved) {
+      const saved = collectRevealedForUnit(
+        persistedRevealedByUnitKey,
+        currentUnitRevealKey,
+        activeUnitRef.current?.id ?? ''
+      );
+      if (Object.keys(saved).length > 0) {
+        persistedRevealedByUnitKey[currentUnitRevealKey] = saved;
         setRevealedIds((prev) => {
           let changed = false;
           for (const k of Object.keys(saved)) {
@@ -289,131 +329,206 @@ export default function MainWordListScreen() {
     }, 1800);
   }, []);
 
+  const checkDateRollover = useCallback(() => {
+    const fresh = todayDateKey();
+    if (fresh !== todayKeyRef.current) {
+      todayKeyRef.current = fresh;
+      manualDaySelectedForTodayRef.current = null;
+      autoAnchoredBookKeyRef.current = '';
+      setTodayKey(fresh);
+    }
+  }, []);
+
+  useEffect(() => {
+    const sub = AppState.addEventListener('change', (state) => {
+      if (state === 'active') checkDateRollover();
+    });
+    const timer = setInterval(checkDateRollover, 60_000);
+    return () => {
+      sub.remove();
+      clearInterval(timer);
+    };
+  }, [checkDateRollover]);
+
+  const prevBookIdRef = useRef<string | undefined>(settings.activeBookId);
+  useEffect(() => {
+    if (prevBookIdRef.current !== settings.activeBookId) {
+      prevBookIdRef.current = settings.activeBookId;
+      manualDaySelectedForTodayRef.current = null;
+      autoAnchoredBookKeyRef.current = '';
+      unitsSignatureRef.current = '';
+      setCompletedDayDates({});
+    }
+  }, [settings.activeBookId]);
+
   useEffect(() => {
     if (typeof routeParams.dayOffset === 'string') {
       const parsed = Number.parseInt(routeParams.dayOffset, 10);
       if (Number.isFinite(parsed) && parsed >= 0) {
+        manualDaySelectedForTodayRef.current = todayKeyRef.current;
         setDayOffset(parsed);
       }
     }
   }, [routeParams.dayOffset]);
 
   const targetDateKey = useMemo(
-    () => addDaysToDateKey(todayDateKey(), dayOffset),
-    [dayOffset]
+    () => resolveDateKeyForDayIndex(dayOffset, todayDayIdx, completedDayDates, todayKey),
+    [completedDayDates, dayOffset, todayDayIdx, todayKey]
   );
 
   const loadDayUnits = useCallback(async () => {
+    const reqSeq = (loadSeqRef.current += 1);
     // Keep the mounted list and its native scroll position during background refresh.
     try {
-      const [books, allProg, reviewIntervals, storedHome] = await Promise.all([
+      const [books, reviewIntervals, storedHome] = await Promise.all([
         listWordBooks(),
-        listAllWordProgress(),
         loadActiveReviewOffsets(),
         PluginKVStore.get<HomeRevealedProgressSnapshot>(HOME_PROGRESS_PLUGIN_ID, HOME_PROGRESS_KEY),
       ]);
+      if (reqSeq !== loadSeqRef.current) return;
+
       const activeBook =
         books.find((b) => b.id === settings.activeBookId) ?? books[0] ?? null;
 
       const allLists = activeBook
         ? await listStudyListsByBook(activeBook.id)
         : await listAllStudyLists();
+      if (reqSeq !== loadSeqRef.current) return;
 
-      const activeDays = new Set<string>();
-      for (const p of allProg) {
-        if (p.lastStudiedAt > 0) {
-          activeDays.add(dateKeyFromTimestamp(p.lastStudiedAt));
-        }
-      }
-      for (const list of allLists) {
-        if (list.firstStudiedDate && /^\d{4}-\d{2}-\d{2}$/.test(list.firstStudiedDate)) {
-          activeDays.add(list.firstStudiedDate);
-        }
-      }
-      const syncedCheckedDates = {
-        ...checkedDatesRef.current,
-        ...(storedHome?.checkedDates ?? {}),
-      };
-      checkedDatesRef.current = syncedCheckedDates;
-      for (const [dk, flag] of Object.entries(syncedCheckedDates)) {
-        if (flag) activeDays.add(dk);
-      }
-      setStreakDays(Math.max(1, activeDays.size));
+      bookListsRef.current = allLists;
+      reviewIntervalsRef.current = reviewIntervals;
 
-      const maxRevOffset =
-        reviewIntervals.length > 0 ? reviewIntervals[reviewIntervals.length - 1] : 0;
-      const computedTotalDays = Math.max(1, allLists.length + maxRevOffset);
+      if (storedHome) {
+        const merged = mergeHomeRevealedProgressSnapshot(
+          {
+            revealedByUnitKey: persistedRevealedByUnitKey,
+            checkedUnitIds: checkedUnitIdsRef.current,
+            checkedDates: checkedDatesRef.current,
+            dayCheckInDatesByBookId: completedDayDatesByBookIdRef.current,
+            updatedAt: 0,
+          },
+          storedHome
+        );
+        for (const [k, map] of Object.entries(merged.revealedByUnitKey)) {
+          persistedRevealedByUnitKey[k] = {
+            ...(persistedRevealedByUnitKey[k] ?? {}),
+            ...map,
+          };
+        }
+        checkedUnitIdsRef.current = { ...checkedUnitIdsRef.current, ...merged.checkedUnitIds };
+        checkedDatesRef.current = { ...checkedDatesRef.current, ...(merged.checkedDates ?? {}) };
+        completedDayDatesByBookIdRef.current = {
+          ...completedDayDatesByBookIdRef.current,
+          ...(merged.dayCheckInDatesByBookId ?? {}),
+        };
+      }
+
+      const bookIdKey = activeBook?.id ?? 'default';
+      activeBookIdKeyRef.current = bookIdKey;
+
+      // 通过弹性计划仓库加载（并在首次自动幂等迁移）本词书事实
+      const loaded = await loadOrMigrateBookPlan({
+        bookId: bookIdKey,
+        lists: allLists,
+        reviewIntervals,
+        dailyNewListQuota: settings.dailyNewListQuota,
+        todayKey,
+        activateTodayIfNeeded: true,
+      });
+      if (reqSeq !== loadSeqRef.current) return;
+
+      bookPlanStateRef.current = loaded.state;
+      const projection = projectFutureDays({
+        state: loaded.state,
+        lists: allLists,
+        activeReviewIntervals: reviewIntervals,
+        dailyNewListQuota: settings.dailyNewListQuota,
+        todayKey,
+      });
+
+      const computedTotalDays = Math.max(1, projection.totalDays, loaded.activeDay);
       setTotalPlanDays(computedTotalDays);
-      const effectiveDayIdx = Math.min(Math.max(0, dayOffset), computedTotalDays - 1);
+
+      const resolvedDayDates = loaded.completedDayDates;
+      completedDayDatesByBookIdRef.current = {
+        ...completedDayDatesByBookIdRef.current,
+        [bookIdKey]: resolvedDayDates,
+      };
+      setCompletedDayDates(resolvedDayDates);
+
+      const allBooksDayDates = await collectAllBooksDayCheckInDates();
+      if (reqSeq !== loadSeqRef.current) return;
+      allBooksDayDates[bookIdKey] = { ...(allBooksDayDates[bookIdKey] ?? {}), ...resolvedDayDates };
+      completedDayDatesByBookIdRef.current = {
+        ...completedDayDatesByBookIdRef.current,
+        ...allBooksDayDates,
+      };
+      const fullDayDates = collectFullDayCheckInDates(allBooksDayDates, todayKey);
+      setStreakDays(computeConsecutiveStreakDays(fullDayDates, todayKey));
+
+      // 按弹性计划计算的真实活动 Day 自动落位（跨午夜自动推进，未完成不跳过，尾期空档不伪造打卡）
+      const resolvedTodayIdx = Math.max(0, loaded.activeDay - 1);
+      setTodayDayIdx(resolvedTodayIdx);
+
+      const completedSig = Object.entries(resolvedDayDates)
+        .sort(([a], [b]) => Number(a) - Number(b))
+        .map(([k, v]) => `${k}:${v}`)
+        .join(',');
+      const anchorIdentity = `${bookIdKey}|${todayKey}|${completedSig}|${loaded.activeDay}`;
+      let effectiveDayIdx = Math.min(Math.max(0, dayOffset), computedTotalDays - 1);
+      if (
+        manualDaySelectedForTodayRef.current !== todayKey &&
+        autoAnchoredBookKeyRef.current !== anchorIdentity
+      ) {
+        autoAnchoredBookKeyRef.current = anchorIdentity;
+        effectiveDayIdx = resolvedTodayIdx;
+      }
       if (effectiveDayIdx !== dayOffset) {
         setDayOffset(effectiveDayIdx);
       }
 
-      const nextUnits: DayUnit[] = [];
-      const currentDayIdx = effectiveDayIdx;
+      const effectiveTargetDateKey = resolveDateKeyForDayIndex(
+        effectiveDayIdx,
+        resolvedTodayIdx,
+        resolvedDayDates,
+        todayKey
+      );
 
-      // 仅放入当天（selected day）的单词列表：当日新学 + 当日待复习 + 当日加餐
-      if (currentDayIdx < allLists.length) {
-        const list = allLists[currentDayIdx];
-        const short = formatShortListLabel(list, currentDayIdx);
-        nextUnits.push({
-          id: `new_${list.id}`,
-          label: `${short} (新学)`,
-          shortLabel: short,
-          tag: '新学',
-          list,
-          wordIds: list.wordIds,
-        });
-      }
-
-      for (let stage = 0; stage < reviewIntervals.length; stage += 1) {
-        const offset = reviewIntervals[stage];
-        const sourceIdx = currentDayIdx - offset;
-        if (sourceIdx >= 0 && sourceIdx < allLists.length) {
-          const list = allLists[sourceIdx];
-          const short = formatShortListLabel(list, sourceIdx);
-          nextUnits.push({
-            id: `rev_${list.id}_s${stage}`,
-            label: `${short} (${offset}天后)`,
-            shortLabel: short,
-            tag: '复习',
-            list,
-            wordIds: list.wordIds,
-            reviewStageIndex: stage,
-          });
-        }
-      }
-
-      const extras = await listExtraWordsWithWordByDate(targetDateKey);
+      const extras = await listExtraWordsWithWordByDate(effectiveTargetDateKey);
+      if (reqSeq !== loadSeqRef.current) return;
       const extraIds = extras
         .map((e) => e.word?.id)
         .filter((id): id is string => typeof id === 'string' && id.length > 0);
-      if (extraIds.length > 0) {
-        nextUnits.push({
-          id: `extra_${targetDateKey}`,
-          label: `加餐 (${extraIds.length})`,
-          shortLabel: '加餐',
-          tag: '加餐',
-          wordIds: extraIds,
-        });
+
+      const builtPlan = buildDayPlan({
+        state: loaded.state,
+        lists: allLists,
+        day: effectiveDayIdx + 1,
+        activeDay: loaded.activeDay,
+        activeReviewIntervals: reviewIntervals,
+        dailyNewListQuota: settings.dailyNewListQuota,
+        extraWordIds: extraIds,
+        extraDateKey: effectiveTargetDateKey,
+      });
+
+      // 把弹性计划中已确认完成的单元同步到 checkedUnitIds，保证按钮态与事实 100% 一致
+      const syncedCheckedPatch: Record<string, boolean> = {};
+      for (const u of builtPlan.units) {
+        if (u.completed) syncedCheckedPatch[u.id] = true;
+      }
+      if (Object.keys(syncedCheckedPatch).length > 0) {
+        checkedUnitIdsRef.current = { ...checkedUnitIdsRef.current, ...syncedCheckedPatch };
+        setCheckedUnitIds((prev) => ({ ...prev, ...syncedCheckedPatch }));
       }
 
-      if (nextUnits.length === 0 && allLists.length > 0) {
-        const fallback = allLists[allLists.length - 1];
-        const short = formatShortListLabel(fallback, allLists.length - 1);
-        nextUnits.push({
-          id: `fallback_${fallback.id}`,
-          label: short,
-          shortLabel: short,
-          tag: '新学',
-          list: fallback,
-          wordIds: fallback.wordIds,
-        });
-      }
+      setNextAppendCandidate(builtPlan.nextAppendCandidate);
 
+      const nextUnits = builtPlan.units;
       const nextSig =
-        `${targetDateKey}|${planRevision}|${settings.activeBookId ?? ''}|` +
-        nextUnits.map((u) => `${u.id}:${u.wordIds.join(',')}`).join('|');
+        `${effectiveTargetDateKey}|${effectiveDayIdx}|${planRevision}|${settings.activeBookId ?? ''}|${settings.dailyNewListQuota}|` +
+        nextUnits
+          .map((u) => `${u.id}:${u.completed ? '1' : '0'}:${u.canWithdraw ? 'w' : ''}:${u.wordIds.join(',')}`)
+          .join('|');
 
       if (nextSig !== unitsSignatureRef.current) {
         unitsSignatureRef.current = nextSig;
@@ -425,9 +540,11 @@ export default function MainWordListScreen() {
     } catch (error: unknown) {
       console.warn('[ParroHome] 加载单元失败:', error);
     } finally {
-      setLoading(false);
+      if (reqSeq === loadSeqRef.current) {
+        setLoading(false);
+      }
     }
-  }, [dayOffset, planRevision, settings.activeBookId, targetDateKey]);
+  }, [dayOffset, planRevision, settings.activeBookId, settings.dailyNewListQuota, todayKey]);
 
   const activeUnit = useMemo(
     () => units.find((u) => u.id === activeUnitId) ?? units[0] ?? null,
@@ -522,9 +639,16 @@ export default function MainWordListScreen() {
     }
 
     setProgressMap(progMap);
-    // 恢复该单元此前已学进度（含云端同步合并结果，绝不清零）
-    const savedRevealed = unitRevealKey ? persistedRevealedByUnitKey[unitRevealKey] : undefined;
-    setRevealedIds(savedRevealed ? { ...savedRevealed } : {});
+    // 合并 plan_v2 独立单元进度与历史揭开进度（跨天结转 0 丢失、不受 45 键裁剪影响）
+    const legacyRevealed = unitRevealKey
+      ? collectRevealedForUnit(persistedRevealedByUnitKey, unitRevealKey, activeUnit.id)
+      : {};
+    const v2Revealed = bookPlanStateRef.current?.unitProgress[activeUnit.id]?.revealedWordIds ?? {};
+    const savedRevealed: Record<string, boolean> = { ...legacyRevealed, ...v2Revealed };
+    if (unitRevealKey && Object.keys(savedRevealed).length > 0) {
+      persistedRevealedByUnitKey[unitRevealKey] = savedRevealed;
+    }
+    setRevealedIds({ ...savedRevealed });
     // 恢复当前遮挡模式下的视觉揭开状态：
     // - 若该单元在当前模式下有自测缓存，则恢复其临时揭开进度；
     // - 处于「遮单词」模式且无该模式缓存时，整组重新盖上英文遮罩；
@@ -564,6 +688,7 @@ export default function MainWordListScreen() {
   useFocusEffect(
     useCallback(() => {
       focused.current = true;
+      checkDateRollover();
       resetUnfamiliarSessionCooldowns();
       void loadDayUnits().then(() => refreshCurrentUnitProgressInPlace());
       // 切回背词 Tab 时防御性恢复此前滚动位置，绝不跳回第一个单词
@@ -579,7 +704,7 @@ export default function MainWordListScreen() {
         cancelAnimationFrame(raf);
         if (persistProgressTimerRef.current) persistHomeProgressSoon(true);
       };
-    }, [loadDayUnits, refreshCurrentUnitProgressInPlace])
+    }, [checkDateRollover, loadDayUnits, refreshCurrentUnitProgressInPlace])
   );
 
   useEffect(() => {
@@ -735,84 +860,216 @@ export default function MainWordListScreen() {
   );
 
   const handleCheckIn = useCallback(async () => {
-    if (!activeUnit) return;
+    if (!activeUnit || checkingInRef.current) return;
     if (remainingCount > 0 && !isCurrentChecked) {
       showToast(`还有 ${remainingCount} 个词未揭开`);
       return;
     }
-
-    hapticSuccess();
-    const nextChecked = { ...checkedUnitIdsRef.current, [activeUnit.id]: true };
-    checkedUnitIdsRef.current = nextChecked;
-    setCheckedUnitIds(nextChecked);
-
-    const todayKeyNow = todayDateKey();
-    const nextCheckedDates = {
-      ...checkedDatesRef.current,
-      [todayKeyNow]: true,
-      [targetDateKey]: true,
-    };
-    checkedDatesRef.current = nextCheckedDates;
-
-    // 1. 立即同步落盘 checkedUnitIds / checkedDates 到 plugin_kv + sync_oplog，消除 180ms 防抖与自动同步竞态
-    await persistHomeProgressNow();
-
-    // 2. 新学单元写 first_studied_date、复习单元写 completed_review_stages（均写入 study_lists + sync_oplog）
-    if (activeUnit.list) {
-      if (typeof activeUnit.reviewStageIndex === 'number') {
-        await markReviewStageCompleted(activeUnit.list.id, activeUnit.reviewStageIndex, targetDateKey);
-      } else {
-        await markStudyListFirstStudied(activeUnit.list.id, targetDateKey);
-      }
+    if (dayOffset > todayDayIdx) {
+      showToast('未来计划日仅支持预览，不可提前打卡');
+      return;
     }
 
-    setStreakDays((prev) => Math.max(prev, Object.keys(nextCheckedDates).length));
+    checkingInRef.current = true;
+    try {
+      const todayKeyNow = todayDateKey();
+      const bookIdKey = activeBookIdKeyRef.current;
+      const currentRevealed = unitRevealKeyRef.current
+        ? persistedRevealedByUnitKey[unitRevealKeyRef.current] ?? revealedIds
+        : revealedIds;
 
-    // 3. 等本地数据全部落入 sync_oplog 后再广播 session:finished，确保自动同步第一时间把打卡传上云盘
-    await eventBus.emit('session:finished', {
-      studiedCount: words.length,
-      date: todayKeyNow,
-    });
-    void refreshToday();
+      // 通过与 StudySession 共用的单一事务写入口落盘：计划事实 + study_lists + 打卡 + sync_oplog 原子提交
+      const res = await completeStudyUnit({
+        bookId: bookIdKey,
+        day: dayOffset + 1,
+        unit: activeUnit,
+        lists: bookListsRef.current,
+        reviewIntervals: reviewIntervalsRef.current,
+        dailyNewListQuota: settings.dailyNewListQuota,
+        todayKey: todayKeyNow,
+        source: 'home',
+        revealedWordIds: currentRevealed,
+        unitRevealSnapshotKey: unitRevealKeyRef.current || undefined,
+      });
 
-    const nextUnchecked = units.find(
-      (u) => u.id !== activeUnit.id && !nextChecked[u.id]
-    );
-    if (nextUnchecked) {
-      showToast(`${activeUnit.shortLabel} 打卡完成，切入 ${nextUnchecked.shortLabel}`);
-      setActiveUnitId(nextUnchecked.id);
-    } else {
-      showToast(`${activeUnit.shortLabel} 打卡完成`);
+      hapticSuccess();
+      bookPlanStateRef.current = res.state;
+      const nextChecked = { ...checkedUnitIdsRef.current, [activeUnit.id]: true };
+      checkedUnitIdsRef.current = nextChecked;
+      setCheckedUnitIds(nextChecked);
+
+      if (res.dayCheckedInNow) {
+        checkedDatesRef.current = { ...checkedDatesRef.current, [todayKeyNow]: true };
+      }
+
+      completedDayDatesByBookIdRef.current = {
+        ...completedDayDatesByBookIdRef.current,
+        [bookIdKey]: res.completedDayDates,
+      };
+      setCompletedDayDates(res.completedDayDates);
+
+      const allBooksDayDates = await collectAllBooksDayCheckInDates();
+      allBooksDayDates[bookIdKey] = {
+        ...(allBooksDayDates[bookIdKey] ?? {}),
+        ...res.completedDayDates,
+      };
+      const fullDayDatesNow = collectFullDayCheckInDates(allBooksDayDates, todayKeyNow);
+      setStreakDays(computeConsecutiveStreakDays(fullDayDatesNow, todayKeyNow));
+
+      // 事务提交成功后再广播 session:finished、刷新首页与触发同步
+      await eventBus.emit('session:finished', {
+        studiedCount: words.length,
+        date: todayKeyNow,
+      });
+      await loadDayUnits();
+      void refreshToday();
+
+      const nextUnchecked = res.plan.units.find(
+        (u) => u.id !== activeUnit.id && !u.completed && !nextChecked[u.id]
+      );
+      if (nextUnchecked) {
+        showToast(`${activeUnit.shortLabel} 打卡完成，切入 ${nextUnchecked.shortLabel}`);
+        setActiveUnitId(nextUnchecked.id);
+      } else if (res.dayCheckedInNow) {
+        showToast(`Day ${dayOffset + 1} 全部必做已打卡完成`);
+      } else {
+        showToast(`${activeUnit.shortLabel} 已完成`);
+      }
+    } catch (error: unknown) {
+      console.warn('[ParroHome] 打卡落盘失败：', error);
+      showToast('保存打卡失败，请重试');
+    } finally {
+      checkingInRef.current = false;
     }
   }, [
     activeUnit,
+    dayOffset,
     isCurrentChecked,
-    persistHomeProgressNow,
+    loadDayUnits,
     refreshToday,
     remainingCount,
+    revealedIds,
+    settings.dailyNewListQuota,
     showToast,
-    targetDateKey,
-    units,
+    todayDayIdx,
     words.length,
   ]);
 
-  // ---------- 1. 右上角日期下拉列表（与词书计划页总天数 1:1 严格对齐） ----------
+  const handleAppendNextList = useCallback(async () => {
+    if (appendingRef.current) return;
+    if (!nextAppendCandidate || !nextAppendCandidate.canAppend || !nextAppendCandidate.candidateList) {
+      showToast(nextAppendCandidate?.message ?? '本书新词已学完');
+      return;
+    }
+    appendingRef.current = true;
+    try {
+      // 先把当前组的进度刷盘，确保切换后原组进度完全保留
+      await persistHomeProgressNow();
+      const expected = nextAppendCandidate.candidateList;
+      const previewMsg = nextAppendCandidate.message;
+      const res = await appendNextList({
+        bookId: activeBookIdKeyRef.current,
+        day: dayOffset + 1,
+        expectedListId: expected.id,
+        lists: bookListsRef.current,
+        reviewIntervals: reviewIntervalsRef.current,
+        dailyNewListQuota: settings.dailyNewListQuota,
+        todayKey: todayDateKey(),
+      });
+
+      bookPlanStateRef.current = res.state;
+      setNextAppendCandidate(res.preview);
+
+      if (res.status === 'appended' && res.unitId) {
+        hapticSuccess();
+        unitsSignatureRef.current = '';
+        await loadDayUnits();
+        setActiveUnitId(res.unitId);
+        void refreshToday();
+        showToast(`已${previewMsg}`);
+      } else if (res.status === 'already_appended' && res.unitId) {
+        unitsSignatureRef.current = '';
+        await loadDayUnits();
+        setActiveUnitId(res.unitId);
+      } else if (res.status === 'stale_candidate') {
+        await loadDayUnits();
+        showToast(`候选组已更新：${res.preview.message}`);
+      } else {
+        showToast(res.preview.message || '本书新词已学完');
+      }
+    } catch (error: unknown) {
+      console.warn('[ParroHome] 追加新组失败：', error);
+      showToast('追加失败，请重试');
+    } finally {
+      appendingRef.current = false;
+    }
+  }, [
+    dayOffset,
+    loadDayUnits,
+    nextAppendCandidate,
+    persistHomeProgressNow,
+    refreshToday,
+    settings.dailyNewListQuota,
+    showToast,
+  ]);
+
+  const handleWithdrawAppend = useCallback(
+    async (unit: DayUnit) => {
+      if (!unit.listId || typeof unit.appendOriginDay !== 'number') return;
+      try {
+        const res = await withdrawUnstartedAppend({
+          bookId: activeBookIdKeyRef.current,
+          originDay: unit.appendOriginDay,
+          listId: unit.listId,
+          lists: bookListsRef.current,
+          reviewIntervals: reviewIntervalsRef.current,
+          dailyNewListQuota: settings.dailyNewListQuota,
+          todayKey: todayDateKey(),
+        });
+        if (!res.withdrawn) {
+          showToast(res.reason ?? '该组已有学习进度，无法撤回');
+          return;
+        }
+        hapticSelection();
+        bookPlanStateRef.current = res.state;
+        unitsSignatureRef.current = '';
+        await loadDayUnits();
+        const fallback = res.plan.units[0]?.id ?? null;
+        setActiveUnitId(fallback);
+        void refreshToday();
+        showToast(`已撤回未开始的追加：${unit.shortLabel}`);
+      } catch (error: unknown) {
+        console.warn('[ParroHome] 撤回追加失败：', error);
+        showToast('撤回失败，请重试');
+      }
+    },
+    [loadDayUnits, refreshToday, settings.dailyNewListQuota, showToast]
+  );
+
+  // ---------- 1. 右上角日历下拉列表（Day X 在前，仅完成全部单元打卡后在 Day X 后显示打卡日期） ----------
   const dateOptions = useMemo<CapsuleExpandOption[]>(() => {
     const items: CapsuleExpandOption[] = [];
     const daysCount = Math.min(365, Math.max(1, totalPlanDays));
     for (let off = 0; off < daysCount; off += 1) {
-      const dk = addDaysToDateKey(todayDateKey(), off);
+      const completedDate = completedDayDates[String(off + 1)];
+      const isAutoToday = off === todayDayIdx;
       items.push({
         id: `day_${off}`,
-        label: formatDatePill(dk),
-        subLabel: off === 0 ? '今天' : `Day ${off + 1}`,
+        label: `Day ${off + 1}`,
+        subLabel: completedDate ? formatMonthDayLabel(completedDate) : undefined,
         active: off === dayOffset,
-        dot: off === 0,
-        onPress: () => setDayOffset(off),
+        dot: isAutoToday,
+        onPress: () => {
+          manualDaySelectedForTodayRef.current = off === todayDayIdx ? null : todayKeyRef.current;
+          setDayOffset(off);
+        },
       });
     }
     return items;
-  }, [dayOffset, totalPlanDays]);
+  }, [completedDayDates, dayOffset, todayDayIdx, totalPlanDays]);
+
+  const currentDayCompletedDate = completedDayDates[String(dayOffset + 1)];
+  const currentDayPillText = formatDayPillLabel(dayOffset + 1, currentDayCompletedDate);
 
   // ---------- 2. 底部右侧 [»] 弹出功能胶囊：(闪卡) (测验) (三态遮挡循环胶囊) ----------
   // 规则：初始遮中文(mask_zh) 时显示「遮单词」；点1下切为遮单词(mask_en)且显示「全不遮」；
@@ -940,16 +1197,63 @@ export default function MainWordListScreen() {
     ]
   );
 
-  // ---------- 3. 底部左侧 [List 1] 从左向右滑出：仅放当天的单词列表 ----------
+  // ---------- 3. 底部左侧 [List 1] 从左向右滑出：当天单元列表 + 追加下一组 + 撤回未开始追加 ----------
   const todayUnitOptions = useMemo<CapsuleExpandOption[]>(() => {
-    return units.map((u) => ({
+    const opts: CapsuleExpandOption[] = units.map((u) => ({
       id: u.id,
       label: u.label,
       active: u.id === activeUnit?.id,
       tone: u.tag === '加餐' ? 'peach' : 'default',
       onPress: () => setActiveUnitId(u.id),
     }));
-  }, [activeUnit?.id, units]);
+
+    // 仅在当前活动 Day 展示追加入口（B1 #3）
+    if (dayOffset === todayDayIdx) {
+      if (nextAppendCandidate?.canAppend) {
+        opts.push({
+          id: '__append_next_list__',
+          label: `追加 ${nextAppendCandidate.candidateLabel} (${nextAppendCandidate.wordCount}词)`,
+          icon: 'plus',
+          tone: 'peach',
+          onPress: () => void handleAppendNextList(),
+        });
+      } else if (nextAppendCandidate?.reason === 'no_more_lists') {
+        opts.push({
+          id: '__append_exhausted__',
+          label: '新词已学完',
+          icon: 'check-circle',
+          onPress: () => showToast('本书新词已学完'),
+        });
+      }
+
+      if (
+        activeUnit &&
+        activeUnit.kind === 'optional_append' &&
+        activeUnit.canWithdraw &&
+        revealedCount === 0
+      ) {
+        opts.push({
+          id: '__withdraw_append__',
+          label: `撤回 ${activeUnit.shortLabel}`,
+          icon: 'x',
+          tone: 'danger',
+          onPress: () => void handleWithdrawAppend(activeUnit),
+        });
+      }
+    }
+
+    return opts;
+  }, [
+    activeUnit,
+    dayOffset,
+    handleAppendNextList,
+    handleWithdrawAppend,
+    nextAppendCandidate,
+    revealedCount,
+    showToast,
+    todayDayIdx,
+    units,
+  ]);
 
   const checkInReady = remainingCount === 0;
 
@@ -958,7 +1262,7 @@ export default function MainWordListScreen() {
       {/* ================= 紧凑顶栏（锁死高 44px）：右侧日期向下展开滑动选择 ================= */}
       <View style={styles.topBar}>
         <Text style={[styles.progressHeadline, { color: theme.textPrimary }]}>
-          {dayOffset === 0 ? 'Today' : `Day ${dayOffset + 1}`} ·{' '}
+          {dayOffset === todayDayIdx ? 'Today' : `Day ${dayOffset + 1}`} ·{' '}
           <Text style={{ color: theme.accent }}>
             {revealedCount}/{totalCount}
           </Text>
@@ -986,7 +1290,7 @@ export default function MainWordListScreen() {
 
           <CapsuleExpand
             direction="down"
-            dropdownWidth={172}
+            dropdownWidth={184}
             dropdownMaxHeight={264}
             options={dateOptions}
             renderTrigger={({ open, toggle }) => (
@@ -1007,7 +1311,7 @@ export default function MainWordListScreen() {
                     { color: open ? theme.onMint : theme.textSecondary },
                   ]}
                 >
-                  {formatDatePill(targetDateKey)}
+                  {currentDayPillText}
                 </Text>
                 <LineIcon
                   name={open ? 'chevron-up' : 'chevron-down'}
@@ -1059,10 +1363,26 @@ export default function MainWordListScreen() {
         <View style={styles.emptyWrap}>
           <EmptyState
             icon="check-circle"
-            title="本组单词已全部掌握"
-            description="可以切换当天其他单元继续学习，或去词书计划查看后续日程。"
-            actionLabel="查看词书计划"
-            onAction={() => router.push('/books')}
+            title={units.length === 0 ? '今日暂无必做任务' : '本组单词已全部掌握'}
+            description={
+              units.length === 0
+                ? nextAppendCandidate?.canAppend
+                  ? `今天没有到期的必做新学或复习任务。你可以点击下方主动追加 ${nextAppendCandidate.candidateLabel}，或前往词书计划查看后续日程。`
+                  : '本书新词已学完，今天没有到期的复习任务。可前往词书计划查看后续复习安排。'
+                : '可以切换当天其他单元继续学习，或去词书计划查看后续日程。'
+            }
+            actionLabel={
+              units.length === 0 && dayOffset === todayDayIdx && nextAppendCandidate?.canAppend
+                ? `追加 ${nextAppendCandidate.candidateLabel}`
+                : '查看词书计划'
+            }
+            onAction={() => {
+              if (units.length === 0 && dayOffset === todayDayIdx && nextAppendCandidate?.canAppend) {
+                void handleAppendNextList();
+              } else {
+                router.push('/books');
+              }
+            }}
           />
         </View>
       ) : (

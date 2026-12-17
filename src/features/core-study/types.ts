@@ -33,16 +33,32 @@ export type MaskMode = 'mask_zh' | 'mask_en' | 'show_all';
 /** 复习反馈（与 EbbinghausScheduler 的 ReviewFeedback 完全一致） */
 export type StudyFeedback = 'know' | 'fuzzy' | 'unfamiliar' | 'mastered';
 
+import type { PlanUnit } from '@core/scheduler/flexiblePlan';
+
+/** 今日任务模式下的弹性计划上下文（用于整组完成时通过统一写入口落盘，指定 List 练习为 null） */
+export interface SessionPlanContext {
+  bookId: string;
+  activeDay: number;
+  lists: StudyList[];
+  reviewIntervals: readonly number[];
+  dailyNewListQuota: number;
+  units: PlanUnit[];
+}
+
 /** 一次会话装载结果 */
 export interface SessionPayload {
   dateKey: string;
   title: string;
   items: SessionWordItem[];
-  /** 本次会话涉及的全部 List（收尾时写 firstStudiedDate / 打勾复习阶段） */
+  /** 本次会话涉及的全部 List */
   lists: StudyList[];
   /** 顶部工具栏插槽用的主 List（没有 List 时为 null） */
   primaryList: StudyList | null;
   primaryListWords: Word[];
+  /** 是否为「指定单个 List 练习」（指定练习绝不自动代打卡或登记整日完成） */
+  isTargetedListPractice?: boolean;
+  /** 仅今日任务模式携带，指向同一套弹性计划单元 */
+  planContext?: SessionPlanContext | null;
 }
 
 /** 会话进度汇总 */

@@ -19,6 +19,8 @@ import { createAudioPlayer, setAudioModeAsync, type AudioPlayer } from 'expo-aud
 import { Directory, File, Paths } from 'expo-file-system';
 import * as Speech from 'expo-speech';
 
+import { eventBus } from '../event-bus/EventBus';
+
 export type PronunciationAccent = 'us' | 'uk';
 
 /**
@@ -406,6 +408,7 @@ class AudioService {
   ): Promise<void> {
     const trimmed = word.trim();
     if (trimmed.length === 0) return;
+    void eventBus.emit('audio:focus-claim', { owner: 'word_pronunciation' });
     const safeRate = Math.min(2.0, Math.max(0.45, Number.isFinite(rate) ? rate : 1.0));
     await this.init();
 
