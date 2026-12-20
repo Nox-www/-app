@@ -24,12 +24,16 @@ export interface SavedCustomPlan {
 export interface StoredScheduleConfig {
   activePlanId: ActivePlanId;
   customPlans: SavedCustomPlan[];
+  /** 熟词定期归位回顾节点（如 [7, 15, 30] 表示复习到 7/15/30 天后时，该 List 已标熟的词自动回归回顾一遍；空数组表示关闭） */
+  masteredReturnDays?: number[];
   // 兼容旧版字段
   preset?: 'sprint_4' | 'ebbinghaus_5' | 'custom';
   customOffsets?: number[];
 }
 
 export const SCHEDULE_KV_KEY = 'study_plan_schedule_v1';
+
+export const PRESET_MASTERED_RETURN_DAYS = [7, 15, 30] as const;
 
 export const PRESET_REVIEW_OFFSETS: Record<'sprint_4' | 'ebbinghaus_5', readonly number[]> = {
   sprint_4: [1, 2, 3, 4],
@@ -55,6 +59,7 @@ export interface LoadedScheduleBundle {
   activePlanId: ActivePlanId;
   customPlans: SavedCustomPlan[];
   offsets: number[];
+  masteredReturnDays: number[];
 }
 
 export function normalizeStoredSchedule(saved: StoredScheduleConfig | null): LoadedScheduleBundle {
@@ -63,6 +68,7 @@ export function normalizeStoredSchedule(saved: StoredScheduleConfig | null): Loa
       activePlanId: 'sprint_4',
       customPlans: [],
       offsets: [...PRESET_REVIEW_OFFSETS.sprint_4],
+      masteredReturnDays: [],
     };
   }
 
@@ -114,7 +120,31 @@ export function normalizeStoredSchedule(saved: StoredScheduleConfig | null): Loa
     }
   }
 
-  return { activePlanId, customPlans, offsets };
+  const masteredReturnDays = Array.isArray(saved.masteredReturnDays)
+    ? normalizeReviewOffsets(saved.masteredReturnDays)
+    : [];
+
+  return { activePlanId, customPlans, offsets, masteredReturnDays };
+}
+
+/**
+ * 判断某个已标「熟·移出」的单词在当前学习单元是否应当按里程碑自动归位回顾：
+ * - 仅在复习单元（unitKind === 'review'）且当前复习节点（reviewOffset，如 7 / 15 / 30）命中 masteredReturnDays 时返回该天数；
+ * - 若用户已在本轮该复习单元中再次左滑确认「熟·移出」（alreadyDismissedInUnit === true），则本次不再展示。
+ */
+export function resolveMasteredReturnMilestone(params: {
+  unitKind: string;
+  reviewOffset?: number;
+  masteredReturnDays: readonly number[];
+  isMastered: boolean;
+  alreadyDismissedInUnit?: boolean;
+}): number | null {
+  if (!params.isMastered || params.alreadyDismissedInUnit) return null;
+  if (params.unitKind !== 'review') return null;
+  if (typeof params.reviewOffset !== 'number' || !Number.isFinite(params.reviewOffset)) return null;
+  const offset = Math.round(params.reviewOffset);
+  if (offset <= 0) return null;
+  return params.masteredReturnDays.includes(offset) ? offset : null;
 }
 
 /** 读取完整复习计划配置并同步刷新全局 EbbinghausScheduler 间隔 */
@@ -137,16 +167,35 @@ export async function loadActiveReviewOffsets(): Promise<number[]> {
   return bundle.offsets;
 }
 
-/** 原子落盘新的复习节奏配置，并立即更新全局 ebbinghausScheduler（供调用方 await 后再触发 UI 刷新） */
+/** 原子落盘新的复习节奏与熟词回归配置，并立即更新全局 ebbinghausScheduler */
 export async function saveScheduleBundle(
   activePlanId: ActivePlanId,
-  customPlans: SavedCustomPlan[]
+  customPlans: SavedCustomPlan[],
+  masteredReturnDays?: readonly number[]
 ): Promise<LoadedScheduleBundle> {
-  const normalized = normalizeStoredSchedule({ activePlanId, customPlans });
+  let nextReturnDays = masteredReturnDays;
+  if (nextReturnDays === undefined) {
+    const existing = await PluginKVStore.get<StoredScheduleConfig>(CORE_PLUGIN_ID, SCHEDULE_KV_KEY);
+    nextReturnDays = Array.isArray(existing?.masteredReturnDays) ? existing.masteredReturnDays : [];
+  }
+  const normalized = normalizeStoredSchedule({
+    activePlanId,
+    customPlans,
+    masteredReturnDays: [...nextReturnDays],
+  });
   ebbinghausScheduler.setIntervalsDays(normalized.offsets);
   await PluginKVStore.set<StoredScheduleConfig>(CORE_PLUGIN_ID, SCHEDULE_KV_KEY, {
     activePlanId: normalized.activePlanId,
     customPlans: normalized.customPlans,
+    masteredReturnDays: normalized.masteredReturnDays,
   });
   return normalized;
+}
+
+/** 独立保存「熟词定期归位回顾」天数配置（不改变当前选中的复习节奏） */
+export async function saveMasteredReturnDays(
+  days: readonly number[]
+): Promise<LoadedScheduleBundle> {
+  const current = await loadScheduleBundle();
+  return saveScheduleBundle(current.activePlanId, current.customPlans, days);
 }

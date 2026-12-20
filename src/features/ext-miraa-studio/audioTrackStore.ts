@@ -22,9 +22,38 @@ import type { AiApiConfig } from './types';
 
 const IDB_NAME = 'parro_miraa_audio_v1';
 const IDB_STORE = 'audio_tracks';
+const AUDIO_INDEX_FILE = 'text_audio_index_v1.json';
+
+type SavedAudioFormat = 'mp3' | 'wav';
+
+interface AudioIndexEntry {
+  fileName: string;
+  format: SavedAudioFormat;
+  updatedAt: number;
+}
 
 const webObjectUrlCache = new Map<string, string>();
 let savedTtsDir: Directory | null = null;
+let legacyCacheMigrated = false;
+let textIndexCache: Record<string, AudioIndexEntry> | null = null;
+
+/** 检测二进制音频的实际格式（RIFF....WAVE -> wav；否则 mp3） */
+export function detectAudioFormat(buffer: ArrayBuffer): SavedAudioFormat {
+  if (buffer.byteLength >= 12) {
+    const b = new Uint8Array(buffer, 0, 12);
+    if (
+      b[0] === 0x52 && b[1] === 0x49 && b[2] === 0x46 && b[3] === 0x46 &&
+      b[8] === 0x57 && b[9] === 0x41 && b[10] === 0x56 && b[11] === 0x45
+    ) {
+      return 'wav';
+    }
+  }
+  return 'mp3';
+}
+
+function mimeForFormat(format: SavedAudioFormat): string {
+  return format === 'wav' ? 'audio/wav' : 'audio/mpeg';
+}
 
 function getSavedTtsDir(): Directory {
   if (savedTtsDir === null) {
@@ -38,11 +67,73 @@ function getSavedTtsDir(): Directory {
     }
     savedTtsDir = dir;
   }
+  if (!legacyCacheMigrated && Platform.OS !== 'web') {
+    legacyCacheMigrated = true;
+    try {
+      const legacyDir = new Directory(new Directory(Paths.cache, 'miraa_studio'), 'saved_tts');
+      if (legacyDir.exists && typeof legacyDir.list === 'function') {
+        for (const entry of legacyDir.list()) {
+          if (entry instanceof File && entry.size > 128) {
+            const dest = new File(savedTtsDir, entry.name);
+            if (!dest.exists || dest.size <= 128) {
+              try {
+                entry.copy(dest);
+              } catch {
+                // ignore single file migration error
+              }
+            }
+          }
+        }
+      }
+    } catch {
+      // ignore legacy cache lookup
+    }
+  }
   return savedTtsDir;
 }
 
-function nativeAudioFileFor(cacheKey: string): File {
-  return new File(getSavedTtsDir(), cacheKey + '.mp3');
+function nativeAudioFileFor(cacheKey: string, format: SavedAudioFormat): File {
+  return new File(getSavedTtsDir(), `${cacheKey}.${format}`);
+}
+
+async function loadTextAudioIndex(): Promise<Record<string, AudioIndexEntry>> {
+  if (textIndexCache !== null) return textIndexCache;
+  if (Platform.OS === 'web') {
+    textIndexCache = {};
+    return textIndexCache;
+  }
+  try {
+    const indexFile = new File(getSavedTtsDir(), AUDIO_INDEX_FILE);
+    if (indexFile.exists && indexFile.size > 2) {
+      const raw = await indexFile.text();
+      const parsed = JSON.parse(raw) as Record<string, AudioIndexEntry>;
+      if (parsed && typeof parsed === 'object') {
+        textIndexCache = parsed;
+        return textIndexCache;
+      }
+    }
+  } catch {
+    // ignore corrupt index
+  }
+  textIndexCache = {};
+  return textIndexCache;
+}
+
+async function saveTextAudioIndexEntry(
+  fallbackTextKey: string,
+  fileName: string,
+  format: SavedAudioFormat
+): Promise<void> {
+  if (!fallbackTextKey || Platform.OS === 'web') return;
+  try {
+    const index = await loadTextAudioIndex();
+    index[fallbackTextKey] = { fileName, format, updatedAt: Date.now() };
+    const indexFile = new File(getSavedTtsDir(), AUDIO_INDEX_FILE);
+    if (indexFile.exists) indexFile.delete();
+    indexFile.write(JSON.stringify(index));
+  } catch {
+    // ignore index write failure
+  }
 }
 
 // ==========================================================
@@ -109,41 +200,85 @@ async function idbPutBuffer(key: string, buffer: ArrayBuffer): Promise<void> {
 // 2. 统一跨端本地永久音轨读写
 // ==========================================================
 
-/** 检查并读取本地永久保存的音频 URI（Web 从 IndexedDB 恢复 Blob URL；Native 从 document 目录读取） */
-export async function getPersistedAudioUri(cacheKey: string): Promise<string | null> {
+/**
+ * 检查并读取本地永久保存的音频 URI：
+ *   1. 优先命中当前模型/音色的精确缓存键（支持 .wav 与 .mp3）；
+ *   2. 若版本升级导致默认 TTS 模型/音色变更，自动按稳定文本键（fallbackTextKey）回溯本地已生成音频，
+ *      确保已生成的精听语音绝不因版本更新或切换预设而丢失！
+ */
+export async function getPersistedAudioUri(
+  cacheKey: string,
+  fallbackTextKey?: string
+): Promise<string | null> {
   if (Platform.OS === 'web') {
     const mem = webObjectUrlCache.get(cacheKey);
     if (mem) return mem;
-    const buf = await idbGetBuffer(cacheKey);
+    let buf = await idbGetBuffer(cacheKey);
+    if ((!buf || buf.byteLength < 128) && fallbackTextKey) {
+      const textCacheId = 'text::' + fallbackTextKey;
+      const memFallback = webObjectUrlCache.get(textCacheId);
+      if (memFallback) return memFallback;
+      buf = await idbGetBuffer(textCacheId);
+    }
     if (!buf || buf.byteLength < 128) return null;
-    const blob = new Blob([buf], { type: 'audio/mpeg' });
+    const format = detectAudioFormat(buf);
+    const blob = new Blob([buf], { type: mimeForFormat(format) });
     const url = URL.createObjectURL(blob);
     webObjectUrlCache.set(cacheKey, url);
     return url;
   }
+
   try {
-    const file = nativeAudioFileFor(cacheKey);
-    if (file.exists && file.size > 128) return file.uri;
+    for (const fmt of ['wav', 'mp3'] as const) {
+      const file = nativeAudioFileFor(cacheKey, fmt);
+      if (file.exists && file.size > 128) return file.uri;
+    }
+    if (fallbackTextKey) {
+      const index = await loadTextAudioIndex();
+      const indexed = index[fallbackTextKey];
+      if (indexed && typeof indexed.fileName === 'string') {
+        const indexedFile = new File(getSavedTtsDir(), indexed.fileName);
+        if (indexedFile.exists && indexedFile.size > 128) return indexedFile.uri;
+      }
+      for (const fmt of ['wav', 'mp3'] as const) {
+        const stableFile = nativeAudioFileFor('txt_' + fallbackTextKey, fmt);
+        if (stableFile.exists && stableFile.size > 128) return stableFile.uri;
+      }
+    }
   } catch {
     // ignore
   }
   return null;
 }
 
-/** 将合成好的 MP3 二进制永久落盘到本地，并返回可播放 URI */
-export async function persistAudioBuffer(cacheKey: string, buffer: ArrayBuffer): Promise<string> {
+/** 将合成好的音频二进制（MP3 或 WAV）永久落盘到本地，并写入跨版本文本索引 */
+export async function persistAudioBuffer(
+  cacheKey: string,
+  buffer: ArrayBuffer,
+  fallbackTextKey?: string
+): Promise<string> {
+  const format = detectAudioFormat(buffer);
   if (Platform.OS === 'web') {
     await idbPutBuffer(cacheKey, buffer);
+    if (fallbackTextKey) {
+      await idbPutBuffer('text::' + fallbackTextKey, buffer);
+    }
     const prev = webObjectUrlCache.get(cacheKey);
-    if (prev) return prev;
-    const blob = new Blob([buffer], { type: 'audio/mpeg' });
+    if (prev) URL.revokeObjectURL(prev);
+    const blob = new Blob([buffer], { type: mimeForFormat(format) });
     const url = URL.createObjectURL(blob);
     webObjectUrlCache.set(cacheKey, url);
+    if (fallbackTextKey) {
+      webObjectUrlCache.set('text::' + fallbackTextKey, url);
+    }
     return url;
   }
-  const file = nativeAudioFileFor(cacheKey);
+  const file = nativeAudioFileFor(cacheKey, format);
   if (file.exists) file.delete();
   await file.write(new Uint8Array(buffer));
+  if (fallbackTextKey) {
+    await saveTextAudioIndexEntry(fallbackTextKey, `${cacheKey}.${format}`, format);
+  }
   return file.uri;
 }
 
@@ -364,10 +499,114 @@ function estimateMp3DurationMs(buffer: ArrayBuffer | null, spanCount: number): n
 }
 
 /**
+ * 纯 JS 解析 16-bit PCM WAV 的真实时长与 10ms RMS 声学发声岛（跨 Web / Android / iOS 零原生依赖！），
+ * 专门用于阿里云百炼 Qwen3-TTS-Flash 返回的 WAV 音频，在安卓端也能做到 ±25ms 真实波形对齐。
+ */
+export function decodeWavPcmSpeechBounds(
+  buffer: ArrayBuffer
+): { durationMs: number; islands: SpeechIsland[] } | null {
+  if (detectAudioFormat(buffer) !== 'wav' || buffer.byteLength <= 44) return null;
+  const view = new DataView(buffer);
+  let audioFormat = 0;
+  let numChannels = 0;
+  let sampleRate = 0;
+  let bitsPerSample = 0;
+  let dataOffset = -1;
+  let dataSize = 0;
+
+  let offset = 12;
+  while (offset + 8 <= buffer.byteLength) {
+    const id =
+      String.fromCharCode(view.getUint8(offset)) +
+      String.fromCharCode(view.getUint8(offset + 1)) +
+      String.fromCharCode(view.getUint8(offset + 2)) +
+      String.fromCharCode(view.getUint8(offset + 3));
+    const size = view.getUint32(offset + 4, true);
+    if (offset + 8 + size > buffer.byteLength) break;
+    if (id === 'fmt ' && size >= 16) {
+      audioFormat = view.getUint16(offset + 8, true);
+      numChannels = view.getUint16(offset + 10, true);
+      sampleRate = view.getUint32(offset + 12, true);
+      bitsPerSample = view.getUint16(offset + 22, true);
+    } else if (id === 'data') {
+      dataOffset = offset + 8;
+      dataSize = size;
+      break;
+    }
+    offset += 8 + size + (size & 1);
+  }
+
+  if (audioFormat !== 1 || bitsPerSample !== 16 || numChannels < 1 || numChannels > 2 || sampleRate <= 0 || dataOffset < 0) {
+    return null;
+  }
+  const frameBytes = numChannels * 2;
+  const totalFrames = Math.floor(dataSize / frameBytes);
+  const durationMs = Math.round((totalFrames / sampleRate) * 1000);
+  if (durationMs <= 120) return null;
+
+  const frameSamples = Math.max(1, Math.floor(sampleRate * 0.01));
+  const frameCount = Math.floor(totalFrames / frameSamples);
+  const rmsList = new Float32Array(frameCount);
+  let peakRms = 0;
+
+  for (let f = 0; f < frameCount; f += 1) {
+    let sumSq = 0;
+    const baseFrame = f * frameSamples;
+    for (let s = 0; s < frameSamples; s += 1) {
+      const sample = view.getInt16(dataOffset + (baseFrame + s) * frameBytes, true) / 32768;
+      sumSq += sample * sample;
+    }
+    const rms = Math.sqrt(sumSq / frameSamples);
+    rmsList[f] = rms;
+    if (rms > peakRms) peakRms = rms;
+  }
+
+  if (peakRms < 0.004) {
+    return { durationMs, islands: [{ startMs: 0, endMs: durationMs }] };
+  }
+
+  const threshold = peakRms * 0.065;
+  const rawIslands: SpeechIsland[] = [];
+  let inSpeech = false;
+  let segStart = 0;
+  let silenceRun = 0;
+
+  for (let f = 0; f < frameCount; f += 1) {
+    if (rmsList[f] >= threshold) {
+      if (!inSpeech) {
+        inSpeech = true;
+        segStart = f * 10;
+      }
+      silenceRun = 0;
+    } else if (inSpeech) {
+      silenceRun += 10;
+      if (silenceRun >= 90) {
+        const segEnd = Math.max(segStart + 40, f * 10 - silenceRun + 20);
+        rawIslands.push({ startMs: segStart, endMs: segEnd });
+        inSpeech = false;
+        silenceRun = 0;
+      }
+    }
+  }
+  if (inSpeech) {
+    rawIslands.push({
+      startMs: segStart,
+      endMs: Math.max(segStart + 40, durationMs - Math.max(0, silenceRun - 20)),
+    });
+  }
+
+  return {
+    durationMs,
+    islands: rawIslands.length > 0 ? rawIslands : [{ startMs: 0, endMs: durationMs }],
+  };
+}
+
+/**
  * 综合校准一句音频的真实词级时间戳：
  *   1. 若配置支持 Whisper 词级时间戳，直接采用毫秒级 ASR 对齐
- *   2. Web 端解码真实 MP3 PCM 波形，精准剥离真实首尾静音与句内停顿
- *   3. Android/iOS 原生端通过 MP3 帧头解析真实音频时长 + 音节加权映射，确保 100% 产出有效词级时间轴
+ *   2. 若为 16-bit PCM WAV（如百炼 Qwen3-TTS-Flash），跨全平台直接解析真实 PCM 波形发声岛
+ *   3. Web 端解码真实 MP3 PCM 波形，精准剥离真实首尾静音与句内停顿
+ *   4. Android/iOS 原生端通过 MP3 帧头解析真实音频时长 + 音节加权映射，确保 100% 产出有效词级时间轴
  */
 export async function calibrateWordTimingsForBuffer(
   buffer: ArrayBuffer | null,
@@ -385,7 +624,8 @@ export async function calibrateWordTimingsForBuffer(
     }
   }
 
-  const wave = buffer !== null ? await decodeWaveformSpeechBounds(buffer) : null;
+  const wavWave = buffer !== null ? decodeWavPcmSpeechBounds(buffer) : null;
+  const wave = wavWave ?? (buffer !== null ? await decodeWaveformSpeechBounds(buffer) : null);
   const durationMs =
     wave && wave.durationMs > 0 ? wave.durationMs : estimateMp3DurationMs(buffer, spans.length);
   const leadMs = Math.min(110, Math.round(durationMs * 0.04));

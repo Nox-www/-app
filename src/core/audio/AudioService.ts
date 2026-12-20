@@ -200,15 +200,41 @@ class AudioService {
     return this.initPromise;
   }
 
+  private legacyPronMigrated = false;
+
   private ensureDirectories(): void {
     if (Platform.OS === 'web') return;
     if (this.pronDir === null) {
-      // 持久化存储在 Paths.document/parro_pron，避免系统清缓存导致已下载的有道离线发音丢失
+      // 持久化存储在 Paths.document/parro_pron，避免系统清缓存或版本更新导致已下载的有道离线发音丢失
       const dir = new Directory(Paths.document, 'parro_pron');
       if (typeof dir.create === 'function' && !dir.exists) {
         dir.create({ intermediates: true });
       }
       this.pronDir = dir;
+    }
+    if (!this.legacyPronMigrated && this.pronDir !== null) {
+      this.legacyPronMigrated = true;
+      for (const legacyName of ['parro_pron', 'tantan_pron']) {
+        try {
+          const legacyDir = new Directory(Paths.cache, legacyName);
+          if (legacyDir.exists && typeof legacyDir.list === 'function') {
+            for (const entry of legacyDir.list()) {
+              if (entry instanceof File && entry.name.endsWith('.mp3') && entry.size > 0) {
+                const dest = new File(this.pronDir, entry.name);
+                if (!dest.exists || dest.size === 0) {
+                  try {
+                    entry.copy(dest);
+                  } catch {
+                    // ignore individual copy error
+                  }
+                }
+              }
+            }
+          }
+        } catch {
+          // ignore legacy dir probe failure
+        }
+      }
     }
     if (this.sfxDir === null) {
       const dir = new Directory(Paths.cache, 'tantan_sfx');
@@ -217,6 +243,29 @@ class AudioService {
       }
       this.sfxDir = dir;
     }
+  }
+
+  /** 快速扫描本地已缓存的非空发音文件名集合，避免逐词 stat 5000+ 次 */
+  private listExistingPronFileNames(): Set<string> | null {
+    if (Platform.OS === 'web') return null;
+    this.ensureDirectories();
+    const dir = this.pronDir;
+    if (!dir || typeof dir.list !== 'function') return null;
+    try {
+      const names = new Set<string>();
+      for (const entry of dir.list()) {
+        if (entry instanceof File && entry.size > 0) {
+          names.add(entry.name);
+        }
+      }
+      return names;
+    } catch {
+      return null;
+    }
+  }
+
+  private pronFileName(word: string, accent: PronunciationAccent): string {
+    return safeFileKey(word) + '_' + String(youdaoTypeOf(accent)) + '.mp3';
   }
 
   private async ensureSfxFile(name: string, tones: readonly ToneSegment[]): Promise<File> {
@@ -480,20 +529,28 @@ class AudioService {
     }
   }
 
-  /** 统计给定单词列表中已有本地离线缓存的有道发音数（仅原生端精确统计） */
+  /** 统计给定单词列表中已有本地离线缓存的有道发音数（仅原生端精确统计，支持快速目录扫描） */
   public async countCachedWords(
     words: readonly string[],
     accent: PronunciationAccent = 'us'
   ): Promise<number> {
     if (Platform.OS === 'web') return 0;
     await this.init();
+    const existingNames = this.listExistingPronFileNames();
+    const seen = new Set<string>();
     let count = 0;
     for (const word of words) {
       const trimmed = word.trim();
-      if (!trimmed) continue;
+      const lower = trimmed.toLowerCase();
+      if (!trimmed || seen.has(lower)) continue;
+      seen.add(lower);
       try {
-        const file = this.pronunciationFile(trimmed, accent);
-        if (file.exists && file.size > 0) count += 1;
+        if (existingNames !== null) {
+          if (existingNames.has(this.pronFileName(trimmed, accent))) count += 1;
+        } else {
+          const file = this.pronunciationFile(trimmed, accent);
+          if (file.exists && file.size > 0) count += 1;
+        }
       } catch {
         // 忽略单条异常
       }
@@ -501,7 +558,10 @@ class AudioService {
     return count;
   }
 
-  /** 带实时进度与取消控制的批量离线缓存有道发音（礼貌并发限速，防风控） */
+  /**
+   * 带实时进度与断点续传的批量离线缓存有道发音（礼貌并发限速，防风控）：
+   * 先一次性跳过全部本地已缓存词，直接从已有进度继续下载缺失词，点击「继续缓存」绝不从 0 重头开始！
+   */
   public async prefetchWordsWithProgress(
     words: readonly string[],
     accent: PronunciationAccent = 'us',
@@ -528,15 +588,48 @@ class AudioService {
       return { done: 0, total: 0, cachedCount: 0 };
     }
 
+    // 预筛本地已存在的音频：直接计入初始 done 与 cachedCount，只对缺失词发起网络请求
+    let alreadyCachedCount = 0;
+    const missing: string[] = [];
+    if (Platform.OS === 'web') {
+      missing.push(...unique);
+    } else {
+      const existingNames = this.listExistingPronFileNames();
+      for (const word of unique) {
+        let hasLocal = false;
+        try {
+          if (existingNames !== null) {
+            hasLocal = existingNames.has(this.pronFileName(word, accent));
+          } else {
+            const file = this.pronunciationFile(word, accent);
+            hasLocal = file.exists && file.size > 0;
+          }
+        } catch {
+          hasLocal = false;
+        }
+        if (hasLocal) {
+          alreadyCachedCount += 1;
+        } else {
+          missing.push(word);
+        }
+      }
+    }
+
+    let done = alreadyCachedCount;
+    let cachedCount = alreadyCachedCount;
+    // 立刻上报真实已有进度，避免点击「继续缓存」时进度条跳回 0
+    options.onProgress?.(done, total, cachedCount);
+    if (missing.length === 0) {
+      return { done, total, cachedCount };
+    }
+
     const concurrency = Math.max(1, Math.min(4, options.concurrency ?? 3));
     let cursor = 0;
-    let done = 0;
-    let cachedCount = 0;
 
     const worker = async () => {
-      while (cursor < total) {
+      while (cursor < missing.length) {
         if (options.signal?.cancelled) return;
-        const word = unique[cursor++];
+        const word = missing[cursor++];
         const url =
           YOUDAO_DICTVOICE_URL +
           '?audio=' +
@@ -573,7 +666,7 @@ class AudioService {
     };
 
     const workers: Promise<void>[] = [];
-    for (let i = 0; i < Math.min(concurrency, total); i += 1) {
+    for (let i = 0; i < Math.min(concurrency, missing.length); i += 1) {
       workers.push(worker());
     }
     await Promise.all(workers);

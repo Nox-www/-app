@@ -24,6 +24,7 @@ import {
   listStudyListsByBook,
   listWords,
 } from '@core/database/repositories';
+import { listStarredWordIds } from '@core/database/starredWords';
 import { getTodayTaskBundle } from '@core/scheduler/DailyTaskService';
 
 import type { ChoiceQuizKind, QuizChoiceOption, QuizLoadResult, QuizRequest, QuizWordItem } from './types';
@@ -352,37 +353,53 @@ async function loadFromToday(
 }
 
 async function loadFromCollection(
-  kind: 'notebook' | 'mastered' | 'learned',
+  kind: 'notebook' | 'mastered' | 'starred' | 'learned',
   request: QuizRequest,
   options: QuizLoadOptions
 ): Promise<QuizLoadResult> {
-  const allProg = await listAllWordProgress();
+  const [allProg, starredIds] = await Promise.all([
+    listAllWordProgress(),
+    listStarredWordIds(true),
+  ]);
   let ids: string[] = [];
 
-  if (kind === 'learned' && options.bookId) {
+  if (kind === 'starred') {
+    ids = starredIds;
+  } else if (kind === 'learned' && options.bookId) {
     const bookLists = await listStudyListsByBook(options.bookId);
     const bookIdSet = new Set<string>();
     for (const l of bookLists) {
       for (const wid of l.wordIds) bookIdSet.add(wid);
     }
-    ids = allProg
-      .filter(
-        (p) =>
-          bookIdSet.has(p.wordId) &&
-          (p.colorTag !== 'unlearned' || p.totalReviewCount > 0 || (p.unfamiliarCount ?? 0) > 0)
-      )
-      .map((p) => p.wordId);
+    const idSet = new Set<string>();
+    for (const p of allProg) {
+      if (
+        bookIdSet.has(p.wordId) &&
+        (p.colorTag !== 'unlearned' || p.totalReviewCount > 0 || (p.unfamiliarCount ?? 0) > 0)
+      ) {
+        idSet.add(p.wordId);
+      }
+    }
+    for (const wid of starredIds) {
+      if (bookIdSet.has(wid)) idSet.add(wid);
+    }
+    ids = Array.from(idSet);
+  } else if (kind === 'mastered') {
+    ids = allProg.filter((p) => p.colorTag === 'mastered_green').map((p) => p.wordId);
   } else {
-    ids = allProg
-      .filter((p) =>
-        kind === 'mastered'
-          ? p.colorTag === 'mastered_green'
-          : p.colorTag !== 'mastered_green' &&
-            (p.colorTag !== 'unlearned' ||
-              p.totalReviewCount > 0 ||
-              (p.unfamiliarCount ?? 0) > 0)
-      )
-      .map((p) => p.wordId);
+    // 已学单词统一包含熟知词、星标词及其他所有已学单词
+    const idSet = new Set<string>();
+    for (const p of allProg) {
+      if (
+        p.colorTag !== 'unlearned' ||
+        p.totalReviewCount > 0 ||
+        (p.unfamiliarCount ?? 0) > 0
+      ) {
+        idSet.add(p.wordId);
+      }
+    }
+    for (const wid of starredIds) idSet.add(wid);
+    ids = Array.from(idSet);
   }
 
   const words = ids.length > 0 ? await getWordsByIds(ids) : [];
@@ -398,7 +415,14 @@ async function loadFromCollection(
   }
   pool = mergeWords(pool, words);
 
-  const label = kind === 'mastered' ? '熟知词' : kind === 'learned' ? '本书已学' : '已学单词';
+  const label =
+    kind === 'mastered'
+      ? '熟知词'
+      : kind === 'starred'
+        ? '星标单词'
+        : kind === 'learned'
+          ? '本书已学'
+          : '已学单词';
   return {
     title: label,
     subtitle: `${label} ${words.length} 词 · 本轮 ${targets.length} 题`,
@@ -447,6 +471,7 @@ export async function loadQuizData(
   if (
     request.source === 'notebook' ||
     request.source === 'mastered' ||
+    request.source === 'starred' ||
     request.source === 'learned'
   ) {
     return loadFromCollection(request.source, request, options);

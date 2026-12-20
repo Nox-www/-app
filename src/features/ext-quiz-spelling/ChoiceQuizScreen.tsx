@@ -120,6 +120,7 @@ export function ChoiceQuizScreen() {
             ? 'custom'
             : params.source === 'notebook' ||
                 params.source === 'mastered' ||
+                params.source === 'starred' ||
                 params.source === 'learned'
               ? params.source
               : params.listId

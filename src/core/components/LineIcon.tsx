@@ -537,6 +537,22 @@ function renderVectorPaths(
         </>
       );
 
+    case 'lock':
+      return (
+        <>
+          <Rect x={4.5} y={11} width={15} height={10} rx={2.2} {...strokeProps} />
+          <Path d="M7.5 11V7.6a4.5 4.5 0 0 1 9 0V11" {...strokeProps} />
+        </>
+      );
+
+    case 'unlock':
+      return (
+        <>
+          <Rect x={4.5} y={11} width={15} height={10} rx={2.2} {...strokeProps} />
+          <Path d="M7.5 11V7.6a4.5 4.5 0 0 1 8.45-2.15" {...strokeProps} />
+        </>
+      );
+
     case 'printer':
       return (
         <>

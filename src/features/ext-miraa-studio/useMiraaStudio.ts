@@ -26,6 +26,7 @@ import { createVideoPlayer, type VideoPlayer } from 'expo-video';
 
 import { audioService } from '@core/audio/AudioService';
 import type { EchoPracticeRecord, MediaEpisode, SubtitleCue } from '@core/contracts/types';
+import { PluginKVStore } from '@core/database/PluginKVStore';
 import { eventBus } from '@core/event-bus/EventBus';
 import { addExtraWordForDate, tomorrowKey } from '@core/database/repositories';
 import { useAppStore } from '@core/state/appStore';
@@ -40,6 +41,7 @@ import {
   type DictEntry,
 } from '@features/ext-dictionary';
 
+import { getRemoteTtsCapability } from './aiApi';
 import {
   MiraaStudioEngine,
   loadStudioPrefs,
@@ -74,6 +76,7 @@ import {
   DEFAULT_STUDIO_PREFS,
   INITIAL_ECHO_STATE,
   INITIAL_SNAPSHOT,
+  MIRAA_PLUGIN_ID,
   type AiApiConfig,
   type EchoState,
   type EchoStep,
@@ -83,6 +86,60 @@ import {
   type StudioPrefs,
   type StudioSnapshot,
 } from './types';
+
+const PLAYBACK_PROGRESS_KV_KEY = 'playback_progress_v1';
+
+interface SavedEpisodePlaybackPos {
+  activeCueIndex: number;
+  positionMs: number;
+  updatedAt: number;
+}
+
+async function loadSavedEpisodePosition(episodeId: string): Promise<SavedEpisodePlaybackPos | null> {
+  try {
+    const map = await PluginKVStore.get<Record<string, SavedEpisodePlaybackPos>>(
+      MIRAA_PLUGIN_ID,
+      PLAYBACK_PROGRESS_KV_KEY
+    );
+    const entry = map?.[episodeId];
+    if (!entry || typeof entry !== 'object') return null;
+    return entry;
+  } catch {
+    return null;
+  }
+}
+
+async function saveEpisodePosition(
+  episodeId: string,
+  activeCueIndex: number,
+  positionMs: number
+): Promise<void> {
+  try {
+    const prev =
+      (await PluginKVStore.get<Record<string, SavedEpisodePlaybackPos>>(
+        MIRAA_PLUGIN_ID,
+        PLAYBACK_PROGRESS_KV_KEY
+      )) ?? {};
+    const next: Record<string, SavedEpisodePlaybackPos> = {
+      ...prev,
+      [episodeId]: {
+        activeCueIndex: Math.max(0, Math.trunc(activeCueIndex)),
+        positionMs: Math.max(0, Math.round(positionMs)),
+        updatedAt: Date.now(),
+      },
+    };
+    const keys = Object.keys(next);
+    if (keys.length > 40) {
+      keys
+        .sort((a, b) => (next[a]?.updatedAt ?? 0) - (next[b]?.updatedAt ?? 0))
+        .slice(0, keys.length - 40)
+        .forEach((k) => delete next[k]);
+    }
+    await PluginKVStore.set(MIRAA_PLUGIN_ID, PLAYBACK_PROGRESS_KV_KEY, next);
+  } catch {
+    // ignore local playback position persist failure
+  }
+}
 
 // ==========================================================
 // 查词半屏面板状态
@@ -275,7 +332,8 @@ export function useMiraaStudio() {
         return;
       }
       releasePlayers();
-      engine.loadEpisode(ep, prefsRef.current);
+      const restoredPos = await loadSavedEpisodePosition(ep.id);
+      engine.loadEpisode(ep, prefsRef.current, restoredPos ?? undefined);
       episodeRef.current = ep;
       setEpisode(ep);
       setEcho(INITIAL_ECHO_STATE);
@@ -292,18 +350,38 @@ export function useMiraaStudio() {
           player.loop = false;
           videoPlayerRef.current = player;
           setVideoPlayer(player);
-          engine.attachMediaClock(videoClockOf(player));
+          const clock = videoClockOf(player);
+          engine.attachMediaClock(clock);
+          if (restoredPos && restoredPos.positionMs > 0) {
+            clock.seek(restoredPos.positionMs);
+          }
         } else {
           const player = createAudioPlayer({ uri: ep.localUriOrUrl }, { updateInterval: 100 });
           audioPlayerRef.current = player;
-          engine.attachMediaClock(audioClockOf(player));
+          const clock = audioClockOf(player);
+          engine.attachMediaClock(clock);
+          if (restoredPos && restoredPos.positionMs > 0) {
+            clock.seek(restoredPos.positionMs);
+          }
         }
       }
     },
     [engine, refreshEpisodes, releasePlayers, showToast, offerRelink]
   );
 
+  const persistCurrentEpisodePosition = useCallback(() => {
+    const ep = episodeRef.current;
+    if (!ep) return;
+    const snap = engine.getSnapshot();
+    if (snap.status === 'finished') {
+      void saveEpisodePosition(ep.id, 0, 0);
+    } else if (snap.activeCueIndex > 0 || snap.positionMs > 0) {
+      void saveEpisodePosition(ep.id, snap.activeCueIndex, snap.positionMs);
+    }
+  }, [engine]);
+
   const closeEpisode = useCallback(() => {
+    persistCurrentEpisodePosition();
     engine.stopAllSound();
     releasePlayers();
     episodeRef.current = null;
@@ -311,14 +389,29 @@ export function useMiraaStudio() {
     setEcho(INITIAL_ECHO_STATE);
     setWordSheet(null);
     void refreshEpisodes();
-  }, [engine, refreshEpisodes, releasePlayers]);
+  }, [engine, persistCurrentEpisodePosition, refreshEpisodes, releasePlayers]);
 
   const unifiedAiSettings = useAiCoachSettingsStore((s) => s.settings);
 
   // ---------- 生命周期 ----------
 
   useEffect(() => {
-    const unsubscribe = engine.subscribe(setSnapshot);
+    const unsubscribe = engine.subscribe((snap) => {
+      setSnapshot(snap);
+      if (snap.status === 'paused' || snap.status === 'finished') {
+        const ep = episodeRef.current;
+        if (ep) {
+          void saveEpisodePosition(
+            ep.id,
+            snap.status === 'finished' ? 0 : snap.activeCueIndex,
+            snap.status === 'finished' ? 0 : snap.positionMs
+          );
+        }
+      }
+    });
+    const unsubBg = eventBus.on('app:will-background', () => {
+      persistCurrentEpisodePosition();
+    });
     void (async () => {
       const [stored, globalAi] = await Promise.all([
         loadStudioPrefs(),
@@ -343,7 +436,9 @@ export function useMiraaStudio() {
       await refreshEpisodes();
     })();
     return () => {
+      persistCurrentEpisodePosition();
       unsubscribe();
+      unsubBg();
       if (subtitleSignalRef.current) subtitleSignalRef.current.cancelled = true;
       engine.stopAllSound();
       engine.dispose();
@@ -653,16 +748,37 @@ export function useMiraaStudio() {
     if (ep === null || ep.cues.length === 0 || preparingTrack !== null) return;
     // 每次点击「生成」前拉取最新统一 AI 配置，避免刚改完 API Key/TTS 音色未生效
     const latestAi = await loadAiCoachSettings();
+    const candidateAi: AiApiConfig = {
+      ...prefsRef.current.ai,
+      baseUrl: latestAi.baseUrl.trim() || prefsRef.current.ai.baseUrl,
+      apiKey: latestAi.apiKey.trim() || prefsRef.current.ai.apiKey,
+      ocrModel: latestAi.visionModel.trim() || latestAi.model.trim() || prefsRef.current.ai.ocrModel,
+      ttsModel: latestAi.ttsModel.trim() || prefsRef.current.ai.ttsModel,
+      ttsVoice: latestAi.ttsVoice.trim() || prefsRef.current.ai.ttsVoice,
+      ttsStyle: latestAi.ttsStyle ?? prefsRef.current.ai.ttsStyle ?? 'natural',
+      remoteTtsEnabled: prefsRef.current.ai.remoteTtsEnabled,
+    };
+
+    // 能力预检：若当前服务商不支持云端 TTS 或未配置 Key，直接给出可操作中文说明，不再强行发 14 次 404 请求
+    const ttsCap = getRemoteTtsCapability(candidateAi);
+    if (!ttsCap.supported) {
+      const reason = ttsCap.reason ?? '当前 AI 服务商不支持云端音轨合成，请更换支持云端 TTS 的服务商。';
+      setTrackTask({
+        episodeId: ep.id,
+        active: false,
+        done: 0,
+        total: ep.cues.length,
+        failed: ep.cues.length,
+        message: reason,
+      });
+      parroAlert('无法生成云端音轨', reason);
+      return;
+    }
+
     const freshPrefs: StudioPrefs = {
       ...prefsRef.current,
       ai: {
-        ...prefsRef.current.ai,
-        baseUrl: latestAi.baseUrl.trim() || prefsRef.current.ai.baseUrl,
-        apiKey: latestAi.apiKey.trim() || prefsRef.current.ai.apiKey,
-        ocrModel: latestAi.visionModel.trim() || latestAi.model.trim() || prefsRef.current.ai.ocrModel,
-        ttsModel: latestAi.ttsModel.trim() || prefsRef.current.ai.ttsModel,
-        ttsVoice: latestAi.ttsVoice.trim() || prefsRef.current.ai.ttsVoice,
-        ttsStyle: latestAi.ttsStyle ?? prefsRef.current.ai.ttsStyle ?? 'natural',
+        ...candidateAi,
         remoteTtsEnabled: true,
       },
     };

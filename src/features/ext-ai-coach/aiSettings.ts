@@ -63,9 +63,9 @@ export const AI_PROVIDER_PRESETS: readonly AiProviderPreset[] = [
     model: 'qwen-plus',
     visionModel: 'qwen-vl-plus',
     sttModel: 'paraformer-v2',
-    ttsModel: 'cosyvoice-v1',
-    ttsVoice: 'longxiaochun',
-    hint: '通义千问兼容接口，同时支持文本查词与 qwen-vl-plus 截图识文。',
+    ttsModel: 'qwen3-tts-flash',
+    ttsVoice: 'Cherry',
+    hint: '通义千问接口，支持文本查词、qwen-vl-plus 截图识文与百炼原生 HTTP 语音合成（qwen3-tts-flash）。',
   },
   {
     id: 'openai',
@@ -132,7 +132,8 @@ export const TTS_MODEL_PRESETS: Record<string, readonly TtsModelPreset[]> = {
     { id: 'tts1hd', label: 'TTS-1-HD（高清）', model: 'tts-1-hd', defaultVoiceSuffix: 'alloy' },
   ],
   qwen: [
-    { id: 'cosyvoice_v1', label: 'CosyVoice-v1', model: 'cosyvoice-v1', defaultVoiceSuffix: 'longxiaochun' },
+    { id: 'qwen3_tts_flash', label: 'Qwen3-TTS-Flash（百炼原生·推荐）', model: 'qwen3-tts-flash', defaultVoiceSuffix: 'Cherry' },
+    { id: 'qwen_tts', label: 'Qwen-TTS（百炼原生·稳定）', model: 'qwen-tts', defaultVoiceSuffix: 'Cherry' },
   ],
 };
 
@@ -172,10 +173,10 @@ export const TTS_VOICE_PRESETS: Record<string, readonly TtsVoicePreset[]> = {
     { id: 'fable', label: 'Fable · 英伦叙事', voice: 'fable' },
   ],
   qwen: [
-    { id: 'longxiaochun', label: '龙小淳 · 温和女声', voice: 'longxiaochun' },
-    { id: 'longwan', label: '龙婉 · 清晰女声', voice: 'longwan' },
-    { id: 'longcheng', label: '龙橙 · 自然男声', voice: 'longcheng' },
-    { id: 'longhua', label: '龙华 · 知性女声', voice: 'longhua' },
+    { id: 'cherry', label: 'Cherry · 自然女声（中英双语）', voice: 'Cherry' },
+    { id: 'ethan', label: 'Ethan · 阳光男声（中英双语）', voice: 'Ethan' },
+    { id: 'serena', label: 'Serena · 温柔女声', voice: 'Serena' },
+    { id: 'chelsie', label: 'Chelsie · 清亮女声', voice: 'Chelsie' },
   ],
 };
 
@@ -222,6 +223,17 @@ export function sanitizeAiCoachSettings(raw: Partial<AiCoachSettings> | null): A
   if (ttsModel === 'IndexTeam/IndexTTS-2') {
     ttsModel = 'FunAudioLLM/CosyVoice2-0.5B';
     ttsVoice = buildVoiceForModel('siliconflow', ttsModel, ttsVoice || 'alex');
+  }
+
+  // 自动迁移阿里云百炼旧版 WebSocket 专有预设 cosyvoice-v1 / long* -> DashScope 原生 HTTP 模型 qwen3-tts-flash
+  const isDashScope = providerId === 'qwen' || /dashscope(?:-intl)?\.aliyuncs\.com/i.test(baseUrl);
+  if (isDashScope) {
+    if (!ttsModel || /^cosyvoice/i.test(ttsModel) || ttsModel === 'gpt-4o-mini-tts' || ttsModel === 'tts-1') {
+      ttsModel = 'qwen3-tts-flash';
+    }
+    if (!ttsVoice || /^long/i.test(ttsVoice) || /^(alloy|alex|nova|echo)$/i.test(ttsVoice) || ttsVoice.includes(':')) {
+      ttsVoice = 'Cherry';
+    }
   }
 
   return {

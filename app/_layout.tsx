@@ -7,14 +7,15 @@
  *   - 启动初始化 SQLite + 插件引导，状态栏与背景随动态马卡龙主题实时切换
  */
 
-import React, { useEffect } from 'react';
-import { ActivityIndicator, Pressable, StyleSheet, Text, View } from 'react-native';
+import React, { useEffect, useRef } from 'react';
+import { ActivityIndicator, AppState, Platform, Pressable, StyleSheet, Text, View, type AppStateStatus } from 'react-native';
 import { Stack } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
 import { useAppStore, useAppTheme } from '@core/state/appStore';
+import { webDavSyncEngine } from '@core/sync';
 import { fontSize, radius, spacing } from '@core/theme/theme';
 import { ParroDialogHost, PortalProvider, UnifiedWordSheetHost } from '@core/ui';
 import { UpdateModal } from '@core/update/UpdateModal';
@@ -37,6 +38,58 @@ export default function RootLayout() {
       void useAppUpdateStore.getState().checkForUpdates({ silent: true });
     }, 2500);
     return () => clearTimeout(timer);
+  }, [bootstrapStatus]);
+
+  // 同步规则：每次打开软件（冷启动 + 回到前台）自动同步；有本地修改并退出/切后台时直接同步
+  const appStateRef = useRef<AppStateStatus>(
+    AppState.currentState === 'background' || AppState.currentState === 'inactive'
+      ? AppState.currentState
+      : 'active'
+  );
+  useEffect(() => {
+    if (bootstrapStatus !== 'ready') return;
+
+    const bootTimer = setTimeout(() => {
+      void webDavSyncEngine.syncOnAppOpen(0);
+    }, 600);
+
+    const sub = AppState.addEventListener('change', (nextState) => {
+      const prevState = appStateRef.current;
+      appStateRef.current = nextState;
+      if (nextState === 'active' && (prevState === 'background' || prevState === 'inactive')) {
+        void webDavSyncEngine.syncOnAppOpen(15_000);
+      } else if (
+        prevState === 'active' &&
+        (nextState === 'background' || nextState === 'inactive')
+      ) {
+        void webDavSyncEngine.syncOnExitIfDirty();
+      }
+    });
+
+    const onVisibilityChange = () => {
+      if (typeof document === 'undefined') return;
+      if (document.visibilityState === 'hidden') {
+        void webDavSyncEngine.syncOnExitIfDirty();
+      } else if (document.visibilityState === 'visible') {
+        void webDavSyncEngine.syncOnAppOpen(15_000);
+      }
+    };
+    const onPageHide = () => {
+      void webDavSyncEngine.syncOnExitIfDirty();
+    };
+    if (Platform.OS === 'web' && typeof document !== 'undefined' && typeof window !== 'undefined') {
+      document.addEventListener('visibilitychange', onVisibilityChange);
+      window.addEventListener('pagehide', onPageHide);
+    }
+
+    return () => {
+      clearTimeout(bootTimer);
+      sub.remove();
+      if (Platform.OS === 'web' && typeof document !== 'undefined' && typeof window !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVisibilityChange);
+        window.removeEventListener('pagehide', onPageHide);
+      }
+    };
   }, [bootstrapStatus]);
 
   return (

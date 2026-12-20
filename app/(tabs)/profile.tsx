@@ -29,6 +29,7 @@ import {
   listStudyListsByBook,
   listWordBooks,
 } from '@core/database/repositories';
+import { loadStarredWordMap } from '@core/database/starredWords';
 import { eventBus } from '@core/event-bus/EventBus';
 import { todayDateKey } from '@core/scheduler/EbbinghausScheduler';
 import {
@@ -257,10 +258,11 @@ export default function ParroProfileScreen() {
       let alive = true;
       void (async () => {
         try {
-          const [allProgress, allBooks, reviewOffsets] = await Promise.all([
+          const [allProgress, allBooks, reviewOffsets, starredMap] = await Promise.all([
             listAllWordProgress(),
             listWordBooks(),
             loadActiveReviewOffsets(),
+            loadStarredWordMap(true),
           ]);
 
           const activeBook =
@@ -274,12 +276,12 @@ export default function ParroProfileScreen() {
             for (const wid of l.wordIds) bookWordIdSet.add(wid);
           }
 
-          let nb = 0;
           let globalLearned = 0;
           let bMastered = 0;
           let bKnown = 0;
           let bFuzzy = 0;
           let bUnfamiliar = 0;
+          const countedLearnedIds = new Set<string>();
 
           for (const p of allProgress) {
             let bucket: 'mastered' | 'known' | 'fuzzy' | 'unfamiliar' | null = null;
@@ -289,15 +291,18 @@ export default function ParroProfileScreen() {
               bucket = 'known';
             } else if (p.colorTag === 'fuzzy_yellow') {
               bucket = 'fuzzy';
-            } else if (p.colorTag === 'unfamiliar_red' || (p.unfamiliarCount ?? 0) > 0) {
+            } else if (
+              p.colorTag === 'unfamiliar_red' ||
+              (p.unfamiliarCount ?? 0) > 0 ||
+              starredMap[p.wordId] === true
+            ) {
               bucket = 'unfamiliar';
             } else if (p.totalReviewCount > 0) {
               bucket = 'known';
             }
 
-            if (bucket !== null && bucket !== 'mastered') nb += 1;
-
             if (bucket !== null) {
+              countedLearnedIds.add(p.wordId);
               globalLearned += 1;
               if (bookWordIdSet.has(p.wordId)) {
                 if (bucket === 'mastered') bMastered += 1;
@@ -307,6 +312,18 @@ export default function ParroProfileScreen() {
               }
             }
           }
+
+          // 已星标但尚未产生 word_progress 行的词同样计入已学单词（与词本「已学单词」口径一致）
+          for (const wid of Object.keys(starredMap)) {
+            if (!starredMap[wid] || countedLearnedIds.has(wid)) continue;
+            countedLearnedIds.add(wid);
+            globalLearned += 1;
+            if (bookWordIdSet.has(wid)) {
+              bUnfamiliar += 1;
+            }
+          }
+
+          const nb = globalLearned;
 
           const todayLimit = todayDateKey();
           let activeDayLabel = 'Day 1';

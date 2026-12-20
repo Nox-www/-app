@@ -114,6 +114,52 @@ const SYNCED_MEDIA_LEDGER_KEY = 'synced_studio_media_v1';
 export const HOME_PROGRESS_PLUGIN_ID = 'core-study';
 export const HOME_PROGRESS_KEY = 'home_revealed_progress_v1';
 
+/** 星标生词的跨设备逐词 LWW 同步命名空间 */
+export const STARRED_WORDS_PLUGIN_ID = 'core-study';
+export const STARRED_WORDS_KEY = 'starred_words_v1';
+
+export interface SyncedStarredWordsSnapshot {
+  entries: Record<string, { starred: boolean; updatedAt: number }>;
+  updatedAt: number;
+}
+
+export function mergeStarredWordsSnapshot(
+  localRaw: unknown,
+  incomingRaw: unknown
+): SyncedStarredWordsSnapshot {
+  const read = (raw: unknown): SyncedStarredWordsSnapshot => {
+    const rec = asRecord(raw);
+    const entries: Record<string, { starred: boolean; updatedAt: number }> = {};
+    let updatedAt = rec ? Math.max(0, Math.trunc(readNumber(rec, 'updatedAt', 0))) : 0;
+    const rawEntries = rec ? asRecord(rec.entries) : null;
+    if (rawEntries) {
+      for (const [wid, val] of Object.entries(rawEntries)) {
+        const entryRec = asRecord(val);
+        if (!wid || !entryRec) continue;
+        const starred = entryRec.starred === true;
+        const ts = Math.max(0, Math.trunc(readNumber(entryRec, 'updatedAt', updatedAt)));
+        entries[wid] = { starred, updatedAt: ts };
+        if (ts > updatedAt) updatedAt = ts;
+      }
+    }
+    return { entries, updatedAt };
+  };
+  const local = read(localRaw);
+  const incoming = read(incomingRaw);
+  const merged: Record<string, { starred: boolean; updatedAt: number }> = { ...local.entries };
+  let maxTs = Math.max(local.updatedAt, incoming.updatedAt);
+  for (const [wid, inc] of Object.entries(incoming.entries)) {
+    const cur = merged[wid];
+    if (!cur || inc.updatedAt > cur.updatedAt) {
+      merged[wid] = { starred: inc.starred, updatedAt: inc.updatedAt };
+    } else if (inc.updatedAt === cur.updatedAt && inc.starred && !cur.starred) {
+      merged[wid] = { starred: true, updatedAt: inc.updatedAt };
+    }
+    if (merged[wid].updatedAt > maxTs) maxTs = merged[wid].updatedAt;
+  }
+  return { entries: merged, updatedAt: maxTs };
+}
+
 export interface HomeRevealedProgressSnapshot {
   revealedByUnitKey: Record<string, Record<string, boolean>>;
   checkedUnitIds: Record<string, boolean>;
@@ -1795,8 +1841,9 @@ async function mergePluginKv(
   if (pluginId === STUDIO_PLUGIN && key === 'episode_index') return;
   const episode = pluginId === STUDIO_PLUGIN && key.startsWith('ep:');
   const isHomeProgress = pluginId === HOME_PROGRESS_PLUGIN_ID && key === HOME_PROGRESS_KEY;
+  const isStarredWords = pluginId === STARRED_WORDS_PLUGIN_ID && key === STARRED_WORDS_KEY;
   const isPlanV2 = pluginId === PLAN_V2_PLUGIN_ID && key.startsWith(PLAN_V2_PREFIX);
-  const needLocalValue = episode || isHomeProgress || isPlanV2;
+  const needLocalValue = episode || isHomeProgress || isStarredWords || isPlanV2;
   const local = await db.getFirstAsync<{ updated_at: number; json_value?: string }>(
     'SELECT updated_at' + (needLocalValue ? ', json_value' : '') + ' FROM plugin_kv WHERE plugin_id = ? AND key = ?;',
     [pluginId, key]
@@ -1811,7 +1858,7 @@ async function mergePluginKv(
     }
   }
   const newer = shouldApply(record.updatedAt, local?.updated_at);
-  if (!newer && !((episode || isHomeProgress || isPlanV2) && !record.isDeleted)) {
+  if (!newer && !((episode || isHomeProgress || isStarredWords || isPlanV2) && !record.isDeleted)) {
     stats.skipped += 1;
     return;
   }
@@ -1853,6 +1900,14 @@ async function mergePluginKv(
     const merged = mergeHomeRevealedProgressSnapshot(saved, value);
     value = merged;
     if (!newer && toJsonString(value) === local?.json_value) {
+      stats.skipped++;
+      return;
+    }
+  } else if (isStarredWords) {
+    const saved = parseJsonValue<unknown>(local?.json_value);
+    const merged = mergeStarredWordsSnapshot(saved, value);
+    value = merged;
+    if (local !== null && toJsonString(value) === local.json_value) {
       stats.skipped++;
       return;
     }
@@ -1913,6 +1968,7 @@ export class WebDavSyncEngine {
   private running: Promise<SyncResult> | null = null;
   private unsubscribeSession: (() => void) | null = null;
   private initialized = false;
+  private lastOpenSyncAt = 0;
 
   /**
    * 订阅 eventBus 的 session:finished：背完一轮自动同步。
@@ -1975,6 +2031,45 @@ export class WebDavSyncEngine {
     const client = new WebDavClient(config);
     await client.putSkillPackage(skillMd, stateJson);
     return true;
+  }
+
+  /**
+   * 每次打开软件（冷启动或从后台切回前台）自动同步：
+   * 已启用 WebDAV 且配置地址时自动拉取+合并远端增量，带冷却防瞬切弹窗重复请求，永不抛错。
+   */
+  async syncOnAppOpen(minIntervalMs = 15_000): Promise<SyncResult | null> {
+    try {
+      const now = nowMs();
+      if (minIntervalMs > 0 && now - this.lastOpenSyncAt < minIntervalMs) {
+        return null;
+      }
+      const config = await this.loadConfig();
+      if (!config.enabled || config.baseUrl.trim().length === 0) return null;
+      this.lastOpenSyncAt = now;
+      return await this.syncNow('auto');
+    } catch (error: unknown) {
+      console.warn('[WebDavSyncEngine] 打开应用自动同步失败（不影响离线使用）：', error);
+      return null;
+    }
+  }
+
+  /**
+   * 有修改并退出/切入后台时立即同步：
+   * 先通过 app:will-background 通知各页面立刻落盘防抖中的本地进度，再检查是否存在未上传改动，
+   * 有改动才静默触发同步，无改动直接返回避免无谓网络请求。
+   */
+  async syncOnExitIfDirty(): Promise<SyncResult | null> {
+    try {
+      await eventBus.emit('app:will-background', { at: nowMs() });
+      const config = await this.loadConfig();
+      if (!config.enabled || config.baseUrl.trim().length === 0) return null;
+      const pending = await this.countPendingOps();
+      if (pending <= 0) return null;
+      return await this.syncNow('auto');
+    } catch (error: unknown) {
+      console.warn('[WebDavSyncEngine] 退后台增量自动同步失败（本地数据已安全落盘）：', error);
+      return null;
+    }
   }
 
   /** 还未上传的本地增量条数（按记录去重，已过滤永不同步的内核 KV） */
@@ -2762,6 +2857,13 @@ export function dedupeRecords(records: readonly TansyncRecord[]): TansyncRecord[
         !record.isDeleted && !previous.isDeleted) {
       const recent = record.updatedAt >= previous.updatedAt ? record : previous;
       const value = mergeHomeRevealedProgressSnapshot(asRecord(previous.payload)?.value, asRecord(record.payload)?.value);
+      map.set(key, { ...recent, payload: { ...asRecord(recent.payload), value } });
+      continue;
+    }
+    if (record.tableName === 'plugin_kv' && record.recordId === STARRED_WORDS_PLUGIN_ID + '::' + STARRED_WORDS_KEY &&
+        !record.isDeleted && !previous.isDeleted) {
+      const recent = record.updatedAt >= previous.updatedAt ? record : previous;
+      const value = mergeStarredWordsSnapshot(asRecord(previous.payload)?.value, asRecord(record.payload)?.value);
       map.set(key, { ...recent, payload: { ...asRecord(recent.payload), value } });
       continue;
     }

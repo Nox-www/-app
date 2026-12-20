@@ -359,7 +359,9 @@ export default function ParroSettingsScreen() {
     const signal = { cancelled: false };
     prefetchSignalRef.current = signal;
     setPrefetchRunning(true);
-    setPrefetchDone(0);
+    // 断点续传：直接从本地已缓存数继续，绝不跳回 0 重头开始
+    const initialCached = Math.min(cachedPronCount, activeBookSpellings.length);
+    setPrefetchDone(initialCached);
     setPrefetchTotal(activeBookSpellings.length);
     try {
       const res = await audioService.prefetchWordsWithProgress(
@@ -371,7 +373,7 @@ export default function ParroSettingsScreen() {
           onProgress: (done, total, cached) => {
             setPrefetchDone(done);
             setPrefetchTotal(total);
-            setCachedPronCount(cached);
+            setCachedPronCount((prev) => Math.max(prev, cached));
           },
         }
       );
@@ -787,17 +789,31 @@ export default function ParroSettingsScreen() {
                   paddingHorizontal: 12,
                   paddingVertical: 6,
                   borderRadius: 999,
-                  backgroundColor: prefetchRunning ? theme.semantic.peach.bg : theme.mint,
+                  backgroundColor: prefetchRunning
+                    ? theme.semantic.peach.bg
+                    : activeBookSpellings.length > 0 && cachedPronCount >= activeBookSpellings.length
+                      ? theme.semantic.mintGreen.bg
+                      : theme.mint,
                 }}
               >
                 <Text
                   style={{
-                    color: prefetchRunning ? theme.semantic.peach.fg : theme.onMint,
+                    color: prefetchRunning
+                      ? theme.semantic.peach.fg
+                      : activeBookSpellings.length > 0 && cachedPronCount >= activeBookSpellings.length
+                        ? theme.semantic.mintGreen.fg
+                        : theme.onMint,
                     fontSize: 12,
                     fontWeight: '700',
                   }}
                 >
-                  {prefetchRunning ? '暂停' : cachedPronCount > 0 ? '继续缓存' : '一键缓存'}
+                  {prefetchRunning
+                    ? '暂停'
+                    : activeBookSpellings.length > 0 && cachedPronCount >= activeBookSpellings.length
+                      ? '已全部缓存'
+                      : cachedPronCount > 0
+                        ? '继续缓存'
+                        : '一键缓存'}
                 </Text>
               </Pressable>
             </View>

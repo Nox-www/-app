@@ -16,6 +16,9 @@ const deviceOnly = new Set([
   'ext-ai-coach::skill_sync_pending_v1',
   'ext-walkman::local_playback_state_v1',
   'ext-walkman::native_cache_index_v1',
+  'core-study::home_mask_state_v1',
+  'core-study::home_group_lock_v1',
+  'ext-miraa-studio::playback_progress_v1',
 ]);
 
 export function isConnectionSetting(pluginId: string, key: string): boolean {

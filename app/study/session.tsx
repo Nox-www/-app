@@ -28,6 +28,7 @@ import {
   listWordBooks,
   upsertWordProgress,
 } from '@core/database/repositories';
+import { listStarredWordIds } from '@core/database/starredWords';
 import { eventBus } from '@core/event-bus/EventBus';
 import { ebbinghausScheduler, todayDateKey } from '@core/scheduler/EbbinghausScheduler';
 import { useAppStore, useAppTheme } from '@core/state/appStore';
@@ -58,6 +59,7 @@ import {
 const ALL_LEARNED_ID = '__all_learned__';
 const NOTEBOOK_UNIT_ID = '__notebook__';
 const MASTERED_UNIT_ID = '__mastered__';
+const STARRED_UNIT_ID = '__starred__';
 const BOOK_LEARNED_UNIT_ID = '__book_learned__';
 const CUSTOM_WORDS_UNIT_ID = '__custom_words__';
 
@@ -109,11 +111,13 @@ export default function StudySessionScreen() {
         ? NOTEBOOK_UNIT_ID
         : params.source === 'mastered'
           ? MASTERED_UNIT_ID
-          : params.source === 'learned'
-            ? BOOK_LEARNED_UNIT_ID
-            : typeof params.listId === 'string' && params.listId.trim().length > 0
-              ? params.listId.trim()
-              : '';
+          : params.source === 'starred'
+            ? STARRED_UNIT_ID
+            : params.source === 'learned'
+              ? BOOK_LEARNED_UNIT_ID
+              : typeof params.listId === 'string' && params.listId.trim().length > 0
+                ? params.listId.trim()
+                : '';
 
   const [bookLists, setBookLists] = useState<StudyList[]>([]);
   const [learnedListIds, setLearnedListIds] = useState<Set<string>>(() => new Set());
@@ -190,6 +194,7 @@ export default function StudySessionScreen() {
           prev === ALL_LEARNED_ID ||
           prev === NOTEBOOK_UNIT_ID ||
           prev === MASTERED_UNIT_ID ||
+          prev === STARRED_UNIT_ID ||
           prev === BOOK_LEARNED_UNIT_ID ||
           prev === CUSTOM_WORDS_UNIT_ID
         ) {
@@ -220,52 +225,85 @@ export default function StudySessionScreen() {
         if (customWordIds.length > 0) {
           words = await getWordsByIds(customWordIds);
         }
+      } else if (unitId === STARRED_UNIT_ID) {
+        source = 'review_word';
+        const starredIds = await listStarredWordIds(true);
+        if (starredIds.length > 0) {
+          words = await getWordsByIds(starredIds);
+        }
       } else if (unitId === BOOK_LEARNED_UNIT_ID) {
         source = 'review_word';
-        const allProg = await listAllWordProgress();
+        const [allProg, starredIds] = await Promise.all([
+          listAllWordProgress(),
+          listStarredWordIds(true),
+        ]);
         const bookWordSet = new Set<string>();
         for (const l of lists) {
           for (const wid of l.wordIds) bookWordSet.add(wid);
         }
-        const ids = allProg
-          .filter(
-            (p) =>
-              (bookWordSet.size === 0 || bookWordSet.has(p.wordId)) &&
-              (p.colorTag !== 'unlearned' ||
-                p.totalReviewCount > 0 ||
-                (p.unfamiliarCount ?? 0) > 0)
-          )
-          .map((p) => p.wordId);
+        const idSet = new Set<string>();
+        for (const p of allProg) {
+          if (
+            (bookWordSet.size === 0 || bookWordSet.has(p.wordId)) &&
+            (p.colorTag !== 'unlearned' ||
+              p.totalReviewCount > 0 ||
+              (p.unfamiliarCount ?? 0) > 0)
+          ) {
+            idSet.add(p.wordId);
+          }
+        }
+        for (const wid of starredIds) {
+          if (bookWordSet.size === 0 || bookWordSet.has(wid)) idSet.add(wid);
+        }
+        const ids = Array.from(idSet);
         if (ids.length > 0) {
           words = await getWordsByIds(ids);
         }
       } else if (unitId === NOTEBOOK_UNIT_ID || unitId === MASTERED_UNIT_ID) {
         source = 'review_word';
-        const allProg = await listAllWordProgress();
-        const ids = allProg
-          .filter((p) =>
-            unitId === NOTEBOOK_UNIT_ID
-              ? p.colorTag !== 'mastered_green' &&
-                (p.colorTag !== 'unlearned' ||
-                  p.totalReviewCount > 0 ||
-                  (p.unfamiliarCount ?? 0) > 0)
-              : p.colorTag === 'mastered_green'
-          )
-          .map((p) => p.wordId);
+        const [allProg, starredIds] = await Promise.all([
+          listAllWordProgress(),
+          listStarredWordIds(true),
+        ]);
+        let ids: string[];
+        if (unitId === MASTERED_UNIT_ID) {
+          ids = allProg.filter((p) => p.colorTag === 'mastered_green').map((p) => p.wordId);
+        } else {
+          // 已学单词统一包含熟知词、星标词及其他所有已学单词
+          const idSet = new Set<string>();
+          for (const p of allProg) {
+            if (
+              p.colorTag !== 'unlearned' ||
+              p.totalReviewCount > 0 ||
+              (p.unfamiliarCount ?? 0) > 0
+            ) {
+              idSet.add(p.wordId);
+            }
+          }
+          for (const wid of starredIds) idSet.add(wid);
+          ids = Array.from(idSet);
+        }
         if (ids.length > 0) {
           words = await getWordsByIds(ids);
         }
       } else if (unitId === ALL_LEARNED_ID) {
         source = 'review_word';
-        const allProg = await listAllWordProgress();
-        const learnedIds = allProg
-          .filter(
-            (p) =>
-              p.colorTag !== 'unlearned' ||
-              p.totalReviewCount > 0 ||
-              (p.unfamiliarCount ?? 0) > 0
-          )
-          .map((p) => p.wordId);
+        const [allProg, starredIds] = await Promise.all([
+          listAllWordProgress(),
+          listStarredWordIds(true),
+        ]);
+        const idSet = new Set<string>();
+        for (const p of allProg) {
+          if (
+            p.colorTag !== 'unlearned' ||
+            p.totalReviewCount > 0 ||
+            (p.unfamiliarCount ?? 0) > 0
+          ) {
+            idSet.add(p.wordId);
+          }
+        }
+        for (const wid of starredIds) idSet.add(wid);
+        const learnedIds = Array.from(idSet);
         if (learnedIds.length > 0) {
           words = await getWordsByIds(learnedIds);
         }
@@ -303,6 +341,7 @@ export default function StudySessionScreen() {
       selectedUnitId === ALL_LEARNED_ID ||
       selectedUnitId === NOTEBOOK_UNIT_ID ||
       selectedUnitId === MASTERED_UNIT_ID ||
+      selectedUnitId === STARRED_UNIT_ID ||
       selectedUnitId === BOOK_LEARNED_UNIT_ID ||
       selectedUnitId === CUSTOM_WORDS_UNIT_ID;
     if (selectedUnitId && (bookLists.length > 0 || isSpecialUnit)) {
@@ -320,6 +359,7 @@ export default function StudySessionScreen() {
     if (selectedUnitId === BOOK_LEARNED_UNIT_ID) return '本书已学';
     if (selectedUnitId === NOTEBOOK_UNIT_ID) return '已学单词';
     if (selectedUnitId === MASTERED_UNIT_ID) return '熟知词';
+    if (selectedUnitId === STARRED_UNIT_ID) return '星标单词';
     if (selectedUnitId === ALL_LEARNED_ID) return '全部已学';
     if (currentListIndex >= 0) {
       return formatShortListLabel(bookLists[currentListIndex], currentListIndex);

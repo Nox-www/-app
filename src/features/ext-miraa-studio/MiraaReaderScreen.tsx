@@ -53,6 +53,7 @@ import {
 } from '@features/ext-ai-coach';
 
 import { ReaderProgress } from './ReaderProgress';
+import { SentenceExplainSheet } from './SentenceExplainSheet';
 import { formatMs, normalizeTokenWord, tokenizeWithSpans } from './textUtils';
 import type { MiraaStudioController } from './useMiraaStudio';
 
@@ -259,6 +260,8 @@ export function MiraaReaderScreen({ studio, onAttachText }: MiraaReaderScreenPro
   const [actionCueId, setActionCueId] = useState<string | null>(null);
   const [aiNotes, setAiNotes] = useState<Record<string, string>>({});
   const [explainingCueId, setExplainingCueId] = useState<string | null>(null);
+  /** 当前在底部卡片式弹窗中查看的「AI 句子精讲」（关闭即可彻底隐藏，不长期占用字幕流） */
+  const [explainSheetCue, setExplainSheetCue] = useState<SubtitleCue | null>(null);
   const [unfamiliarWordIds, setUnfamiliarWordIds] = useState<Set<string>>(() => new Set());
   const [videoCollapsed, setVideoCollapsed] = useState(false);
 
@@ -276,10 +279,16 @@ export function MiraaReaderScreen({ studio, onAttachText }: MiraaReaderScreenPro
   closeEpisodeRef.current = studio.closeEpisode;
   const actionCueIdRef = useRef(actionCueId);
   actionCueIdRef.current = actionCueId;
+  const explainSheetCueRef = useRef(explainSheetCue);
+  explainSheetCueRef.current = explainSheetCue;
 
   useFocusEffect(
     useCallback(() => {
       const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+        if (explainSheetCueRef.current !== null) {
+          setExplainSheetCue(null);
+          return true;
+        }
         const sheet = useWordSheetStore.getState();
         if (sheet.payload !== null) {
           sheet.closeWordSheet();
@@ -480,37 +489,48 @@ export function MiraaReaderScreen({ studio, onAttachText }: MiraaReaderScreenPro
     [countWordOccurrences, isPlaying, openWordSheet, studio]
   );
 
-  // 长按句子后的「问 AI」解析
+  // 长按句子后的「问 AI」解析：以查词卡片式可收起底部 Sheet 弹出展示，并落库到 cue.aiGrammarNote 方便随时再次打开
   const handleExplainCue = useCallback(
-    async (cue: SubtitleCue) => {
+    async (cue: SubtitleCue, forceRegenerate = false) => {
       setActionCueId(null);
-      if (explainingCueId) return;
-      if (aiNotes[cue.id]) {
-        studio.showToast('该句已生成 AI 精讲');
+      if (isPlaying) studio.togglePlay();
+      setExplainSheetCue(cue);
+
+      const existing = aiNotes[cue.id] ?? cue.aiGrammarNote;
+      if (!forceRegenerate && existing && existing.trim().length > 0) {
         return;
       }
+      if (explainingCueId) return;
       setExplainingCueId(cue.id);
       try {
         const client = await getAiClient();
-        const note = await client.chat(
-          [
-            {
-              role: 'system',
-              content:
-                '你是 Parro 精听教练。用 3 行精炼中文解析这句话：1) 地道中文译文；2) 关键短语/语法切分；3) 连读与重音提示。控制在 120 字内。',
-            },
-            { role: 'user', content: cue.enText },
-          ],
-          { temperature: 0.5, maxTokens: 240 }
-        );
-        setAiNotes((prev) => ({ ...prev, [cue.id]: note.trim() }));
+        const note = (
+          await client.chat(
+            [
+              {
+                role: 'system',
+                content:
+                  '你是 Parro 精听教练。用 3 行精炼中文解析这句话：1) 地道中文译文；2) 关键短语/语法切分；3) 连读与重音提示。控制在 150 字内。',
+              },
+              { role: 'user', content: cue.enText },
+            ],
+            { temperature: 0.5, maxTokens: 280 }
+          )
+        ).trim();
+        setAiNotes((prev) => ({ ...prev, [cue.id]: note }));
+        if (episode) {
+          const nextCues = episode.cues.map((c) =>
+            c.id === cue.id ? { ...c, aiGrammarNote: note } : c
+          );
+          void studio.updateEpisodeCues(nextCues);
+        }
       } catch (err: unknown) {
         studio.showToast(describeAiError(err));
       } finally {
         setExplainingCueId(null);
       }
     },
-    [aiNotes, explainingCueId, studio]
+    [aiNotes, episode, explainingCueId, isPlaying, studio]
   );
 
   const handleFavoriteCue = useCallback(
@@ -925,21 +945,32 @@ export function MiraaReaderScreen({ studio, onAttachText }: MiraaReaderScreenPro
                       </Text>
                     ) : null}
 
-                    {explainingCueId === cue.id && (
-                      <View style={[styles.aiNoteBox, { backgroundColor: theme.semantic.lilac.bg }]}>
-                        <ActivityIndicator size="small" color={theme.semantic.lilac.fg} />
-                        <Text style={{ color: theme.semantic.lilac.fg, fontSize: 12, marginLeft: 8 }}>
-                          AI 正在解析句式与连读…
+                    {/* 已生成 AI 精讲时仅展示轻量入口胶囊，点击即以查词卡片式弹窗展开/随时收起，绝不永久占用阅读正文 */}
+                    {note || explainingCueId === cue.id ? (
+                      <Pressable
+                        hitSlop={4}
+                        style={[
+                          styles.aiNoteChip,
+                          {
+                            backgroundColor: theme.semantic.lilac.bg,
+                            borderColor: theme.cardBorder,
+                          },
+                        ]}
+                        onPress={() => {
+                          hapticSelection();
+                          void handleExplainCue(cue, false);
+                        }}
+                      >
+                        {explainingCueId === cue.id ? (
+                          <ActivityIndicator size="small" color={theme.semantic.lilac.fg} />
+                        ) : (
+                          <LineIcon name="message-circle" size={12} color={theme.semantic.lilac.fg} />
+                        )}
+                        <Text style={[styles.aiNoteChipText, { color: theme.semantic.lilac.fg }]}>
+                          {explainingCueId === cue.id ? '正在生成 AI 精讲…' : '查看 AI 精讲'}
                         </Text>
-                      </View>
-                    )}
-
-                    {note ? (
-                      <View style={[styles.aiNoteBox, { backgroundColor: theme.semantic.lilac.bg }]}>
-                        <Text style={{ color: theme.semantic.lilac.fg, fontSize: 13, lineHeight: 20 }}>
-                          {note}
-                        </Text>
-                      </View>
+                        <LineIcon name="chevron-right" size={12} color={theme.semantic.lilac.fg} />
+                      </Pressable>
                     ) : null}
                   </View>
                 </Pressable>
@@ -1152,6 +1183,21 @@ export function MiraaReaderScreen({ studio, onAttachText }: MiraaReaderScreenPro
           />
         </View>
       )}
+      <SentenceExplainSheet
+        cue={explainSheetCue}
+        note={explainSheetCue ? (aiNotes[explainSheetCue.id] ?? explainSheetCue.aiGrammarNote ?? null) : null}
+        loading={explainSheetCue !== null && explainingCueId === explainSheetCue.id}
+        onClose={() => setExplainSheetCue(null)}
+        onRegenerate={(targetCue) => void handleExplainCue(targetCue, true)}
+        onListenCue={(targetCue) => {
+          const idx = episode.cues.findIndex((c) => c.id === targetCue.id);
+          if (idx >= 0) {
+            studio.setMode('listen');
+            void studio.openEcho(idx);
+          }
+        }}
+        onFavoriteCue={(targetCue) => void handleFavoriteCue(targetCue)}
+      />
       <ToastBanner message={studio.toast} />
     </SafeAreaView>
   );
@@ -1312,12 +1358,20 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     gap: 6,
   },
-  aiNoteBox: {
-    marginTop: 10,
-    padding: 12,
-    borderRadius: radius.md,
+  aiNoteChip: {
+    marginTop: 8,
+    alignSelf: 'flex-start',
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: radius.pill,
+    borderWidth: StyleSheet.hairlineWidth,
     flexDirection: 'row',
     alignItems: 'center',
+    gap: 5,
+  },
+  aiNoteChipText: {
+    fontSize: 12,
+    fontWeight: '600',
   },
   echoCapsule: {
     marginHorizontal: 20,

@@ -46,6 +46,14 @@ import {
   tomorrowKey,
   upsertWordProgress,
 } from '@core/database/repositories';
+import {
+  extractStarredWordIds,
+  extractStarredWordMap,
+  loadStarredWordsSnapshot,
+  setWordStarred,
+  subscribeStarredWords,
+} from '@core/database/starredWords';
+import { eventBus } from '@core/event-bus/EventBus';
 import { useAppStore, useAppTheme } from '@core/state/appStore';
 import { useUserContentStore } from '@core/state/userContentStore';
 import { fontSize, radius, spacing, type AppTheme } from '@core/theme/theme';
@@ -58,6 +66,7 @@ type DrawerKind =
   | 'extra_tomorrow'
   | 'notebook'
   | 'mastered'
+  | 'starred'
   | 'favorites'
   | null;
 
@@ -66,11 +75,14 @@ interface ExtraWordItem {
   word: Word | null;
 }
 
-/** 「生词」与「熟知词」专用的左滑移出行（移出后恢复为普通词，保留原不熟度） */
+/** 「熟知词」与「星标单词」专用的左滑移出行 */
 function SwipeableVocabWordRow({
   word,
   theme,
   unfamiliarCount = 0,
+  isMastered = false,
+  isStarred = false,
+  removeLabel = '移出',
   canSwipeRemove,
   onPress,
   onLongPress,
@@ -80,6 +92,9 @@ function SwipeableVocabWordRow({
   word: Word;
   theme: AppTheme;
   unfamiliarCount?: number;
+  isMastered?: boolean;
+  isStarred?: boolean;
+  removeLabel?: string;
   canSwipeRemove: boolean;
   onPress: () => void;
   onLongPress: () => void;
@@ -108,15 +123,15 @@ function SwipeableVocabWordRow({
           onSwipeActive?.(closeSelf);
         },
         onPanResponderMove: (_evt, gs) => {
-          const next = Math.max(-104, Math.min(0, startRef.current + gs.dx));
+          const next = Math.max(-114, Math.min(0, startRef.current + gs.dx));
           offsetRef.current = next;
           translateX.value = next;
           setSwipingLeft(next < -2);
         },
         onPanResponderRelease: () => {
           if (offsetRef.current < -38) {
-            offsetRef.current = -82;
-            translateX.value = withTiming(-82, { duration: 160, easing: Easing.out(Easing.cubic) });
+            offsetRef.current = -98;
+            translateX.value = withTiming(-98, { duration: 160, easing: Easing.out(Easing.cubic) });
             setSwipingLeft(true);
           } else {
             closeSelf();
@@ -155,7 +170,7 @@ function SwipeableVocabWordRow({
         >
           <LineIcon name="log-out" size={15} color={theme.semantic.pink.fg} />
           <Text style={{ color: theme.semantic.pink.fg, fontSize: 12, fontWeight: '700' }}>
-            移出
+            {removeLabel}
           </Text>
         </Pressable>
       )}
@@ -174,24 +189,45 @@ function SwipeableVocabWordRow({
           }}
           onLongPress={onLongPress}
         >
-          <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
-            <Text style={{ color: theme.textPrimary, fontSize: 16, fontWeight: '600' }}>
-              {word.spelling}
-            </Text>
-            {unfamiliarCount > 0 ? (
-              <View
-                style={{
-                  paddingHorizontal: 7,
-                  paddingVertical: 2,
-                  borderRadius: 999,
-                  backgroundColor: theme.semantic.pink.bg,
-                }}
-              >
-                <Text style={{ color: theme.semantic.pink.fg, fontSize: 11, fontWeight: '700' }}>
-                  不熟 {unfamiliarCount}
-                </Text>
-              </View>
-            ) : null}
+          <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flexShrink: 1 }}>
+              <Text style={{ color: theme.textPrimary, fontSize: 16, fontWeight: '600' }}>
+                {word.spelling}
+              </Text>
+              {isStarred ? (
+                <LineIcon name="star" size={13} color={theme.swipeStar} filled />
+              ) : null}
+            </View>
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+              {isMastered ? (
+                <View
+                  style={{
+                    paddingHorizontal: 7,
+                    paddingVertical: 2,
+                    borderRadius: 999,
+                    backgroundColor: theme.semantic.mintGreen.bg,
+                  }}
+                >
+                  <Text style={{ color: theme.semantic.mintGreen.fg, fontSize: 11, fontWeight: '700' }}>
+                    熟知
+                  </Text>
+                </View>
+              ) : null}
+              {unfamiliarCount > 0 ? (
+                <View
+                  style={{
+                    paddingHorizontal: 7,
+                    paddingVertical: 2,
+                    borderRadius: 999,
+                    backgroundColor: theme.semantic.pink.bg,
+                  }}
+                >
+                  <Text style={{ color: theme.semantic.pink.fg, fontSize: 11, fontWeight: '700' }}>
+                    不熟 {unfamiliarCount}
+                  </Text>
+                </View>
+              ) : null}
+            </View>
           </View>
           <Text style={{ color: theme.textSecondary, fontSize: 13, marginTop: 4 }}>
             {formatConciseMeaningLine(word.meanings)}
@@ -219,8 +255,13 @@ export default function MyContentScreen() {
   const [totalLearnedAllBooks, setTotalLearnedAllBooks] = useState(0);
   const [notebookIds, setNotebookIds] = useState<string[]>([]);
   const [masteredIds, setMasteredIds] = useState<string[]>([]);
+  const [starredIds, setStarredIds] = useState<string[]>([]);
+  const [starredMap, setStarredMap] = useState<Record<string, boolean>>({});
+  const [starredOrderIndex, setStarredOrderIndex] = useState<Record<string, number>>({});
+  const [masteredMap, setMasteredMap] = useState<Record<string, boolean>>({});
   const [unfamiliarByWordId, setUnfamiliarByWordId] = useState<Record<string, number>>({});
   const [learnedSortMode, setLearnedSortMode] = useState<'unfamiliar' | 'az'>('unfamiliar');
+  const [starredSortMode, setStarredSortMode] = useState<'recent' | 'unfamiliar' | 'az'>('recent');
 
   const [drawerKind, setDrawerKind] = useState<DrawerKind>(null);
   const [drawerWords, setDrawerWords] = useState<Word[]>([]);
@@ -239,9 +280,10 @@ export default function MyContentScreen() {
   }, []);
 
   const loadStats = useCallback(async () => {
-    const [books, allProgress] = await Promise.all([
+    const [books, allProgress, starredSnapshot] = await Promise.all([
       listWordBooks(),
       listAllWordProgress(),
+      loadStarredWordsSnapshot(true),
       loadTomorrowExtras(),
     ]);
     const activeBook =
@@ -249,27 +291,46 @@ export default function MyContentScreen() {
     if (activeBook) setBookTitle(activeBook.title);
 
     const progMap = new Map(allProgress.map((p) => [p.wordId, p]));
-
-    const learnedGlobal = allProgress.filter(
-      (p) => p.colorTag !== 'unlearned' || p.totalReviewCount > 0 || (p.unfamiliarCount ?? 0) > 0
-    );
-    setTotalLearnedAllBooks(learnedGlobal.length);
+    const nextStarredIds = extractStarredWordIds(starredSnapshot);
+    const nextStarredMap = extractStarredWordMap(starredSnapshot);
+    const nextStarredOrder: Record<string, number> = {};
+    nextStarredIds.forEach((wid, idx) => {
+      nextStarredOrder[wid] = idx;
+    });
+    setStarredIds(nextStarredIds);
+    setStarredMap(nextStarredMap);
+    setStarredOrderIndex(nextStarredOrder);
 
     const unfamMap: Record<string, number> = {};
+    const nextMasteredIds: string[] = [];
+    const nextMasteredMap: Record<string, boolean> = {};
+    const learnedIdSet = new Set<string>();
+
     for (const p of allProgress) {
       unfamMap[p.wordId] = p.unfamiliarCount ?? 0;
+      if (p.colorTag === 'mastered_green') {
+        nextMasteredIds.push(p.wordId);
+        nextMasteredMap[p.wordId] = true;
+        learnedIdSet.add(p.wordId);
+      } else if (
+        p.colorTag !== 'unlearned' ||
+        p.totalReviewCount > 0 ||
+        (p.unfamiliarCount ?? 0) > 0
+      ) {
+        learnedIdSet.add(p.wordId);
+      }
     }
-    setUnfamiliarByWordId(unfamMap);
+    // 已学单词统一包含熟知词、星标词和其他所有已学单词
+    for (const wid of nextStarredIds) {
+      learnedIdSet.add(wid);
+    }
 
-    // 方案 A：原「生词」栏升级为「已学单词」（全部学过且非熟知词，与熟知词严格互斥）
-    setNotebookIds(
-      learnedGlobal
-        .filter((p) => p.colorTag !== 'mastered_green')
-        .map((p) => p.wordId)
-    );
-    setMasteredIds(
-      allProgress.filter((p) => p.colorTag === 'mastered_green').map((p) => p.wordId)
-    );
+    const allLearnedIds = Array.from(learnedIdSet);
+    setUnfamiliarByWordId(unfamMap);
+    setMasteredIds(nextMasteredIds);
+    setMasteredMap(nextMasteredMap);
+    setNotebookIds(allLearnedIds);
+    setTotalLearnedAllBooks(allLearnedIds.length);
 
     if (activeBook) {
       const lists = await listStudyListsByBook(activeBook.id);
@@ -282,8 +343,11 @@ export default function MyContentScreen() {
       for (const wid of bookWordSet) {
         const p = progMap.get(wid);
         const isLearned =
-          p !== undefined &&
-          (p.colorTag !== 'unlearned' || p.totalReviewCount > 0 || (p.unfamiliarCount ?? 0) > 0);
+          nextStarredMap[wid] === true ||
+          (p !== undefined &&
+            (p.colorTag !== 'unlearned' ||
+              p.totalReviewCount > 0 ||
+              (p.unfamiliarCount ?? 0) > 0));
         if (isLearned) learned.push(wid);
         else pending.push(wid);
       }
@@ -292,20 +356,15 @@ export default function MyContentScreen() {
     }
   }, [loadTomorrowExtras, settings.activeBookId]);
 
-  /** 从「生词」或「熟知词」移出并恢复为普通词（严格保留原 unfamiliarCount 不熟度） */
+  /** 从「熟知词」移出恢复为学习中，或从「星标单词」取消星标 */
   const handleRemoveFromDrawer = useCallback(
     async (word: Word) => {
-      if (drawerKind !== 'notebook' && drawerKind !== 'mastered') return;
+      if (drawerKind !== 'mastered' && drawerKind !== 'starred') return;
       hapticSuccess();
-      const curr = await getOrCreateWordProgress(word.id);
-      if (drawerKind === 'notebook') {
-        await upsertWordProgress({
-          ...curr,
-          inVocabNotebook: false,
-          colorTag: curr.colorTag === 'unfamiliar_red' ? 'unlearned' : curr.colorTag,
-          unfamiliarCount: curr.unfamiliarCount,
-        });
+      if (drawerKind === 'starred') {
+        await setWordStarred(word.id, false);
       } else {
+        const curr = await getOrCreateWordProgress(word.id);
         await upsertWordProgress({
           ...curr,
           colorTag: 'unlearned',
@@ -321,6 +380,16 @@ export default function MyContentScreen() {
   useFocusEffect(
     useCallback(() => {
       void loadStats();
+      const unsubStarred = subscribeStarredWords(() => {
+        void loadStats();
+      });
+      const unsubSync = eventBus.on('sync:completed', () => {
+        void loadStats();
+      });
+      return () => {
+        unsubStarred();
+        unsubSync();
+      };
     }, [loadStats])
   );
 
@@ -359,10 +428,30 @@ export default function MyContentScreen() {
     extra_tomorrow: `明日额外单词 (${tomorrowExtras.length} 词)`,
     notebook: `已学单词 (${notebookIds.length} 词)`,
     mastered: `熟知词 (${masteredIds.length} 词)`,
+    starred: `星标单词 (${starredIds.length} 词)`,
     favorites: `我的收藏 (${favorites.length} 条)`,
   };
 
   const sortedDrawerWords = useMemo(() => {
+    if (drawerKind === 'starred') {
+      const copy = drawerWords.slice();
+      if (starredSortMode === 'az') {
+        copy.sort((a, b) => a.spelling.localeCompare(b.spelling, 'en', { sensitivity: 'base' }));
+      } else if (starredSortMode === 'unfamiliar') {
+        copy.sort((a, b) => {
+          const diff = (unfamiliarByWordId[b.id] ?? 0) - (unfamiliarByWordId[a.id] ?? 0);
+          if (diff !== 0) return diff;
+          return a.spelling.localeCompare(b.spelling, 'en', { sensitivity: 'base' });
+        });
+      } else {
+        copy.sort(
+          (a, b) =>
+            (starredOrderIndex[a.id] ?? Number.MAX_SAFE_INTEGER) -
+            (starredOrderIndex[b.id] ?? Number.MAX_SAFE_INTEGER)
+        );
+      }
+      return copy;
+    }
     if (drawerKind !== 'notebook') return drawerWords;
     const copy = drawerWords.slice();
     if (learnedSortMode === 'az') {
@@ -375,7 +464,14 @@ export default function MyContentScreen() {
       });
     }
     return copy;
-  }, [drawerKind, drawerWords, learnedSortMode, unfamiliarByWordId]);
+  }, [
+    drawerKind,
+    drawerWords,
+    learnedSortMode,
+    starredOrderIndex,
+    starredSortMode,
+    unfamiliarByWordId,
+  ]);
 
   return (
     <SafeAreaView style={[styles.safe, { backgroundColor: theme.bg }]} edges={['top', 'bottom']}>
@@ -480,7 +576,7 @@ export default function MyContentScreen() {
           </Text>
         </View>
 
-        {/* 第二组：已学单词 / 熟知词（严格互斥） */}
+        {/* 第二组：已学单词（含熟知词、星标词与全部已学） / 熟知词 / 星标单词 */}
         <View style={[styles.groupCard, { backgroundColor: theme.card, borderColor: theme.cardBorder }]}>
           <Pressable
             style={[styles.row, { borderBottomColor: theme.divider }]}
@@ -499,7 +595,7 @@ export default function MyContentScreen() {
           </Pressable>
 
           <Pressable
-            style={[styles.row, { borderBottomWidth: 0 }]}
+            style={[styles.row, { borderBottomColor: theme.divider }]}
             onPress={() => void openWordDrawer('mastered', masteredIds)}
           >
             <View style={styles.rowLeft}>
@@ -509,6 +605,22 @@ export default function MyContentScreen() {
             <View style={styles.rowRight}>
               <Text style={[styles.rowCount, { color: theme.textSecondary }]}>
                 {masteredIds.length} 词
+              </Text>
+              <LineIcon name="chevron-right" size={16} color={theme.textTertiary} />
+            </View>
+          </Pressable>
+
+          <Pressable
+            style={[styles.row, { borderBottomWidth: 0 }]}
+            onPress={() => void openWordDrawer('starred', starredIds)}
+          >
+            <View style={styles.rowLeft}>
+              <LineIcon name="star" size={18} color={theme.swipeStar} filled />
+              <Text style={[styles.rowTitle, { color: theme.textPrimary }]}>星标单词</Text>
+            </View>
+            <View style={styles.rowRight}>
+              <Text style={[styles.rowCount, { color: theme.textSecondary }]}>
+                {starredIds.length} 词
               </Text>
               <LineIcon name="chevron-right" size={16} color={theme.textTertiary} />
             </View>
@@ -715,6 +827,7 @@ export default function MyContentScreen() {
               ListHeaderComponent={
                 drawerKind === 'notebook' ||
                 drawerKind === 'mastered' ||
+                drawerKind === 'starred' ||
                 drawerKind === 'learned' ? (
                   <View style={{ marginBottom: 12, gap: 10 }}>
                     {sortedDrawerWords.length > 0 && (
@@ -747,9 +860,11 @@ export default function MyContentScreen() {
                                 unitLabel:
                                   src === 'notebook'
                                     ? '已学单词'
-                                    : src === 'learned'
-                                      ? '本书已学'
-                                      : '熟知词',
+                                    : src === 'starred'
+                                      ? '星标单词'
+                                      : src === 'learned'
+                                        ? '本书已学'
+                                        : '熟知词',
                               },
                             });
                           }}
@@ -799,7 +914,7 @@ export default function MyContentScreen() {
                     {drawerKind === 'notebook' && (
                       <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
                         <Text style={{ color: theme.textTertiary, fontSize: 12 }}>
-                          排序方式（不含熟知词）
+                          含熟知词、星标词及全部已学
                         </Text>
                         <View style={{ flexDirection: 'row', gap: 6 }}>
                           {(
@@ -839,6 +954,52 @@ export default function MyContentScreen() {
                       </View>
                     )}
 
+                    {drawerKind === 'starred' && (
+                      <View style={{ gap: 6 }}>
+                        <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
+                          <Text style={{ color: theme.textTertiary, fontSize: 12 }}>
+                            向左滑动单词可取消星标
+                          </Text>
+                          <View style={{ flexDirection: 'row', gap: 6 }}>
+                            {(
+                              [
+                                { key: 'recent', label: '最近' },
+                                { key: 'unfamiliar', label: '不熟度↓' },
+                                { key: 'az', label: 'A → Z' },
+                              ] as const
+                            ).map((opt) => {
+                              const active = starredSortMode === opt.key;
+                              return (
+                                <Pressable
+                                  key={opt.key}
+                                  onPress={() => {
+                                    hapticSelection();
+                                    setStarredSortMode(opt.key);
+                                  }}
+                                  style={{
+                                    paddingHorizontal: 9,
+                                    paddingVertical: 4,
+                                    borderRadius: radius.pill,
+                                    backgroundColor: active ? theme.mint : theme.sunken,
+                                  }}
+                                >
+                                  <Text
+                                    style={{
+                                      color: active ? theme.onMint : theme.textSecondary,
+                                      fontSize: 11.5,
+                                      fontWeight: active ? '700' : '600',
+                                    }}
+                                  >
+                                    {opt.label}
+                                  </Text>
+                                </Pressable>
+                              );
+                            })}
+                          </View>
+                        </View>
+                      </View>
+                    )}
+
                     {drawerKind === 'mastered' && (
                       <Text style={{ color: theme.textTertiary, fontSize: 12 }}>
                         向左滑动单词可移出熟知词并恢复为学习中
@@ -851,8 +1012,18 @@ export default function MyContentScreen() {
                 <SwipeableVocabWordRow
                   word={item}
                   theme={theme}
-                  unfamiliarCount={drawerKind === 'notebook' ? (unfamiliarByWordId[item.id] ?? 0) : 0}
-                  canSwipeRemove={drawerKind === 'mastered'}
+                  unfamiliarCount={
+                    drawerKind === 'notebook' || drawerKind === 'starred'
+                      ? (unfamiliarByWordId[item.id] ?? 0)
+                      : 0
+                  }
+                  isMastered={drawerKind === 'notebook' && Boolean(masteredMap[item.id])}
+                  isStarred={
+                    (drawerKind === 'notebook' || drawerKind === 'starred') &&
+                    Boolean(starredMap[item.id])
+                  }
+                  removeLabel={drawerKind === 'starred' ? '取消星标' : '移出'}
+                  canSwipeRemove={drawerKind === 'mastered' || drawerKind === 'starred'}
                   onPress={() => {
                     hapticSelection();
                     void audioService.speakWord(item.spelling, settings.accent);
@@ -1023,7 +1194,7 @@ const styles = StyleSheet.create({
     top: 0,
     right: 0,
     bottom: 0,
-    width: 82,
+    width: 98,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',

@@ -54,17 +54,26 @@ export interface TantanWordRowProps {
   onDecrementUnfamiliar: (word: Word) => void;
   onEditMeaning: (word: Word) => void;
   onToggleNotebook: (word: Word) => void;
+  /** 是否已被标记为星标生词 */
+  isStarred?: boolean;
+  /** 点击右滑第三项（☆ / ★ 星标）切换星标生词状态 */
+  onToggleStar?: (word: Word) => void;
+  /** 行唯一侧滑键（分组锁定模式下同一词在原组与星标组分别独立侧滑） */
+  swipeKey?: string;
   /** 左滑标「熟」：滑出列表并重新排列 */
   onMasterAndDismiss: (word: Word) => void;
+  /** 若该词属于熟词定期回流回顾（如第 7/15/30 天回归），展示柔和回归提示标签 */
+  returnedMilestoneDay?: number | null;
   /** 单行互斥侧滑协调回调 */
-  onSwipeActive?: (wordId: string, closeSelf: () => void) => void;
+  onSwipeActive?: (rowKey: string, closeSelf: () => void) => void;
 }
 
 const CIRCLED_NUMS = ['', '①', '②', '③', '④', '⑤', '⑥', '⑦', '⑧', '⑨', '⑩'] as const;
 const ROW_HEIGHT = 66;
 const ROW_MARGIN_BOTTOM = 8;
 const RIGHT_SNAP_WIDTH = 186;
-const LEFT_SNAP_WIDTH = 86;
+/** 足够容纳「✓ 熟 · 移出」+ 卡片圆角余量，防止悬停时勾选图标被前景卡片遮挡 */
+const LEFT_SNAP_WIDTH = 120;
 
 function formatUnfamiliarBadge(count: number): string {
   if (count <= 0) return '';
@@ -89,7 +98,11 @@ export const TantanWordRow = React.memo(function TantanWordRow({
   onDecrementUnfamiliar,
   onEditMeaning,
   onToggleNotebook,
+  isStarred,
+  onToggleStar,
+  swipeKey,
   onMasterAndDismiss,
+  returnedMilestoneDay,
   onSwipeActive,
 }: TantanWordRowProps) {
   const [rowWidth, setRowWidth] = useState(340);
@@ -103,10 +116,10 @@ export const TantanWordRow = React.memo(function TantanWordRow({
   const crossedThirdRef = useRef(false);
   const dismissingRef = useRef(false);
 
-  // 两个按钮宽度按卡片宽度自适应（标记-1 | 编辑），保证不同设备比例一致
-  const actionBtnWidth = Math.round(Math.min(92, Math.max(64, rowWidth * 0.185)));
-  const rightActionsWidth = actionBtnWidth * 2;
-  const editRightEdge = Math.round(actionBtnWidth * 1.15);
+  // 三个按钮宽度按卡片宽度自适应（标记-1 | 编辑 | 星标），保证不同设备比例一致
+  const actionBtnWidth = Math.round(Math.min(76, Math.max(58, rowWidth * 0.185)));
+  const rightActionsWidth = actionBtnWidth * 3;
+  const editRightEdge = Math.round(actionBtnWidth * 1.65);
   const rightMetricsRef = useRef({ actionsW: rightActionsWidth, editEnd: editRightEdge });
   rightMetricsRef.current = { actionsW: rightActionsWidth, editEnd: editRightEdge };
 
@@ -119,7 +132,10 @@ export const TantanWordRow = React.memo(function TantanWordRow({
 
   const unfamiliarCount =
     typeof progress?.unfamiliarCount === 'number' ? progress.unfamiliarCount : 0;
-  const inNotebook = progress?.inVocabNotebook === true;
+  const starred =
+    typeof isStarred === 'boolean' ? isStarred : progress?.inVocabNotebook === true;
+  const resolvedSwipeKey = swipeKey ?? word.id;
+  const handleStarPress = onToggleStar ?? onToggleNotebook;
   const stripColors = getUnfamiliarStripColors(unfamiliarCount, theme.mode);
 
   const meaningText = formatConciseMeaningLine(word.meanings, customMeaning);
@@ -156,8 +172,8 @@ export const TantanWordRow = React.memo(function TantanWordRow({
   }, [resetVisualDir, translateX]);
 
   const notifySwipeActive = useCallback(() => {
-    onSwipeActive?.(word.id, closeSwipe);
-  }, [closeSwipe, onSwipeActive, word.id]);
+    onSwipeActive?.(resolvedSwipeKey, closeSwipe);
+  }, [closeSwipe, onSwipeActive, resolvedSwipeKey]);
 
   /** 左滑超过 1/3 或点击「熟」按钮：弹窗二次确认，确认后滑出列表并全局从所有词本计划移除 */
   const executeMasterSlideOut = useCallback(() => {
@@ -186,6 +202,11 @@ export const TantanWordRow = React.memo(function TantanWordRow({
 
   const triggerMasterSlideOut = useCallback(() => {
     if (dismissingRef.current) return;
+    if (typeof returnedMilestoneDay === 'number' && returnedMilestoneDay > 0) {
+      // 熟词定期回归回顾中再次左滑「熟·移出」：直接确认仍熟练并滑出，无需重复弹出破坏性警告
+      executeMasterSlideOut();
+      return;
+    }
     const msg = `是否确定移除「${word.spelling}」？移除后其他词本计划均不出现。`;
     parroAlert('确认移除单词', msg, [
       {
@@ -199,7 +220,7 @@ export const TantanWordRow = React.memo(function TantanWordRow({
         onPress: () => executeMasterSlideOut(),
       },
     ]);
-  }, [closeSwipe, executeMasterSlideOut, word.spelling]);
+  }, [closeSwipe, executeMasterSlideOut, returnedMilestoneDay, word.spelling]);
 
   // 保留 prop 兼容，不再在右滑深拉时自动标不熟
   void onIncrementUnfamiliar;
@@ -248,7 +269,7 @@ export const TantanWordRow = React.memo(function TantanWordRow({
             lastSwipeEndAtRef.current = Date.now();
           }
           const width = Math.max(200, rowWidthRef.current);
-          const leftThird = width / 3;
+          const leftThird = Math.max(width / 3, LEFT_SNAP_WIDTH + 28);
           const { actionsW, editEnd } = rightMetricsRef.current;
           const rawNext = startOffsetRef.current + gs.dx;
           rawRightPullRef.current = rawNext;
@@ -294,7 +315,7 @@ export const TantanWordRow = React.memo(function TantanWordRow({
             lastSwipeEndAtRef.current = Date.now();
           }
           const width = Math.max(200, rowWidthRef.current);
-          const leftThird = width / 3;
+          const leftThird = Math.max(width / 3, LEFT_SNAP_WIDTH + 28);
           const { actionsW, editEnd } = rightMetricsRef.current;
           const current = currentOffsetRef.current;
           const rawRight = rawRightPullRef.current;
@@ -403,6 +424,18 @@ export const TantanWordRow = React.memo(function TantanWordRow({
               <LineIcon name="edit-3" size={16} color="#FFFFFF" />
               <Text style={styles.classicLabel}>编辑</Text>
             </Pressable>
+            <Pressable
+              accessibilityLabel={starred ? '取消星标生词' : '标记为星标生词'}
+              style={[styles.classicBtn, { width: actionBtnWidth, backgroundColor: theme.swipeStar }]}
+              onPress={() => {
+                hapticSelection();
+                closeSwipe();
+                handleStarPress(word);
+              }}
+            >
+              <LineIcon name="star" size={16} color="#FFFFFF" filled={starred} />
+              <Text style={styles.classicLabel}>{starred ? '已星标' : '星标'}</Text>
+            </Pressable>
           </View>
         </View>
       )}
@@ -412,8 +445,12 @@ export const TantanWordRow = React.memo(function TantanWordRow({
           style={[styles.rightUnderlay, { backgroundColor: theme.semantic.mintGreen.bg }]}
           onPress={triggerMasterSlideOut}
         >
-          <LineIcon name="check" size={18} color={theme.semantic.mintGreen.fg} />
-          <Text style={[styles.deepLabel, { color: theme.semantic.mintGreen.fg }]}>熟 · 移出</Text>
+          <View style={styles.rightActionBox}>
+            <LineIcon name="check" size={18} color={theme.semantic.mintGreen.fg} />
+            <Text style={[styles.deepLabel, { color: theme.semantic.mintGreen.fg }]} numberOfLines={1}>
+              熟 · 移出
+            </Text>
+          </View>
         </Pressable>
       )}
 
@@ -542,6 +579,23 @@ export const TantanWordRow = React.memo(function TantanWordRow({
                   >
                     {word.spelling}
                   </Text>
+                  {typeof returnedMilestoneDay === 'number' && returnedMilestoneDay > 0 ? (
+                    <View
+                      style={[
+                        styles.returnBadge,
+                        { backgroundColor: theme.semantic.mintGreen.bg },
+                      ]}
+                    >
+                      <Text
+                        style={[
+                          styles.returnBadgeText,
+                          { color: theme.semantic.mintGreen.fg },
+                        ]}
+                      >
+                        {returnedMilestoneDay}天回归
+                      </Text>
+                    </View>
+                  ) : null}
                 </View>
                 {phoneticDisplay ? (
                   <Text
@@ -605,8 +659,11 @@ export const TantanWordRow = React.memo(function TantanWordRow({
             )}
           </View>
 
-          {/* 不熟悉度角标 */}
+          {/* 星标标记与不熟悉度角标 */}
           <View style={styles.badgeCol}>
+            {starred ? (
+              <LineIcon name="star" size={12.5} color={theme.swipeStar} filled />
+            ) : null}
             {unfamiliarCount > 0 ? (
               <View style={[styles.badgePill, { backgroundColor: stripColors.bg }]}>
                 <Text style={[styles.badgeText, { color: stripColors.text }]}>{badgeText}</Text>
@@ -666,11 +723,29 @@ const styles = StyleSheet.create({
     right: 0,
     bottom: 0,
     left: 0,
-    paddingRight: 18,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'flex-end',
-    gap: 6,
+  },
+  rightActionBox: {
+    width: LEFT_SNAP_WIDTH,
+    height: '100%',
+    paddingLeft: 10,
+    paddingRight: 10,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 5,
+  },
+  returnBadge: {
+    paddingHorizontal: 5,
+    paddingVertical: 1,
+    borderRadius: 6,
+    flexShrink: 0,
+  },
+  returnBadgeText: {
+    fontSize: 9.5,
+    fontWeight: '700',
   },
   deepLabel: {
     fontSize: 13,
@@ -743,6 +818,7 @@ const styles = StyleSheet.create({
     width: 34,
     alignItems: 'center',
     justifyContent: 'center',
+    gap: 3,
     paddingRight: 8,
   },
   badgePill: {

@@ -630,7 +630,11 @@ export function AiCoachSettingsSection({ mode = 'all' }: AiCoachSettingsSectionP
             <View style={styles.toggleText}>
               <Text style={styles.toggleTitle}>启用云端流式 TTS（可选）</Text>
               <Text style={styles.toggleHint}>
-                默认关闭（直接用有道真人发音 + Expo 本地免费朗读，零报错）。若开启且接口不支持，也会自动无感回退本地朗读。
+                {draft.providerId === 'deepseek' || draft.providerId === 'kimi' || draft.providerId === 'glm'
+                  ? '当前服务商官方接口暂不支持云端 TTS，请改用阿里云百炼（千问）、硅基流动或 OpenAI 兼容中转站；日常播放自动使用免费本地朗读。'
+                  : draft.providerId === 'qwen'
+                    ? '已接入阿里云百炼原生 HTTP 语音合成（qwen3-tts-flash / qwen-tts），使用当前百炼 Key 即可直接生成并缓存精听本地音轨。'
+                    : '默认关闭（直接用有道真人发音 + Expo 本地免费朗读，零报错）。若开启且接口不支持，也会自动无感回退本地朗读。'}
               </Text>
             </View>
             <View style={styles.toggleGroup}>

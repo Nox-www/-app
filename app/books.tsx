@@ -58,10 +58,12 @@ import {
 } from '@core/scheduler/flexiblePlan';
 import { loadOrMigrateBookPlan } from '@core/scheduler/flexiblePlanRepository';
 import {
+  PRESET_MASTERED_RETURN_DAYS,
   PRESET_REVIEW_OFFSETS,
   formatReviewOffsetsLabel,
   loadScheduleBundle,
   normalizeReviewOffsets,
+  saveMasteredReturnDays,
   saveScheduleBundle,
   type ActivePlanId,
   type SavedCustomPlan,
@@ -325,6 +327,7 @@ export default function StudyPlanScreen() {
 
   const [activePlanId, setActivePlanId] = useState<ActivePlanId>('sprint_4');
   const [customPlans, setCustomPlans] = useState<SavedCustomPlan[]>([]);
+  const [masteredReturnDays, setMasteredReturnDays] = useState<number[]>([]);
   const [customEditorOpen, setCustomEditorOpen] = useState(false);
   const [customPlanInput, setCustomPlanInput] = useState('');
 
@@ -372,15 +375,21 @@ export default function StudyPlanScreen() {
       }
       setCustomPlans(bundle.customPlans);
       setActivePlanId(bundle.activePlanId);
+      setMasteredReturnDays(bundle.masteredReturnDays);
     });
   }, []);
 
   const persistSchedule = useCallback(
-    async (nextActiveId: ActivePlanId, nextPlans: SavedCustomPlan[]) => {
+    async (
+      nextActiveId: ActivePlanId,
+      nextPlans: SavedCustomPlan[],
+      nextReturnDays?: readonly number[]
+    ) => {
       try {
-        const saved = await saveScheduleBundle(nextActiveId, nextPlans);
+        const saved = await saveScheduleBundle(nextActiveId, nextPlans, nextReturnDays);
         setActivePlanId(saved.activePlanId);
         setCustomPlans(saved.customPlans);
+        setMasteredReturnDays(saved.masteredReturnDays);
         bumpPlanRevision();
         void refreshToday();
         showToast(`已切换复习节奏：${formatOffsetsLabel(saved.offsets)} 天`);
@@ -391,6 +400,59 @@ export default function StudyPlanScreen() {
     [bumpPlanRevision, refreshToday, showToast]
   );
 
+  const handleToggleMasteredReturnDay = useCallback(
+    async (day: number) => {
+      hapticSelection();
+      const exists = masteredReturnDays.includes(day);
+      const next = exists
+        ? masteredReturnDays.filter((d) => d !== day)
+        : normalizeReviewOffsets([...masteredReturnDays, day]);
+      setMasteredReturnDays(next);
+      const saved = await saveMasteredReturnDays(next);
+      setMasteredReturnDays(saved.masteredReturnDays);
+      bumpPlanRevision();
+      void refreshToday();
+      showToast(
+        saved.masteredReturnDays.length === 0
+          ? '已关闭熟词归位回顾'
+          : `熟词将在第 ${saved.masteredReturnDays.join(' / ')} 天复习时自动归位回顾`
+      );
+    },
+    [bumpPlanRevision, masteredReturnDays, refreshToday, showToast]
+  );
+
+  const handleClearMasteredReturnDays = useCallback(async () => {
+    hapticSelection();
+    setMasteredReturnDays([]);
+    await saveMasteredReturnDays([]);
+    bumpPlanRevision();
+    void refreshToday();
+    showToast('已关闭熟词归位回顾');
+  }, [bumpPlanRevision, refreshToday, showToast]);
+
+  const handleMergeReturnDaysIntoSchedule = useCallback(
+    async (baseOffsets: readonly number[], daysToAdd: readonly number[]) => {
+      const merged = normalizeReviewOffsets([...baseOffsets, ...daysToAdd]);
+      const label = formatOffsetsLabel(merged);
+      const existing = customPlans.find((p) => p.label === label);
+      if (existing) {
+        await persistSchedule(existing.id, customPlans, masteredReturnDays);
+        return;
+      }
+      const newPlan: SavedCustomPlan = {
+        id: 'custom_' + Date.now().toString(36),
+        label,
+        offsets: merged,
+      };
+      const nextPlans = [...customPlans, newPlan];
+      hapticSuccess();
+      setCustomPlans(nextPlans);
+      setActivePlanId(newPlan.id);
+      await persistSchedule(newPlan.id, nextPlans, masteredReturnDays);
+    },
+    [customPlans, masteredReturnDays, persistSchedule]
+  );
+
   const loadPlan = useCallback(async () => {
     const [allBooks, allProg, scheduleBundle] = await Promise.all([
       listWordBooks(),
@@ -398,6 +460,7 @@ export default function StudyPlanScreen() {
       loadScheduleBundle(),
     ]);
     setBooks(allBooks);
+    setMasteredReturnDays(scheduleBundle.masteredReturnDays);
     const active =
       allBooks.find((b) => b.id === settings.activeBookId) ?? allBooks[0] ?? null;
     if (!active) {
@@ -1248,6 +1311,87 @@ export default function StudyPlanScreen() {
                 </View>
               )}
             </View>
+
+            {/* 熟词定期归位回顾（第 7 / 15 / 30 天自动归位回顾一遍） */}
+            <View style={[styles.quotaRow, { marginTop: 10 }]}>
+              <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
+                <Text style={{ color: theme.textSecondary, fontSize: 13, fontWeight: '600' }}>
+                  熟词归位回顾：
+                </Text>
+                <Text style={{ color: theme.textTertiary, fontSize: 11 }}>
+                  {masteredReturnDays.length > 0
+                    ? `第 ${masteredReturnDays.join('/')} 天复习自动回归`
+                    : '已标熟词永久隐藏'}
+                </Text>
+              </View>
+              <ScrollView
+                horizontal
+                showsHorizontalScrollIndicator={false}
+                contentContainerStyle={styles.quotaPillsScroll}
+              >
+                <Pressable
+                  style={[
+                    styles.quotaPill,
+                    { backgroundColor: masteredReturnDays.length === 0 ? theme.accent : theme.sunken },
+                  ]}
+                  onPress={() => void handleClearMasteredReturnDays()}
+                >
+                  <Text
+                    style={{
+                      color: masteredReturnDays.length === 0 ? theme.onAccent : theme.textPrimary,
+                      fontWeight: '600',
+                      fontSize: 12,
+                    }}
+                  >
+                    关闭
+                  </Text>
+                </Pressable>
+                {PRESET_MASTERED_RETURN_DAYS.map((day) => {
+                  const active = masteredReturnDays.includes(day);
+                  return (
+                    <Pressable
+                      key={day}
+                      style={[
+                        styles.quotaPill,
+                        { backgroundColor: active ? theme.accent : theme.sunken },
+                      ]}
+                      onPress={() => void handleToggleMasteredReturnDay(day)}
+                    >
+                      <Text
+                        style={{
+                          color: active ? theme.onAccent : theme.textPrimary,
+                          fontWeight: '600',
+                          fontSize: 12,
+                        }}
+                      >
+                        第 {day} 天
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+                {(() => {
+                  const missing = masteredReturnDays.filter((d) => !reviewOffsets.includes(d));
+                  if (missing.length === 0) return null;
+                  return (
+                    <Pressable
+                      style={[
+                        styles.quotaPill,
+                        {
+                          backgroundColor: theme.mint,
+                          borderWidth: StyleSheet.hairlineWidth,
+                          borderColor: theme.accent,
+                        },
+                      ]}
+                      onPress={() => void handleMergeReturnDaysIntoSchedule(reviewOffsets, missing)}
+                    >
+                      <Text style={{ color: theme.onMint, fontWeight: '700', fontSize: 12 }}>
+                        + 将 {missing.join('/')} 天加入复习节奏
+                      </Text>
+                    </Pressable>
+                  );
+                })()}
+              </ScrollView>
+            </View>
           </Pressable>
         </Pressable>
       </Modal>
@@ -1522,6 +1666,69 @@ export default function StudyPlanScreen() {
                         先随机打乱整本原书顺序，再按每单元词量切分
                       </Text>
                     </Pressable>
+                  </View>
+
+                  {/* 3. 熟词定期归位回顾（与复习计划页共用同一配置） */}
+                  <Text
+                    style={{
+                      color: theme.textPrimary,
+                      fontSize: 13,
+                      fontWeight: '700',
+                      marginTop: 16,
+                      marginBottom: 6,
+                    }}
+                  >
+                    熟词归位回顾（复习对应天数时自动回来回顾）
+                  </Text>
+                  <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
+                    <Pressable
+                      onPress={() => void handleClearMasteredReturnDays()}
+                      style={{
+                        paddingHorizontal: 11,
+                        paddingVertical: 5,
+                        borderRadius: 999,
+                        backgroundColor: masteredReturnDays.length === 0 ? theme.mint : theme.sunken,
+                        borderWidth: 1,
+                        borderColor: masteredReturnDays.length === 0 ? theme.accent : 'transparent',
+                      }}
+                    >
+                      <Text
+                        style={{
+                          color: masteredReturnDays.length === 0 ? theme.onMint : theme.textSecondary,
+                          fontSize: 12,
+                          fontWeight: '700',
+                        }}
+                      >
+                        关闭
+                      </Text>
+                    </Pressable>
+                    {PRESET_MASTERED_RETURN_DAYS.map((day) => {
+                      const active = masteredReturnDays.includes(day);
+                      return (
+                        <Pressable
+                          key={day}
+                          onPress={() => void handleToggleMasteredReturnDay(day)}
+                          style={{
+                            paddingHorizontal: 11,
+                            paddingVertical: 5,
+                            borderRadius: 999,
+                            backgroundColor: active ? theme.mint : theme.sunken,
+                            borderWidth: 1,
+                            borderColor: active ? theme.accent : 'transparent',
+                          }}
+                        >
+                          <Text
+                            style={{
+                              color: active ? theme.onMint : theme.textSecondary,
+                              fontSize: 12,
+                              fontWeight: '700',
+                            }}
+                          >
+                            第 {day} 天
+                          </Text>
+                        </Pressable>
+                      );
+                    })}
                   </View>
 
                   <View style={styles.dialogActions}>

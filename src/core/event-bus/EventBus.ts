@@ -7,6 +7,7 @@ export interface AppEvents {
   'list:completed': { listId: string; date: string };
   'session:finished': { studiedCount: number; date: string }; // 触发自动更新外部 SKILL.md 与 WebDAV 同步！
   'sync:completed': { applied: number; at: number }; // 远端同步/导入完成后通知首页与精听刷新本地视图
+  'app:will-background': { at: number }; // 应用即将退入后台/退出，通知页面立刻 flush 未落盘防抖状态
   'audio:focus-claim': { owner: 'walkman' | 'miraa' | 'word_pronunciation' }; // 模块间发声互斥（防精听/点读/随身听双音叠加）
 }
 

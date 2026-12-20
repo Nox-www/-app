@@ -12,7 +12,18 @@
  */
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AppState, FlatList, Pressable, StyleSheet, Text, View } from 'react-native';
+import {
+  AppState,
+  FlatList,
+  KeyboardAvoidingView,
+  Modal,
+  Platform,
+  Pressable,
+  StyleSheet,
+  Text,
+  TextInput,
+  View,
+} from 'react-native';
 import { useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
@@ -31,6 +42,12 @@ import {
   listWordBooks,
   upsertWordProgress,
 } from '@core/database/repositories';
+import {
+  extractStarredWordMap,
+  loadStarredWordMap,
+  subscribeStarredWords,
+  toggleWordStarred,
+} from '@core/database/starredWords';
 import { eventBus } from '@core/event-bus/EventBus';
 import {
   HOME_PROGRESS_KEY,
@@ -62,7 +79,10 @@ import {
   saveUnitRevealProgress,
   withdrawUnstartedAppend,
 } from '@core/scheduler/flexiblePlanRepository';
-import { loadActiveReviewOffsets } from '@core/scheduler/reviewScheduleConfig';
+import {
+  loadScheduleBundle,
+  resolveMasteredReturnMilestone,
+} from '@core/scheduler/reviewScheduleConfig';
 import { useAppStore, useAppTheme } from '@core/state/appStore';
 import {
   resetUnfamiliarSessionCooldowns,
@@ -85,18 +105,215 @@ import {
   TantanWordRow,
   type RowDisplayMode,
 } from '@features/core-study/components/TantanWordRow';
+import {
+  HOME_GROUP_LOCK_KEY,
+  STARRED_GROUP_ID,
+  clampGroupSize,
+  clearAllGroupMaskOverrides,
+  createLockedUnitState,
+  formatGroupPartitionPreview,
+  isGroupEnglishCurrentlyMasked,
+  reconcileLockedUnitState,
+  resolveSectionRowDisplay,
+  revealWordInSection,
+  shuffleAllGroupsInPlace,
+  shuffleWithinGroup,
+  toggleGroupEnglishMask,
+  unlockUnitState,
+  type LocalGroupLockStore,
+  type UnitGroupLockState,
+} from '@features/core-study/groupLock';
 
 type DayUnit = PlanUnit;
 
+type HomeListRow =
+  | {
+      kind: 'word';
+      rowKey: string;
+      sectionId: string | null;
+      word: Word;
+      indexInSection: number;
+    }
+  | {
+      kind: 'group_header';
+      rowKey: string;
+      sectionId: string;
+      isStarredGroup: boolean;
+      title: string;
+      count: number;
+      isEnglishMasked: boolean;
+      isFirst: boolean;
+    };
+
+const GROUP_SIZE_PRESETS = [5, 8, 10, 15, 20] as const;
+
+const HOME_MASK_STATE_KEY = 'home_mask_state_v1';
+
+interface LocalHomeMaskState {
+  displayMode: RowDisplayMode;
+  unmaskedByUnitKey: Record<
+    string,
+    { mode: RowDisplayMode; ids: Record<string, boolean>; overrideActive: boolean; updatedAt?: number }
+  >;
+  scrollOffsetByUnitKey: Record<string, number>;
+  /** 在第 7/15/30 天熟词回归单元中，用户再次左滑确认「熟·移出」的本轮已确认集合 */
+  reconfirmedReturnByUnitKey: Record<string, Record<string, boolean>>;
+  updatedAt: number;
+}
+
 /** 跨 Tab 切换与跨设备同步的单元已学进度缓存（由 plugin_kv 持久化并同步，切换遮挡模式永不清零） */
 const persistedRevealedByUnitKey: Record<string, Record<string, boolean>> = {};
-/** 当前遮挡模式下的临时揭开缓存（与已学进度解耦：切换遮单词/遮中文时清空重遮，打卡后仍可随时反复遮挡复习） */
+/** 当前遮挡模式下的临时揭开缓存（同步落盘本机 home_mask_state_v1，杀后台重启 100% 恢复半程遮挡状态） */
 const persistedUnmaskedByUnitKey: Record<
   string,
-  { mode: RowDisplayMode; ids: Record<string, boolean>; overrideActive: boolean }
+  { mode: RowDisplayMode; ids: Record<string, boolean>; overrideActive: boolean; updatedAt?: number }
 > = {};
+const persistedReconfirmedReturnByUnitKey: Record<string, Record<string, boolean>> = {};
 const prefetchedUnitAudioKeys = new Set<string>();
 const persistedScrollOffsetByUnitKey: Record<string, number> = {};
+const persistedGroupLockByUnitKey: Record<string, UnitGroupLockState> = {};
+let persistedLastGroupSize = 10;
+let localGroupLockHydrated = false;
+let localGroupLockHydratePromise: Promise<void> | null = null;
+let localMaskHydrated = false;
+let localMaskHydratePromise: Promise<RowDisplayMode | null> | null = null;
+
+async function ensureLocalGroupLockHydrated(): Promise<void> {
+  if (localGroupLockHydrated) return;
+  if (localGroupLockHydratePromise) return localGroupLockHydratePromise;
+  localGroupLockHydratePromise = PluginKVStore.get<LocalGroupLockStore>(
+    HOME_PROGRESS_PLUGIN_ID,
+    HOME_GROUP_LOCK_KEY
+  )
+    .then((stored) => {
+      localGroupLockHydrated = true;
+      if (!stored || typeof stored !== 'object') return;
+      if (typeof stored.lastGroupSize === 'number' && Number.isFinite(stored.lastGroupSize)) {
+        persistedLastGroupSize = clampGroupSize(stored.lastGroupSize, 10);
+      }
+      if (stored.byUnitKey && typeof stored.byUnitKey === 'object') {
+        for (const [k, entry] of Object.entries(stored.byUnitKey)) {
+          if (!persistedGroupLockByUnitKey[k] && entry && typeof entry === 'object' && Array.isArray(entry.groups)) {
+            persistedGroupLockByUnitKey[k] = {
+              locked: entry.locked === true,
+              groupSize: clampGroupSize(entry.groupSize, persistedLastGroupSize),
+              groups: entry.groups.map((g, idx) => ({
+                id: typeof g.id === 'string' && g.id ? g.id : `g${idx + 1}`,
+                index: typeof g.index === 'number' && g.index > 0 ? g.index : idx + 1,
+                wordIds: Array.isArray(g.wordIds) ? g.wordIds.filter((id): id is string => typeof id === 'string') : [],
+                maskOverride:
+                  g.maskOverride && (g.maskOverride.mode === 'mask_en' || g.maskOverride.mode === 'show_all')
+                    ? {
+                        mode: g.maskOverride.mode,
+                        revealedIds:
+                          g.maskOverride.revealedIds && typeof g.maskOverride.revealedIds === 'object'
+                            ? { ...g.maskOverride.revealedIds }
+                            : {},
+                      }
+                    : null,
+              })),
+              starredGroup: {
+                orderedWordIds: Array.isArray(entry.starredGroup?.orderedWordIds)
+                  ? entry.starredGroup.orderedWordIds.filter((id): id is string => typeof id === 'string')
+                  : [],
+                maskOverride:
+                  entry.starredGroup?.maskOverride &&
+                  (entry.starredGroup.maskOverride.mode === 'mask_en' ||
+                    entry.starredGroup.maskOverride.mode === 'show_all')
+                    ? {
+                        mode: entry.starredGroup.maskOverride.mode,
+                        revealedIds:
+                          entry.starredGroup.maskOverride.revealedIds &&
+                          typeof entry.starredGroup.maskOverride.revealedIds === 'object'
+                            ? { ...entry.starredGroup.maskOverride.revealedIds }
+                            : {},
+                      }
+                    : null,
+                inheritRevealedIds:
+                  entry.starredGroup?.inheritRevealedIds &&
+                  typeof entry.starredGroup.inheritRevealedIds === 'object'
+                    ? { ...entry.starredGroup.inheritRevealedIds }
+                    : {},
+              },
+              updatedAt: typeof entry.updatedAt === 'number' ? entry.updatedAt : Date.now(),
+            };
+          }
+        }
+      }
+    })
+    .catch(() => {
+      localGroupLockHydrated = true;
+    })
+    .finally(() => {
+      localGroupLockHydratePromise = null;
+    });
+  return localGroupLockHydratePromise;
+}
+
+function trimMapByLimit<T>(obj: Record<string, T>, maxKeys = 30): Record<string, T> {
+  const keys = Object.keys(obj);
+  if (keys.length <= maxKeys) return { ...obj };
+  const kept = keys.slice(keys.length - maxKeys);
+  const out: Record<string, T> = {};
+  for (const k of kept) out[k] = obj[k];
+  return out;
+}
+
+async function ensureLocalMaskHydrated(): Promise<RowDisplayMode | null> {
+  if (localMaskHydrated) return null;
+  if (localMaskHydratePromise) return localMaskHydratePromise;
+  localMaskHydratePromise = PluginKVStore.get<LocalHomeMaskState>(
+    HOME_PROGRESS_PLUGIN_ID,
+    HOME_MASK_STATE_KEY
+  )
+    .then((stored) => {
+      localMaskHydrated = true;
+      if (!stored || typeof stored !== 'object') return null;
+      if (stored.unmaskedByUnitKey && typeof stored.unmaskedByUnitKey === 'object') {
+        for (const [k, entry] of Object.entries(stored.unmaskedByUnitKey)) {
+          if (!persistedUnmaskedByUnitKey[k] && entry && typeof entry === 'object') {
+            persistedUnmaskedByUnitKey[k] = {
+              mode:
+                entry.mode === 'mask_en' || entry.mode === 'show_all' ? entry.mode : 'mask_zh',
+              ids: entry.ids && typeof entry.ids === 'object' ? { ...entry.ids } : {},
+              overrideActive: entry.overrideActive === true,
+              updatedAt: typeof entry.updatedAt === 'number' ? entry.updatedAt : stored.updatedAt,
+            };
+          }
+        }
+      }
+      if (stored.scrollOffsetByUnitKey && typeof stored.scrollOffsetByUnitKey === 'object') {
+        for (const [k, y] of Object.entries(stored.scrollOffsetByUnitKey)) {
+          if (typeof y === 'number' && Number.isFinite(y) && y >= 0 && !(k in persistedScrollOffsetByUnitKey)) {
+            persistedScrollOffsetByUnitKey[k] = y;
+          }
+        }
+      }
+      if (stored.reconfirmedReturnByUnitKey && typeof stored.reconfirmedReturnByUnitKey === 'object') {
+        for (const [k, map] of Object.entries(stored.reconfirmedReturnByUnitKey)) {
+          if (map && typeof map === 'object' && !persistedReconfirmedReturnByUnitKey[k]) {
+            persistedReconfirmedReturnByUnitKey[k] = { ...map };
+          }
+        }
+      }
+      if (
+        stored.displayMode === 'mask_zh' ||
+        stored.displayMode === 'mask_en' ||
+        stored.displayMode === 'show_all'
+      ) {
+        return stored.displayMode;
+      }
+      return null;
+    })
+    .catch(() => {
+      localMaskHydrated = true;
+      return null;
+    })
+    .finally(() => {
+      localMaskHydratePromise = null;
+    });
+  return localMaskHydratePromise;
+}
 
 export default function MainWordListScreen() {
   const theme = useAppTheme();
@@ -117,6 +334,7 @@ export default function MainWordListScreen() {
   const activeBookIdKeyRef = useRef<string>('default');
   const bookListsRef = useRef<StudyList[]>([]);
   const reviewIntervalsRef = useRef<readonly number[]>([]);
+  const masteredReturnDaysRef = useRef<readonly number[]>([]);
   const bookPlanStateRef = useRef<BookPlanState | null>(null);
   const autoAnchoredBookKeyRef = useRef<string>('');
   const manualDaySelectedForTodayRef = useRef<string | null>(null);
@@ -146,6 +364,25 @@ export default function MainWordListScreen() {
       for (const k of Object.keys(persistedUnmaskedByUnitKey)) {
         delete persistedUnmaskedByUnitKey[k];
       }
+      for (const k of Object.keys(persistedReconfirmedReturnByUnitKey)) {
+        delete persistedReconfirmedReturnByUnitKey[k];
+      }
+      for (const k of Object.keys(persistedGroupLockByUnitKey)) {
+        delete persistedGroupLockByUnitKey[k];
+      }
+      void PluginKVStore.set<LocalHomeMaskState>(HOME_PROGRESS_PLUGIN_ID, HOME_MASK_STATE_KEY, {
+        displayMode: displayModeRef.current,
+        unmaskedByUnitKey: {},
+        scrollOffsetByUnitKey: {},
+        reconfirmedReturnByUnitKey: {},
+        updatedAt: Date.now(),
+      });
+      void PluginKVStore.set<LocalGroupLockStore>(HOME_PROGRESS_PLUGIN_ID, HOME_GROUP_LOCK_KEY, {
+        lastGroupSize: persistedLastGroupSize,
+        byUnitKey: {},
+        updatedAt: Date.now(),
+      });
+      setGroupLockState(null);
       setRevealedIds({});
       setUnmaskedIds({});
     }
@@ -156,6 +393,12 @@ export default function MainWordListScreen() {
   displayModeRef.current = displayMode;
   const [revealedIds, setRevealedIds] = useState<Record<string, boolean>>({});
   const [unmaskedIds, setUnmaskedIds] = useState<Record<string, boolean>>({});
+  const [starredMap, setStarredMap] = useState<Record<string, boolean>>({});
+  const starredMapRef = useRef<Record<string, boolean>>({});
+  starredMapRef.current = starredMap;
+  const [groupLockState, setGroupLockState] = useState<UnitGroupLockState | null>(null);
+  const [groupLockModalOpen, setGroupLockModalOpen] = useState(false);
+  const [groupSizeDraft, setGroupSizeDraft] = useState('10');
   const [checkedUnitIds, setCheckedUnitIds] = useState<Record<string, boolean>>({});
   const checkedUnitIdsRef = useRef<Record<string, boolean>>({});
   const checkedDatesRef = useRef<Record<string, boolean>>({});
@@ -164,14 +407,51 @@ export default function MainWordListScreen() {
   const bottomExpandOpen = unitExpandOpen || toolExpandOpen;
   const [toastText, setToastText] = useState<string | null>(null);
 
-  const flatListRef = useRef<FlatList<Word> | null>(null);
+  const flatListRef = useRef<FlatList<HomeListRow> | null>(null);
   const scrollOffsetRef = useRef(0);
   const unitsSignatureRef = useRef('');
   const loadedUnitKeyRef = useRef('');
   const persistProgressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const activeSwipeRef = useRef<{ wordId: string; close: () => void } | null>(null);
+  const persistMaskTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const persistGroupLockTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const activeSwipeRef = useRef<{ rowKey: string; close: () => void } | null>(null);
 
   const focused = useRef(false);
+
+  const persistLocalMaskStateNow = useCallback(async () => {
+    if (persistMaskTimerRef.current !== null) {
+      clearTimeout(persistMaskTimerRef.current);
+      persistMaskTimerRef.current = null;
+    }
+    try {
+      await PluginKVStore.set<LocalHomeMaskState>(HOME_PROGRESS_PLUGIN_ID, HOME_MASK_STATE_KEY, {
+        displayMode: displayModeRef.current,
+        unmaskedByUnitKey: trimMapByLimit(persistedUnmaskedByUnitKey, 30),
+        scrollOffsetByUnitKey: trimMapByLimit(persistedScrollOffsetByUnitKey, 30),
+        reconfirmedReturnByUnitKey: trimMapByLimit(persistedReconfirmedReturnByUnitKey, 30),
+        updatedAt: Date.now(),
+      });
+    } catch {
+      // ignore local mask persist error
+    }
+  }, []);
+
+  const persistLocalMaskStateSoon = useCallback(
+    (flush = false) => {
+      if (persistMaskTimerRef.current !== null) {
+        clearTimeout(persistMaskTimerRef.current);
+        persistMaskTimerRef.current = null;
+      }
+      if (flush) {
+        void persistLocalMaskStateNow();
+      } else {
+        persistMaskTimerRef.current = setTimeout(() => {
+          void persistLocalMaskStateNow();
+        }, 140);
+      }
+    },
+    [persistLocalMaskStateNow]
+  );
   const persistHomeProgressNow = useCallback(async () => {
     if (persistProgressTimerRef.current !== null) {
       clearTimeout(persistProgressTimerRef.current);
@@ -220,13 +500,68 @@ export default function MainWordListScreen() {
     [persistHomeProgressNow]
   );
 
+  const persistGroupLockStateNow = useCallback(async () => {
+    if (persistGroupLockTimerRef.current !== null) {
+      clearTimeout(persistGroupLockTimerRef.current);
+      persistGroupLockTimerRef.current = null;
+    }
+    try {
+      await PluginKVStore.set<LocalGroupLockStore>(HOME_PROGRESS_PLUGIN_ID, HOME_GROUP_LOCK_KEY, {
+        lastGroupSize: persistedLastGroupSize,
+        byUnitKey: trimMapByLimit(persistedGroupLockByUnitKey, 30),
+        updatedAt: Date.now(),
+      });
+    } catch {
+      // ignore local group lock persist error
+    }
+  }, []);
+
+  const persistGroupLockStateSoon = useCallback(
+    (flush = false) => {
+      if (persistGroupLockTimerRef.current !== null) {
+        clearTimeout(persistGroupLockTimerRef.current);
+        persistGroupLockTimerRef.current = null;
+      }
+      if (flush) {
+        void persistGroupLockStateNow();
+      } else {
+        persistGroupLockTimerRef.current = setTimeout(() => {
+          void persistGroupLockStateNow();
+        }, 140);
+      }
+    },
+    [persistGroupLockStateNow]
+  );
+
   useEffect(() => {
+    void loadStarredWordMap(true).then((map) => setStarredMap(map)).catch(() => undefined);
+    const unsubStarred = subscribeStarredWords((snap) => {
+      setStarredMap(extractStarredWordMap(snap));
+    });
+    const unsubBg = eventBus.on('app:will-background', async () => {
+      await Promise.all([
+        persistHomeProgressNow(),
+        persistLocalMaskStateNow(),
+        persistGroupLockStateNow(),
+      ]);
+    });
     return () => {
+      unsubStarred();
+      unsubBg();
       if (persistProgressTimerRef.current !== null) {
         clearTimeout(persistProgressTimerRef.current);
+        void persistHomeProgressNow();
+      }
+      if (persistMaskTimerRef.current !== null) {
+        clearTimeout(persistMaskTimerRef.current);
+        void persistLocalMaskStateNow();
+      }
+      if (persistGroupLockTimerRef.current !== null) {
+        clearTimeout(persistGroupLockTimerRef.current);
+        void persistGroupLockStateNow();
       }
     };
-  }, []);
+  }, [persistGroupLockStateNow, persistHomeProgressNow, persistLocalMaskStateNow]);
 
   const hydrateSyncedHomeProgress = useCallback(async (currentUnitRevealKey?: string) => {
     const stored = await PluginKVStore.get<HomeRevealedProgressSnapshot>(
@@ -315,11 +650,11 @@ export default function MainWordListScreen() {
     }
   }, []);
 
-  const handleSwipeActive = useCallback((wordId: string, closeSelf: () => void) => {
-    if (activeSwipeRef.current && activeSwipeRef.current.wordId !== wordId) {
+  const handleSwipeActive = useCallback((rowKey: string, closeSelf: () => void) => {
+    if (activeSwipeRef.current && activeSwipeRef.current.rowKey !== rowKey) {
       activeSwipeRef.current.close();
     }
-    activeSwipeRef.current = { wordId, close: closeSelf };
+    activeSwipeRef.current = { rowKey, close: closeSelf };
   }, []);
 
   const showToast = useCallback((msg: string) => {
@@ -380,12 +715,19 @@ export default function MainWordListScreen() {
     const reqSeq = (loadSeqRef.current += 1);
     // Keep the mounted list and its native scroll position during background refresh.
     try {
-      const [books, reviewIntervals, storedHome] = await Promise.all([
+      const [books, scheduleBundle, storedHome, restoredMode] = await Promise.all([
         listWordBooks(),
-        loadActiveReviewOffsets(),
+        loadScheduleBundle(),
         PluginKVStore.get<HomeRevealedProgressSnapshot>(HOME_PROGRESS_PLUGIN_ID, HOME_PROGRESS_KEY),
+        ensureLocalMaskHydrated(),
       ]);
       if (reqSeq !== loadSeqRef.current) return;
+      const reviewIntervals = scheduleBundle.offsets;
+      masteredReturnDaysRef.current = scheduleBundle.masteredReturnDays;
+      if (restoredMode && restoredMode !== displayModeRef.current) {
+        displayModeRef.current = restoredMode;
+        setDisplayMode(restoredMode);
+      }
 
       const activeBook =
         books.find((b) => b.id === settings.activeBookId) ?? books[0] ?? null;
@@ -568,11 +910,25 @@ export default function MainWordListScreen() {
     ]);
     if (unitRevealKeyRef.current !== revKey) return;
     setProgressMap(progMap);
-    // 仅剔除已在其他端/闪卡/测验中被标「熟」的词，其余词保持原顺序与数组引用
+    const reconfirmedMap = persistedReconfirmedReturnByUnitKey[revKey] ?? {};
+    const isVisibleWord = (wordId: string): boolean => {
+      const isMastered = progMap[wordId]?.colorTag === 'mastered_green';
+      if (!isMastered) return true;
+      return (
+        resolveMasteredReturnMilestone({
+          unitKind: unit.kind,
+          reviewOffset: unit.reviewOffset,
+          masteredReturnDays: masteredReturnDaysRef.current,
+          isMastered: true,
+          alreadyDismissedInUnit: Boolean(reconfirmedMap[wordId]),
+        }) !== null
+      );
+    };
+    // 仅剔除真正应隐藏的熟词（若命中第 7/15/30 天熟词回归里程碑则保留展示），其余词保持原顺序与数组引用
     setWords((prev) => {
-      const next = prev.filter(w => progMap[w.id]?.colorTag !== 'mastered_green');
-      const retained = new Set(next.map(w => w.id));
-      const missing = candidates.filter(w => !retained.has(w.id) && progMap[w.id]?.colorTag !== 'mastered_green');
+      const next = prev.filter((w) => isVisibleWord(w.id));
+      const retained = new Set(next.map((w) => w.id));
+      const missing = candidates.filter((w) => !retained.has(w.id) && isVisibleWord(w.id));
       return missing.length ? next.concat(missing) : next.length === prev.length ? prev : next;
     });
   }, [hydrateSyncedHomeProgress]);
@@ -589,6 +945,16 @@ export default function MainWordListScreen() {
     const unitLoadIdentity = `${unitRevealKey}:${planRevision}:${activeUnit.wordIds.join(',')}`;
     const isSameLoadedUnit = loadedUnitKeyRef.current === unitLoadIdentity;
 
+    const [restoredMode, , freshStarred] = await Promise.all([
+      ensureLocalMaskHydrated(),
+      ensureLocalGroupLockHydrated(),
+      loadStarredWordMap(true).catch(() => starredMapRef.current),
+    ]);
+    if (restoredMode && restoredMode !== displayModeRef.current) {
+      displayModeRef.current = restoredMode;
+      setDisplayMode(restoredMode);
+    }
+    setStarredMap(freshStarred);
     await hydrateSyncedHomeProgress(unitRevealKey);
     const [loadedWords, progMap] = await Promise.all([
       getWordsByIds(activeUnit.wordIds),
@@ -596,11 +962,25 @@ export default function MainWordListScreen() {
     ]);
     if (activeUnitRef.current !== activeUnit || unitRevealKeyRef.current !== unitRevealKey) return;
     const byId = new Map(loadedWords.map((w) => [w.id, w]));
-    // 过滤已标记为「熟」的单词，保持待背列表清爽重排
+    const reconfirmedMap = unitRevealKey ? persistedReconfirmedReturnByUnitKey[unitRevealKey] ?? {} : {};
+    const shouldShowInUnit = (wordId: string): boolean => {
+      const isMastered = progMap[wordId]?.colorTag === 'mastered_green';
+      if (!isMastered) return true;
+      return (
+        resolveMasteredReturnMilestone({
+          unitKind: activeUnit.kind,
+          reviewOffset: activeUnit.reviewOffset,
+          masteredReturnDays: masteredReturnDaysRef.current,
+          isMastered: true,
+          alreadyDismissedInUnit: Boolean(reconfirmedMap[wordId]),
+        }) !== null
+      );
+    };
+    // 过滤已标「熟」的单词；若当前复习节点命中用户设定的熟词归位天数（如 7/15/30 天），自动放回回顾
     const ordered: Word[] = [];
     for (const id of activeUnit.wordIds) {
       const w = byId.get(id);
-      if (w && progMap[id]?.colorTag !== 'mastered_green') {
+      if (w && shouldShowInUnit(id)) {
         ordered.push(w);
       }
     }
@@ -610,7 +990,7 @@ export default function MainWordListScreen() {
       setWords((prev) => {
         const prevMap = new Map(prev.map((w) => [w.id, w]));
         const surviving = prev
-          .filter((w) => progMap[w.id]?.colorTag !== 'mastered_green')
+          .filter((w) => shouldShowInUnit(w.id))
           .map((w) => byId.get(w.id) ?? w);
         const existingIds = new Set(surviving.map((w) => w.id));
         const additions = ordered.filter((w) => !existingIds.has(w.id));
@@ -662,6 +1042,20 @@ export default function MainWordListScreen() {
       setUnmaskedIds(savedRevealed ? { ...savedRevealed } : {});
     }
 
+    // 恢复本单元的分组锁定状态（若已开启，自动与当前列表词项及最新星标同步对齐）
+    const savedLock = unitRevealKey ? persistedGroupLockByUnitKey[unitRevealKey] ?? null : null;
+    if (savedLock && savedLock.locked) {
+      const aligned = reconcileLockedUnitState(
+        savedLock,
+        ordered.map((w) => w.id),
+        freshStarred
+      );
+      if (unitRevealKey) persistedGroupLockByUnitKey[unitRevealKey] = aligned;
+      setGroupLockState(aligned);
+    } else {
+      setGroupLockState(savedLock);
+    }
+
     // 静默后台预缓存当天当前 List 的有道发音，点击即播、断网可用
     const prefetchKey = `${unitRevealKey}:${planRevision}:${settings.accent}`;
     if (ordered.length > 0 && !prefetchedUnitAudioKeys.has(prefetchKey)) {
@@ -678,9 +1072,10 @@ export default function MainWordListScreen() {
     void loadDayUnits();
   }, [loadDayUnits]);
 
-  // 监听 WebDAV 同步完成或离线包导入：立即刷新首页不熟度、熟词过滤与当日揭开进度
+  // 监听 WebDAV 同步完成或离线包导入：立即刷新首页不熟度、熟词过滤、星标与当日揭开进度
   useEffect(() => {
     return eventBus.on('sync:completed', () => {
+      void loadStarredWordMap(true).then((map) => setStarredMap(map)).catch(() => undefined);
       void loadDayUnits().then(() => refreshCurrentUnitProgressInPlace());
     });
   }, [loadDayUnits, refreshCurrentUnitProgressInPlace]);
@@ -690,6 +1085,7 @@ export default function MainWordListScreen() {
       focused.current = true;
       checkDateRollover();
       resetUnfamiliarSessionCooldowns();
+      void loadStarredWordMap(true).then((map) => setStarredMap(map)).catch(() => undefined);
       void loadDayUnits().then(() => refreshCurrentUnitProgressInPlace());
       // 切回背词 Tab 时防御性恢复此前滚动位置，绝不跳回第一个单词
       const targetOffset =
@@ -703,8 +1099,17 @@ export default function MainWordListScreen() {
         focused.current = false;
         cancelAnimationFrame(raf);
         if (persistProgressTimerRef.current) persistHomeProgressSoon(true);
+        persistLocalMaskStateSoon(true);
+        persistGroupLockStateSoon(true);
       };
-    }, [checkDateRollover, loadDayUnits, refreshCurrentUnitProgressInPlace])
+    }, [
+      checkDateRollover,
+      loadDayUnits,
+      persistGroupLockStateSoon,
+      persistHomeProgressSoon,
+      persistLocalMaskStateSoon,
+      refreshCurrentUnitProgressInPlace,
+    ])
   );
 
   useEffect(() => {
@@ -730,44 +1135,109 @@ export default function MainWordListScreen() {
   const markUnmasked = useCallback((wordId: string) => {
     if (!unitRevealKey || unitRevealKeyRef.current !== unitRevealKey) return;
     const existing = persistedUnmaskedByUnitKey[unitRevealKey];
+    let dirty = false;
     if (existing && existing.overrideActive && existing.mode === displayModeRef.current) {
       if (!existing.ids[wordId]) {
         persistedUnmaskedByUnitKey[unitRevealKey] = {
           ...existing,
           ids: { ...existing.ids, [wordId]: true },
+          updatedAt: Date.now(),
         };
+        dirty = true;
       }
     } else if (displayModeRef.current === 'mask_en') {
       persistedUnmaskedByUnitKey[unitRevealKey] = {
         mode: 'mask_en',
         ids: { [wordId]: true },
         overrideActive: true,
+        updatedAt: Date.now(),
       };
+      dirty = true;
     }
     setUnmaskedIds((prev) => (prev[wordId] ? prev : { ...prev, [wordId]: true }));
-  }, [unitRevealKey]);
+    if (dirty) persistLocalMaskStateSoon();
+  }, [persistLocalMaskStateSoon, unitRevealKey]);
 
-  const recordStudied = useCallback((wordId: string) => {
-    if (!unitRevealKey || unitRevealKeyRef.current !== unitRevealKey) return;
-    const prior = persistedRevealedByUnitKey[unitRevealKey] ?? {};
-    if (!prior[wordId]) {
-      persistedRevealedByUnitKey[unitRevealKey] = { ...prior, [wordId]: true };
-      persistHomeProgressSoon();
-    }
-    setRevealedIds(prev => prev[wordId] ? prev : { ...prev, [wordId]: true });
-    markUnmasked(wordId);
-  }, [unitRevealKey, persistHomeProgressSoon, markUnmasked]);
-
-  const handleRevealOnly = useCallback(
+  const recordStudiedProgressOnly = useCallback(
     (wordId: string) => {
+      if (!unitRevealKey || unitRevealKeyRef.current !== unitRevealKey) return;
+      const prior = persistedRevealedByUnitKey[unitRevealKey] ?? {};
+      if (!prior[wordId]) {
+        persistedRevealedByUnitKey[unitRevealKey] = { ...prior, [wordId]: true };
+        persistHomeProgressSoon();
+      }
+      setRevealedIds((prev) => (prev[wordId] ? prev : { ...prev, [wordId]: true }));
+    },
+    [unitRevealKey, persistHomeProgressSoon]
+  );
+
+  const recordStudied = useCallback(
+    (wordId: string) => {
+      recordStudiedProgressOnly(wordId);
+      markUnmasked(wordId);
+    },
+    [markUnmasked, recordStudiedProgressOnly]
+  );
+
+  /** 当前单元实时对齐后的分组锁定态（未锁定时为 null） */
+  const effectiveGroupLock = useMemo<UnitGroupLockState | null>(() => {
+    if (!groupLockState || !groupLockState.locked || words.length === 0) return null;
+    return reconcileLockedUnitState(
+      groupLockState,
+      words.map((w) => w.id),
+      starredMap
+    );
+  }, [groupLockState, starredMap, words]);
+
+  const isGroupLocked = effectiveGroupLock !== null;
+
+  const commitGroupLockState = useCallback(
+    (next: UnitGroupLockState, flush = false) => {
+      const curKey = unitRevealKeyRef.current;
+      if (curKey) {
+        persistedGroupLockByUnitKey[curKey] = next;
+      }
+      setGroupLockState(next);
+      persistGroupLockStateSoon(flush);
+    },
+    [persistGroupLockStateSoon]
+  );
+
+  const handleRevealInSection = useCallback(
+    (sectionId: string | null, wordId: string) => {
       closeActiveSwipe();
-      recordStudied(wordId);
+      recordStudiedProgressOnly(wordId);
+      if (sectionId !== null && effectiveGroupLock !== null) {
+        const res = revealWordInSection(effectiveGroupLock, sectionId, wordId);
+        if (res.handledLocally) {
+          commitGroupLockState(res.nextState);
+        } else {
+          markUnmasked(wordId);
+        }
+      } else {
+        markUnmasked(wordId);
+      }
       const target = words.find((w) => w.id === wordId);
       if (target) {
         void audioService.speakWord(target.spelling, settings.accent, 1.0);
       }
     },
-    [closeActiveSwipe, recordStudied, settings.accent, words]
+    [
+      closeActiveSwipe,
+      commitGroupLockState,
+      effectiveGroupLock,
+      markUnmasked,
+      recordStudiedProgressOnly,
+      settings.accent,
+      words,
+    ]
+  );
+
+  const handleRevealOnly = useCallback(
+    (wordId: string) => {
+      handleRevealInSection(null, wordId);
+    },
+    [handleRevealInSection]
   );
 
   /** 点击单词本体（或遮挡状态下点非遮罩区）：仅播放发音，不揭开遮罩、不增加不熟悉度 */
@@ -784,7 +1254,11 @@ export default function MainWordListScreen() {
     async (word: Word) => {
       closeActiveSwipe();
       void audioService.speakWord(word.spelling, settings.accent, 1.0);
-      recordStudied(word.id);
+      if (effectiveGroupLock !== null) {
+        recordStudiedProgressOnly(word.id);
+      } else {
+        recordStudied(word.id);
+      }
       const gate = tryConsumeUnfamiliarIncrement(word.id);
       if (gate.allowed) {
         hapticSelection();
@@ -792,7 +1266,7 @@ export default function MainWordListScreen() {
         setProgressMap((prev) => ({ ...prev, [word.id]: updated }));
       }
     },
-    [closeActiveSwipe, settings.accent, recordStudied]
+    [closeActiveSwipe, effectiveGroupLock, recordStudied, recordStudiedProgressOnly, settings.accent]
   );
 
   const handleLongPress = useCallback(
@@ -830,23 +1304,48 @@ export default function MainWordListScreen() {
     [openWordSheet]
   );
 
-  const handleToggleNotebook = useCallback(
+  const handleToggleStar = useCallback(
     async (word: Word) => {
-      const curr = await getOrCreateWordProgress(word.id);
-      const updated = await upsertWordProgress({
-        ...curr,
-        inVocabNotebook: !curr.inVocabNotebook,
-      });
-      setProgressMap((prev) => ({ ...prev, [word.id]: updated }));
-      showToast(updated.inVocabNotebook ? `已加入词本：${word.spelling}` : `已移出词本：${word.spelling}`);
+      const res = await toggleWordStarred(word.id);
+      const nextMap = extractStarredWordMap(res.snapshot);
+      setStarredMap(nextMap);
+      if (res.starred) {
+        showToast(
+          isGroupLocked
+            ? `已星标「${word.spelling}」，已同步加入星标生词组`
+            : `已标记为星标生词：${word.spelling}`
+        );
+      } else {
+        showToast(
+          isGroupLocked
+            ? `已取消星标「${word.spelling}」，已移出星标生词组`
+            : `已取消星标：${word.spelling}`
+        );
+      }
     },
-    [showToast]
+    [isGroupLocked, showToast]
   );
 
-  /** 向左滑动标「熟」：落库为 mastered_green 并直接从当前列表移出重排 */
+  const handleToggleNotebook = useCallback(
+    async (word: Word) => {
+      await handleToggleStar(word);
+    },
+    [handleToggleStar]
+  );
+
+  /** 向左滑动标「熟」：落库为 mastered_green 并直接从当前列表移出重排（熟词回归中再划则记为本轮已确认） */
   const handleMasterAndDismiss = useCallback(
     async (word: Word) => {
       setWords((prev) => prev.filter((w) => w.id !== word.id));
+      const curKey = unitRevealKeyRef.current;
+      const wasMasteredReturn = progressMap[word.id]?.colorTag === 'mastered_green';
+      if (wasMasteredReturn && curKey) {
+        persistedReconfirmedReturnByUnitKey[curKey] = {
+          ...(persistedReconfirmedReturnByUnitKey[curKey] ?? {}),
+          [word.id]: true,
+        };
+        persistLocalMaskStateSoon(true);
+      }
       const curr = await getOrCreateWordProgress(word.id);
       const updated = await upsertWordProgress({
         ...curr,
@@ -854,9 +1353,13 @@ export default function MainWordListScreen() {
         nextReviewDate: null,
       });
       setProgressMap((prev) => ({ ...prev, [word.id]: updated }));
-      showToast(`已标熟并移出：${word.spelling}`);
+      showToast(
+        wasMasteredReturn
+          ? `已确认仍掌握「${word.spelling}」，本轮不再显示`
+          : `已标熟并移出：${word.spelling}`
+      );
     },
-    [showToast]
+    [persistLocalMaskStateSoon, progressMap, showToast]
   );
 
   const handleCheckIn = useCallback(async () => {
@@ -1092,6 +1595,7 @@ export default function MainWordListScreen() {
           mode: next,
           ids: {},
           overrideActive: true,
+          updatedAt: Date.now(),
         };
       }
       setUnmaskedIds({});
@@ -1100,13 +1604,150 @@ export default function MainWordListScreen() {
         mode: next,
         ids: {},
         overrideActive: false,
+        updatedAt: Date.now(),
       };
     }
-  }, []);
+    if (effectiveGroupLock !== null) {
+      commitGroupLockState(clearAllGroupMaskOverrides(effectiveGroupLock), true);
+    }
+    persistLocalMaskStateSoon(true);
+  }, [commitGroupLockState, effectiveGroupLock, persistLocalMaskStateSoon]);
+
+  const handleOpenGroupLockModal = useCallback(() => {
+    closeActiveSwipe();
+    if (words.length === 0) {
+      showToast('当前列表暂无可分组单词');
+      return;
+    }
+    const defaultX = Math.min(persistedLastGroupSize, Math.max(1, words.length));
+    setGroupSizeDraft(String(defaultX));
+    setGroupLockModalOpen(true);
+  }, [closeActiveSwipe, showToast, words.length]);
+
+  const handleUnlockGroupLock = useCallback(() => {
+    if (!effectiveGroupLock) return;
+    closeActiveSwipe();
+    hapticSelection();
+    const { nextState, preservedWordOrder } = unlockUnitState(effectiveGroupLock);
+    // 解除锁定时严格保留常规分组当前的完整排列顺序，不主动重新排序
+    setWords((prev) => {
+      const byId = new Map(prev.map((w) => [w.id, w]));
+      const ordered: Word[] = [];
+      const seen = new Set<string>();
+      for (const wid of preservedWordOrder) {
+        const w = byId.get(wid);
+        if (w && !seen.has(w.id)) {
+          seen.add(w.id);
+          ordered.push(w);
+        }
+      }
+      for (const w of prev) {
+        if (!seen.has(w.id)) {
+          seen.add(w.id);
+          ordered.push(w);
+        }
+      }
+      return ordered;
+    });
+    commitGroupLockState(nextState, true);
+    showToast('已解除分组锁定，保留当前排列顺序');
+  }, [closeActiveSwipe, commitGroupLockState, effectiveGroupLock, showToast]);
+
+  const handleToggleGroupLockPress = useCallback(() => {
+    if (isGroupLocked) {
+      handleUnlockGroupLock();
+    } else {
+      handleOpenGroupLockModal();
+    }
+  }, [handleOpenGroupLockModal, handleUnlockGroupLock, isGroupLocked]);
+
+  const parsedGroupSizeDraft = useMemo(() => {
+    const parsed = Number.parseInt(groupSizeDraft.trim(), 10);
+    if (!Number.isFinite(parsed) || parsed <= 0) return null;
+    return clampGroupSize(parsed, 10);
+  }, [groupSizeDraft]);
+
+  const currentListStarredCount = useMemo(() => {
+    let n = 0;
+    for (const w of words) {
+      if (starredMap[w.id]) n += 1;
+    }
+    return n;
+  }, [starredMap, words]);
+
+  const handleConfirmGroupLock = useCallback(() => {
+    const size = parsedGroupSizeDraft;
+    if (!size) {
+      showToast('请输入大于 0 的每组单词数');
+      return;
+    }
+    if (words.length === 0) {
+      setGroupLockModalOpen(false);
+      return;
+    }
+    hapticSuccess();
+    persistedLastGroupSize = size;
+    const prevStarredOrder = groupLockState?.starredGroup.orderedWordIds;
+    const locked = createLockedUnitState(
+      words.map((w) => w.id),
+      size,
+      starredMap,
+      prevStarredOrder
+    );
+    commitGroupLockState(locked, true);
+    setGroupLockModalOpen(false);
+    const starSuffix =
+      locked.starredGroup.orderedWordIds.length > 0
+        ? `，已生成星标生词组（${locked.starredGroup.orderedWordIds.length} 词）`
+        : '';
+    showToast(`已按每 ${size} 词锁定为 ${locked.groups.length} 组${starSuffix}`);
+  }, [
+    commitGroupLockState,
+    groupLockState?.starredGroup.orderedWordIds,
+    parsedGroupSizeDraft,
+    showToast,
+    starredMap,
+    words,
+  ]);
+
+  const handleShuffleSingleGroup = useCallback(
+    (sectionId: string, groupTitle: string) => {
+      if (!effectiveGroupLock) return;
+      closeActiveSwipe();
+      hapticSelection();
+      const next = shuffleWithinGroup(effectiveGroupLock, sectionId);
+      commitGroupLockState(next, true);
+      showToast(`${groupTitle} 已随机打乱并遮住英文`);
+    },
+    [closeActiveSwipe, commitGroupLockState, effectiveGroupLock, showToast]
+  );
+
+  const handleToggleSingleGroupMask = useCallback(
+    (sectionId: string, groupTitle: string) => {
+      if (!effectiveGroupLock) return;
+      closeActiveSwipe();
+      hapticSelection();
+      const { nextState, maskedNow } = toggleGroupEnglishMask(
+        effectiveGroupLock,
+        sectionId,
+        displayModeRef.current,
+        unmaskedIds
+      );
+      commitGroupLockState(nextState, true);
+      showToast(maskedNow ? `${groupTitle} 已遮住英文` : `${groupTitle} 已显示英文`);
+    },
+    [closeActiveSwipe, commitGroupLockState, effectiveGroupLock, showToast, unmaskedIds]
+  );
 
   const shuffleHomeWords = useCallback(() => {
     closeActiveSwipe();
     hapticSelection();
+    if (effectiveGroupLock !== null) {
+      const next = shuffleAllGroupsInPlace(effectiveGroupLock);
+      commitGroupLockState(next, true);
+      showToast('分组已锁定：仅在各组内随机并遮住英文');
+      return;
+    }
     setWords((prev) => {
       if (prev.length <= 1) return prev;
       const copy = prev.slice();
@@ -1119,7 +1760,86 @@ export default function MainWordListScreen() {
       return copy;
     });
     showToast('已随机打乱当前单词排序');
-  }, [closeActiveSwipe, showToast]);
+  }, [closeActiveSwipe, commitGroupLockState, effectiveGroupLock, showToast]);
+
+  const listRows = useMemo<HomeListRow[]>(() => {
+    if (!effectiveGroupLock) {
+      return words.map((word, idx) => ({
+        kind: 'word',
+        rowKey: word.id,
+        sectionId: null,
+        word,
+        indexInSection: idx,
+      }));
+    }
+    const wordById = new Map(words.map((w) => [w.id, w]));
+    const rows: HomeListRow[] = [];
+    effectiveGroupLock.groups.forEach((group, gIdx) => {
+      const groupWords: Word[] = [];
+      for (const wid of group.wordIds) {
+        const w = wordById.get(wid);
+        if (w) groupWords.push(w);
+      }
+      if (groupWords.length === 0) return;
+      rows.push({
+        kind: 'group_header',
+        rowKey: `hdr::${group.id}`,
+        sectionId: group.id,
+        isStarredGroup: false,
+        title: `第 ${group.index} 组`,
+        count: groupWords.length,
+        isEnglishMasked: isGroupEnglishCurrentlyMasked(
+          group.maskOverride,
+          group.wordIds,
+          displayMode,
+          unmaskedIds
+        ),
+        isFirst: gIdx === 0 && rows.length === 0,
+      });
+      groupWords.forEach((word, wIdx) => {
+        rows.push({
+          kind: 'word',
+          rowKey: `${group.id}::${word.id}`,
+          sectionId: group.id,
+          word,
+          indexInSection: wIdx,
+        });
+      });
+    });
+
+    const starredWordsInList: Word[] = [];
+    for (const wid of effectiveGroupLock.starredGroup.orderedWordIds) {
+      const w = wordById.get(wid);
+      if (w) starredWordsInList.push(w);
+    }
+    if (starredWordsInList.length > 0) {
+      rows.push({
+        kind: 'group_header',
+        rowKey: `hdr::${STARRED_GROUP_ID}`,
+        sectionId: STARRED_GROUP_ID,
+        isStarredGroup: true,
+        title: '星标生词组',
+        count: starredWordsInList.length,
+        isEnglishMasked: isGroupEnglishCurrentlyMasked(
+          effectiveGroupLock.starredGroup.maskOverride,
+          effectiveGroupLock.starredGroup.orderedWordIds,
+          displayMode,
+          effectiveGroupLock.starredGroup.inheritRevealedIds
+        ),
+        isFirst: rows.length === 0,
+      });
+      starredWordsInList.forEach((word, wIdx) => {
+        rows.push({
+          kind: 'word',
+          rowKey: `${STARRED_GROUP_ID}::${word.id}`,
+          sectionId: STARRED_GROUP_ID,
+          word,
+          indexInSection: wIdx,
+        });
+      });
+    }
+    return rows;
+  }, [displayMode, effectiveGroupLock, unmaskedIds, words]);
 
   const toolActionOptions = useMemo<CapsuleExpandOption[]>(
     () => [
@@ -1185,12 +1905,21 @@ export default function MainWordListScreen() {
         keepOpen: true,
         onPress: shuffleHomeWords,
       },
+      {
+        id: 'group_lock',
+        label: isGroupLocked ? '解除锁定' : '分组锁定',
+        icon: isGroupLocked ? 'lock' : 'unlock',
+        active: isGroupLocked,
+        onPress: handleToggleGroupLockPress,
+      },
     ],
     [
       activeUnit?.list?.id,
       activeUnit?.shortLabel,
       cycleDisplayMode,
       displayMode,
+      handleToggleGroupLockPress,
+      isGroupLocked,
       nextMaskLabel,
       router,
       shuffleHomeWords,
@@ -1352,6 +2081,43 @@ export default function MainWordListScreen() {
         </View>
       </View>
 
+      {/* ================= 分组锁定轻提示栏（仅在开启分组锁定时展示，默认关闭 0 侵入） ================= */}
+      {effectiveGroupLock ? (
+        <View
+          style={[
+            styles.groupLockBanner,
+            {
+              backgroundColor: theme.card,
+              borderColor: theme.cardBorder,
+            },
+          ]}
+        >
+          <View style={styles.groupLockBannerLeft}>
+            <LineIcon name="lock" size={13} color={theme.accent} />
+            <Text style={[styles.groupLockBannerText, { color: theme.textPrimary }]} numberOfLines={1}>
+              分组锁定 · 每组 {effectiveGroupLock.groupSize} 词 · 共 {effectiveGroupLock.groups.length} 组
+              {effectiveGroupLock.starredGroup.orderedWordIds.length > 0
+                ? ` · ★ ${effectiveGroupLock.starredGroup.orderedWordIds.length} 生词`
+                : ''}
+            </Text>
+          </View>
+          <Pressable
+            hitSlop={6}
+            onPress={handleUnlockGroupLock}
+            style={({ pressed }) => [
+              styles.groupLockUnlockBtn,
+              {
+                backgroundColor: theme.sunken,
+                opacity: pressed ? 0.75 : 1,
+              },
+            ]}
+          >
+            <LineIcon name="unlock" size={12} color={theme.textSecondary} />
+            <Text style={[styles.groupLockUnlockText, { color: theme.textSecondary }]}>解除</Text>
+          </Pressable>
+        </View>
+      ) : null}
+
       {/* ================= 高密度单词列表 ================= */}
       {loading ? (
         <View style={styles.skeletonWrap}>
@@ -1386,16 +2152,24 @@ export default function MainWordListScreen() {
           />
         </View>
       ) : (
-        <FlatList<Word>
+        <FlatList<HomeListRow>
           ref={flatListRef}
-          data={words}
-          extraData={{ progressMap, revealedIds, unmaskedIds, displayMode, customMeanings }}
+          data={listRows}
+          extraData={{
+            progressMap,
+            revealedIds,
+            unmaskedIds,
+            displayMode,
+            customMeanings,
+            starredMap,
+            effectiveGroupLock,
+          }}
           onContentSizeChange={() => {
             if (!focused.current) return;
             const y = persistedScrollOffsetByUnitKey[unitRevealKey] ?? 0;
             if (y > 0) flatListRef.current?.scrollToOffset({ offset: y, animated: false });
           }}
-          keyExtractor={(item) => item.id}
+          keyExtractor={(item) => item.rowKey}
           contentContainerStyle={styles.listContent}
           showsVerticalScrollIndicator={false}
           scrollEventThrottle={16}
@@ -1411,29 +2185,164 @@ export default function MainWordListScreen() {
             closeActiveSwipe();
             portal.closeAllExpands();
           }}
-          renderItem={({ item, index }) => (
-            <TantanWordRow
-              index={index}
-              word={item}
-              progress={progressMap[item.id]}
-              displayMode={displayMode}
-              isRevealed={Boolean(unmaskedIds[item.id])}
-              accent={settings.accent}
-              customMeaning={customMeanings[item.id]}
-              theme={theme}
-              fontScale={settings.fontScale}
-              onRevealOnly={handleRevealOnly}
-              onPlayOnly={handlePlayOnly}
-              onWordTap={(w) => void handleWordTap(w)}
-              onLongPress={handleLongPress}
-              onIncrementUnfamiliar={(w) => void handleIncrementUnfamiliar(w)}
-              onDecrementUnfamiliar={(w) => void handleDecrementUnfamiliar(w)}
-              onEditMeaning={handleEditMeaning}
-              onToggleNotebook={(w) => void handleToggleNotebook(w)}
-              onMasterAndDismiss={(w) => void handleMasterAndDismiss(w)}
-              onSwipeActive={handleSwipeActive}
-            />
-          )}
+          renderItem={({ item }) => {
+            if (item.kind === 'group_header') {
+              return (
+                <View style={styles.groupHeaderWrap}>
+                  {!item.isFirst ? (
+                    <View
+                      style={[
+                        styles.groupDivider,
+                        {
+                          backgroundColor: item.isStarredGroup
+                            ? theme.swipeStar + '55'
+                            : theme.divider,
+                        },
+                      ]}
+                    />
+                  ) : null}
+                  <View style={styles.groupHeaderRow}>
+                    <View style={styles.groupHeaderLeft}>
+                      {item.isStarredGroup ? (
+                        <LineIcon name="star" size={14} color={theme.swipeStar} filled />
+                      ) : (
+                        <View style={[styles.groupDot, { backgroundColor: theme.accent }]} />
+                      )}
+                      <Text
+                        style={[
+                          styles.groupHeaderTitle,
+                          {
+                            color: item.isStarredGroup ? theme.textPrimary : theme.textPrimary,
+                          },
+                        ]}
+                      >
+                        {item.title}
+                      </Text>
+                      <View
+                        style={[
+                          styles.groupCountPill,
+                          {
+                            backgroundColor: item.isStarredGroup
+                              ? theme.swipeStar + '24'
+                              : theme.sunken,
+                          },
+                        ]}
+                      >
+                        <Text
+                          style={[
+                            styles.groupCountText,
+                            {
+                              color: item.isStarredGroup ? theme.swipeStar : theme.textSecondary,
+                            },
+                          ]}
+                        >
+                          {item.count} 词
+                        </Text>
+                      </View>
+                    </View>
+
+                    <View style={styles.groupHeaderActions}>
+                      <Pressable
+                        hitSlop={4}
+                        onPress={() => handleToggleSingleGroupMask(item.sectionId, item.title)}
+                        style={({ pressed }) => [
+                          styles.groupActionPill,
+                          {
+                            backgroundColor: item.isEnglishMasked ? theme.mint : theme.card,
+                            borderColor: item.isEnglishMasked ? theme.accent : theme.cardBorder,
+                            opacity: pressed ? 0.78 : 1,
+                          },
+                        ]}
+                      >
+                        <LineIcon
+                          name={item.isEnglishMasked ? 'eye' : 'eye-off'}
+                          size={12}
+                          color={item.isEnglishMasked ? theme.onMint : theme.textSecondary}
+                        />
+                        <Text
+                          style={[
+                            styles.groupActionText,
+                            {
+                              color: item.isEnglishMasked ? theme.onMint : theme.textSecondary,
+                            },
+                          ]}
+                        >
+                          {item.isEnglishMasked ? '显英文' : '遮英文'}
+                        </Text>
+                      </Pressable>
+
+                      <Pressable
+                        hitSlop={4}
+                        onPress={() => handleShuffleSingleGroup(item.sectionId, item.title)}
+                        style={({ pressed }) => [
+                          styles.groupActionPill,
+                          {
+                            backgroundColor: theme.card,
+                            borderColor: theme.cardBorder,
+                            opacity: pressed ? 0.78 : 1,
+                          },
+                        ]}
+                      >
+                        <LineIcon name="shuffle" size={12} color={theme.accent} />
+                        <Text style={[styles.groupActionText, { color: theme.accent }]}>随机</Text>
+                      </Pressable>
+                    </View>
+                  </View>
+                </View>
+              );
+            }
+
+            const rowDisplay =
+              effectiveGroupLock && item.sectionId
+                ? resolveSectionRowDisplay(
+                    effectiveGroupLock,
+                    item.sectionId,
+                    item.word.id,
+                    displayMode,
+                    unmaskedIds
+                  )
+                : {
+                    displayMode,
+                    isRevealed: Boolean(unmaskedIds[item.word.id]),
+                  };
+
+            return (
+              <TantanWordRow
+                index={item.indexInSection}
+                word={item.word}
+                progress={progressMap[item.word.id]}
+                displayMode={rowDisplay.displayMode}
+                isRevealed={rowDisplay.isRevealed}
+                isStarred={Boolean(starredMap[item.word.id])}
+                swipeKey={item.rowKey}
+                accent={settings.accent}
+                customMeaning={customMeanings[item.word.id]}
+                theme={theme}
+                fontScale={settings.fontScale}
+                onRevealOnly={(wordId) => handleRevealInSection(item.sectionId, wordId)}
+                onPlayOnly={handlePlayOnly}
+                onWordTap={(w) => void handleWordTap(w)}
+                onLongPress={handleLongPress}
+                onIncrementUnfamiliar={(w) => void handleIncrementUnfamiliar(w)}
+                onDecrementUnfamiliar={(w) => void handleDecrementUnfamiliar(w)}
+                onEditMeaning={handleEditMeaning}
+                onToggleNotebook={(w) => void handleToggleNotebook(w)}
+                onToggleStar={(w) => void handleToggleStar(w)}
+                onMasterAndDismiss={(w) => void handleMasterAndDismiss(w)}
+                returnedMilestoneDay={
+                  activeUnit
+                    ? resolveMasteredReturnMilestone({
+                        unitKind: activeUnit.kind,
+                        reviewOffset: activeUnit.reviewOffset,
+                        masteredReturnDays: masteredReturnDaysRef.current,
+                        isMastered: progressMap[item.word.id]?.colorTag === 'mastered_green',
+                      })
+                    : null
+                }
+                onSwipeActive={handleSwipeActive}
+              />
+            );
+          }}
         />
       )}
 
@@ -1547,6 +2456,146 @@ export default function MainWordListScreen() {
           </Pressable>
         </View>
       </View>
+
+      {/* ================= 开启分组锁定弹窗（输入 X 为一组，实时预览分组） ================= */}
+      <Modal
+        visible={groupLockModalOpen}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setGroupLockModalOpen(false)}
+      >
+        <KeyboardAvoidingView
+          behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+          style={styles.modalBackdrop}
+        >
+          <Pressable
+            style={styles.modalBackdropHit}
+            onPress={() => setGroupLockModalOpen(false)}
+          />
+          <View
+            style={[
+              styles.lockModalCard,
+              {
+                backgroundColor: theme.card,
+                borderColor: theme.cardBorder,
+              },
+            ]}
+          >
+            <View style={styles.lockModalHeader}>
+              <View style={[styles.lockModalIconBox, { backgroundColor: theme.mint }]}>
+                <LineIcon name="lock" size={16} color={theme.onMint} />
+              </View>
+              <View style={{ flex: 1 }}>
+                <Text style={[styles.lockModalTitle, { color: theme.textPrimary }]}>
+                  开启分组锁定
+                </Text>
+                <Text style={[styles.lockModalSub, { color: theme.textSecondary }]}>
+                  按当前排列顺序，每 X 个单词锁定为一组；各组独立随机并自动遮住英文默写
+                </Text>
+              </View>
+            </View>
+
+            <View style={styles.lockPresetRow}>
+              {GROUP_SIZE_PRESETS.map((preset) => {
+                const active = parsedGroupSizeDraft === preset;
+                return (
+                  <Pressable
+                    key={preset}
+                    onPress={() => {
+                      hapticSelection();
+                      setGroupSizeDraft(String(preset));
+                    }}
+                    style={[
+                      styles.lockPresetChip,
+                      {
+                        backgroundColor: active ? theme.mint : theme.sunken,
+                        borderColor: active ? theme.accent : 'transparent',
+                      },
+                    ]}
+                  >
+                    <Text
+                      style={[
+                        styles.lockPresetText,
+                        { color: active ? theme.onMint : theme.textSecondary },
+                      ]}
+                    >
+                      {preset} 词
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+
+            <View style={styles.lockInputRow}>
+              <Text style={[styles.lockInputLabel, { color: theme.textSecondary }]}>每组</Text>
+              <TextInput
+                value={groupSizeDraft}
+                onChangeText={(txt) => setGroupSizeDraft(txt.replace(/[^0-9]/g, ''))}
+                keyboardType="number-pad"
+                returnKeyType="done"
+                maxLength={3}
+                selectTextOnFocus
+                onSubmitEditing={handleConfirmGroupLock}
+                placeholder="10"
+                placeholderTextColor={theme.textTertiary}
+                style={[
+                  styles.lockInput,
+                  {
+                    backgroundColor: theme.sunken,
+                    borderColor: theme.cardBorder,
+                    color: theme.textPrimary,
+                  },
+                ]}
+              />
+              <Text style={[styles.lockInputLabel, { color: theme.textSecondary }]}>个单词为一组</Text>
+            </View>
+
+            <View style={[styles.lockPreviewBox, { backgroundColor: theme.sunken }]}>
+              <Text style={[styles.lockPreviewText, { color: theme.textPrimary }]}>
+                {parsedGroupSizeDraft
+                  ? `当前共 ${words.length} 词，将划分为 ${formatGroupPartitionPreview(words.length, parsedGroupSizeDraft).summary}`
+                  : '请输入大于 0 的数字'}
+              </Text>
+              {currentListStarredCount > 0 ? (
+                <Text style={[styles.lockPreviewStar, { color: theme.swipeStar }]}>
+                  ★ 另将在末尾自动生成「星标生词组」（{currentListStarredCount} 词）
+                </Text>
+              ) : (
+                <Text style={[styles.lockPreviewHint, { color: theme.textTertiary }]}>
+                  右滑单词点亮 ☆ 星标后，末尾将自动生成独立训练的「★ 星标生词组」
+                </Text>
+              )}
+            </View>
+
+            <View style={styles.lockModalFooter}>
+              <Pressable
+                onPress={() => setGroupLockModalOpen(false)}
+                style={[styles.lockModalBtn, { backgroundColor: theme.sunken }]}
+              >
+                <Text style={[styles.lockModalBtnText, { color: theme.textSecondary }]}>取消</Text>
+              </Pressable>
+              <Pressable
+                onPress={handleConfirmGroupLock}
+                style={[
+                  styles.lockModalBtn,
+                  {
+                    backgroundColor: parsedGroupSizeDraft ? theme.accent : theme.sunken,
+                  },
+                ]}
+              >
+                <Text
+                  style={[
+                    styles.lockModalBtnText,
+                    { color: parsedGroupSizeDraft ? theme.onAccent : theme.textTertiary },
+                  ]}
+                >
+                  确认锁定
+                </Text>
+              </Pressable>
+            </View>
+          </View>
+        </KeyboardAvoidingView>
+      </Modal>
 
       <ToastBanner message={toastText} />
     </SafeAreaView>
@@ -1667,6 +2716,213 @@ const styles = StyleSheet.create({
   },
   checkInText: {
     fontSize: 13,
+    fontWeight: '700',
+  },
+  groupLockBanner: {
+    marginHorizontal: 20,
+    marginBottom: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 7,
+    borderRadius: radius.md,
+    borderWidth: StyleSheet.hairlineWidth,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  groupLockBannerLeft: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  groupLockBannerText: {
+    fontSize: 12,
+    fontWeight: '600',
+    flexShrink: 1,
+  },
+  groupLockUnlockBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 9,
+    paddingVertical: 4,
+    borderRadius: radius.pill,
+  },
+  groupLockUnlockText: {
+    fontSize: 11.5,
+    fontWeight: '700',
+  },
+  groupHeaderWrap: {
+    marginHorizontal: 20,
+    marginBottom: 8,
+  },
+  groupDivider: {
+    height: StyleSheet.hairlineWidth,
+    marginTop: 8,
+    marginBottom: 10,
+  },
+  groupHeaderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+    paddingVertical: 2,
+  },
+  groupHeaderLeft: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    flexShrink: 1,
+  },
+  groupDot: {
+    width: 6,
+    height: 6,
+    borderRadius: 3,
+  },
+  groupHeaderTitle: {
+    fontSize: 13.5,
+    fontWeight: '700',
+  },
+  groupCountPill: {
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+    borderRadius: radius.pill,
+  },
+  groupCountText: {
+    fontSize: 11,
+    fontWeight: '700',
+  },
+  groupHeaderActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  groupActionPill: {
+    height: 26,
+    paddingHorizontal: 9,
+    borderRadius: radius.pill,
+    borderWidth: StyleSheet.hairlineWidth,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+  },
+  groupActionText: {
+    fontSize: 11.5,
+    fontWeight: '700',
+  },
+  modalBackdrop: {
+    flex: 1,
+    backgroundColor: 'rgba(0, 0, 0, 0.48)',
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 24,
+  },
+  modalBackdropHit: {
+    position: 'absolute',
+    top: 0,
+    right: 0,
+    bottom: 0,
+    left: 0,
+  },
+  lockModalCard: {
+    width: '100%',
+    maxWidth: 380,
+    borderRadius: radius.lg,
+    borderWidth: 1,
+    padding: 18,
+    gap: 14,
+  },
+  lockModalHeader: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: 10,
+  },
+  lockModalIconBox: {
+    width: 34,
+    height: 34,
+    borderRadius: 17,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginTop: 1,
+  },
+  lockModalTitle: {
+    fontSize: 16,
+    fontWeight: '800',
+  },
+  lockModalSub: {
+    fontSize: 12,
+    lineHeight: 17,
+    marginTop: 3,
+  },
+  lockPresetRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 8,
+  },
+  lockPresetChip: {
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    borderRadius: radius.pill,
+    borderWidth: 1,
+  },
+  lockPresetText: {
+    fontSize: 12.5,
+    fontWeight: '700',
+  },
+  lockInputRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+  },
+  lockInputLabel: {
+    fontSize: 13.5,
+    fontWeight: '600',
+  },
+  lockInput: {
+    width: 78,
+    height: 38,
+    borderRadius: radius.md,
+    borderWidth: 1,
+    textAlign: 'center',
+    fontSize: 16,
+    fontWeight: '800',
+    paddingVertical: 0,
+  },
+  lockPreviewBox: {
+    borderRadius: radius.md,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    gap: 4,
+  },
+  lockPreviewText: {
+    fontSize: 12.5,
+    fontWeight: '600',
+    lineHeight: 18,
+  },
+  lockPreviewStar: {
+    fontSize: 12,
+    fontWeight: '700',
+    lineHeight: 17,
+  },
+  lockPreviewHint: {
+    fontSize: 11.5,
+    lineHeight: 16,
+  },
+  lockModalFooter: {
+    flexDirection: 'row',
+    gap: 10,
+    marginTop: 2,
+  },
+  lockModalBtn: {
+    flex: 1,
+    height: 40,
+    borderRadius: radius.pill,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  lockModalBtnText: {
+    fontSize: 14,
     fontWeight: '700',
   },
 });

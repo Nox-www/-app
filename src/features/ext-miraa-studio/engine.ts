@@ -25,6 +25,7 @@ import { shortHash } from '@core/database/repositories';
 import { eventBus } from '@core/event-bus/EventBus';
 
 import {
+  getRemoteTtsCapability,
   isRemoteTtsReady,
   sanitizeAiConfig,
   shapeTextForTtsStyle,
@@ -156,6 +157,10 @@ export class MiraaStudioEngine {
   private boundaryReceived = false;
   private loopMode: StudioLoopMode = 'off';
   private unsubAudioFocus: (() => void) | null = null;
+  /** 暂停时记录当前句内精确进度（0..1）与词索引，点击继续时原地续播绝不重头开始 */
+  private pausedCueIndex = -1;
+  private pausedWithinCueRatio = 0;
+  private pausedTokenIndex = 0;
 
   constructor() {
     this.unsubAudioFocus = eventBus.on('audio:focus-claim', ({ owner }) => {
@@ -198,18 +203,34 @@ export class MiraaStudioEngine {
 
   // ---------- 装载 ----------
 
-  public loadEpisode(ep: MediaEpisode, prefs: StudioPrefs): void {
+  public loadEpisode(
+    ep: MediaEpisode,
+    prefs: StudioPrefs,
+    restored?: { activeCueIndex?: number; positionMs?: number }
+  ): void {
     this.cancelSession();
     this.cachedEpisodeId = null;
+    this.pausedCueIndex = -1;
+    this.pausedWithinCueRatio = 0;
+    this.pausedTokenIndex = 0;
     this.episode = ep;
     this.prefs = prefs;
-    this.ttsDriver = (this.cachedEpisodeId && this.cachedEpisodeId === this.episode?.id) || isRemoteTtsReady(prefs.ai) ? 'remote' : 'system';
+    this.ttsDriver = isRemoteTtsReady(prefs.ai) ? 'remote' : 'system';
+    const maxCueIdx = Math.max(0, ep.cues.length - 1);
+    const initialCue =
+      typeof restored?.activeCueIndex === 'number' && Number.isFinite(restored.activeCueIndex)
+        ? Math.max(0, Math.min(Math.trunc(restored.activeCueIndex), maxCueIdx))
+        : 0;
+    const initialPos =
+      typeof restored?.positionMs === 'number' && Number.isFinite(restored.positionMs) && restored.positionMs > 0
+        ? restored.positionMs
+        : ep.cues[initialCue]?.startMs ?? 0;
     this.emit({
-      status: 'idle',
+      status: initialCue > 0 || initialPos > 0 ? 'paused' : 'idle',
       sourceKind: ep.localUriOrUrl.length > 0 ? 'media' : 'tts',
-      activeCueIndex: 0,
+      activeCueIndex: initialCue,
       activeTokenIndex: -1,
-      positionMs: 0,
+      positionMs: initialPos,
       durationMs: ep.durationMs,
       rate: prefs.rate,
       ttsPreparing: false,
@@ -287,19 +308,75 @@ export class MiraaStudioEngine {
       this.emit({ status: 'error', error: '本篇还没有正文，请先粘贴英文正文' });
       return;
     }
+    const isRestartingFromEnd = this.snapshot.status === 'finished';
+    const startCue = isRestartingFromEnd ? 0 : this.snapshot.activeCueIndex;
+    const resumeRatio =
+      !isRestartingFromEnd && this.pausedCueIndex === startCue && this.pausedWithinCueRatio > 0.01 && this.pausedWithinCueRatio < 0.96
+        ? this.pausedWithinCueRatio
+        : 0;
+    const resumeToken =
+      !isRestartingFromEnd && this.pausedCueIndex === startCue && this.pausedTokenIndex > 0
+        ? this.pausedTokenIndex
+        : 0;
+    this.pausedCueIndex = -1;
+    this.pausedWithinCueRatio = 0;
+    this.pausedTokenIndex = 0;
+
     this.unlockWebAudio();
     this.cancelSession();
     const token = ++this.sessionToken;
-    this.emit({ status: 'playing', error: null });
-    if (this.ttsDriver === 'remote') {
-      void this.runRemoteTts(token, this.snapshot.activeCueIndex);
-    } else {
-      void this.runSystemTts(token, this.snapshot.activeCueIndex, 0);
-    }
+    this.emit({ status: 'playing', activeCueIndex: startCue, error: null });
+    void (async () => {
+      // 若本句已有本地永久缓存音频，即使未开云端 TTS 开关或 hasLocalTrack 仍在扫描，也直接用本地缓存无缝续播
+      if (this.ttsDriver !== 'remote') {
+        const curCue = ep.cues[startCue];
+        if (curCue) {
+          const cached = await getPersistedAudioUri(
+            this.ttsCacheKey(curCue.enText),
+            this.ttsTextFallbackKey(curCue.enText)
+          );
+          if (token !== this.sessionToken) return;
+          if (cached !== null) {
+            this.ttsDriver = 'remote';
+          }
+        }
+      }
+      if (this.ttsDriver === 'remote') {
+        await this.runRemoteTts(token, startCue, resumeRatio);
+      } else {
+        await this.runSystemTts(token, startCue, resumeToken);
+      }
+    })();
   }
 
   public pause(): void {
     if (this.snapshot.status !== 'playing') return;
+    // 在 cancelSession 暂停底层播放器前，先捕获当前句内播放比例与词位置，供点击继续时原地续播
+    if (this.snapshot.sourceKind === 'tts') {
+      this.pausedCueIndex = this.snapshot.activeCueIndex;
+      this.pausedTokenIndex = Math.max(0, this.snapshot.activeTokenIndex);
+      let ratio = 0;
+      if (Platform.OS === 'web' && this.webAudioEl !== null) {
+        const dur = this.webAudioEl.duration;
+        const cur = this.webAudioEl.currentTime;
+        if (Number.isFinite(dur) && dur > 0.1 && Number.isFinite(cur) && cur > 0) {
+          ratio = Math.max(0, Math.min(0.95, cur / dur));
+        }
+      } else if (this.ttsPlayer !== null) {
+        const dur = this.ttsPlayer.duration;
+        const cur = this.ttsPlayer.currentTime;
+        if (typeof dur === 'number' && Number.isFinite(dur) && dur > 0.1 && typeof cur === 'number' && Number.isFinite(cur) && cur > 0) {
+          ratio = Math.max(0, Math.min(0.95, cur / dur));
+        }
+      }
+      if (ratio <= 0 && this.snapshot.activeTokenIndex > 0) {
+        const curCue = this.episode?.cues[this.snapshot.activeCueIndex];
+        if (curCue) {
+          ratio = tokenCharRatio(curCue, this.snapshot.activeTokenIndex);
+        }
+      }
+      this.pausedWithinCueRatio = ratio;
+    }
     this.cancelSession();
     if (this.mediaClock !== null && this.snapshot.sourceKind === 'media') {
       this.mediaClock.pause();
@@ -308,6 +385,9 @@ export class MiraaStudioEngine {
   }
 
   public stop(): void {
+    this.pausedCueIndex = -1;
+    this.pausedWithinCueRatio = 0;
+    this.pausedTokenIndex = 0;
     this.cancelSession();
     if (this.mediaClock !== null) {
       this.mediaClock.pause();
@@ -375,6 +455,9 @@ export class MiraaStudioEngine {
       });
       return;
     }
+    this.pausedCueIndex = -1;
+    this.pausedWithinCueRatio = 0;
+    this.pausedTokenIndex = 0;
     this.cancelSession();
     this.emit({ activeCueIndex: clamped, activeTokenIndex: -1, positionMs: cue.startMs });
     if (wasPlaying) this.play();
@@ -410,6 +493,9 @@ export class MiraaStudioEngine {
 
     this.cancelSession();
     if (!shouldPlay) {
+      this.pausedCueIndex = cueIndex;
+      this.pausedTokenIndex = tokenIndex;
+      this.pausedWithinCueRatio = tokenCharRatio(cue, tokenIndex);
       const targetMs = resolveWordStartMs(cue, tokenIndex);
       this.emit({
         activeCueIndex: cueIndex,
@@ -419,6 +505,10 @@ export class MiraaStudioEngine {
       });
       return;
     }
+
+    this.pausedCueIndex = -1;
+    this.pausedWithinCueRatio = 0;
+    this.pausedTokenIndex = 0;
 
     this.unlockWebAudio();
     const session = ++this.sessionToken;
@@ -778,7 +868,11 @@ export class MiraaStudioEngine {
   public async hasLocalTrack(ep: MediaEpisode): Promise<boolean> {
     if (ep.localUriOrUrl || !ep.cues.length) return false;
     for (const cue of ep.cues) {
-      if (this.episode?.id !== ep.id || !await getPersistedAudioUri(this.ttsCacheKey(cue.enText))) return false;
+      const hit = await getPersistedAudioUri(
+        this.ttsCacheKey(cue.enText),
+        this.ttsTextFallbackKey(cue.enText)
+      );
+      if (this.episode?.id !== ep.id || !hit) return false;
     }
     if (this.episode?.id !== ep.id) return false;
     this.cachedEpisodeId = ep.id;
@@ -791,19 +885,25 @@ export class MiraaStudioEngine {
     return shortHash(this.prefs.ai.ttsModel + '|' + this.prefs.ai.ttsVoice + '|' + style + '|' + text);
   }
 
+  /** 稳定跨版本文本缓存键：即使版本升级更改了默认 TTS 模型或音色，仍可命中本地已保存音频 */
+  private ttsTextFallbackKey(text: string): string {
+    return shortHash(text.trim().replace(/\s+/g, ' ').toLowerCase());
+  }
+
   private ensureSentenceAudioUri(text: string): Promise<string> {
     const key = this.ttsCacheKey(text);
+    const fallbackKey = this.ttsTextFallbackKey(text);
     const inflight = this.ttsInflight.get(key);
     if (inflight !== undefined) return inflight;
 
     const task = (async () => {
-      // 1. 优先命中本地永久音轨（Native document/saved_tts 或 Web IndexedDB），零重复生成！
-      const persistedUri = await getPersistedAudioUri(key);
+      // 1. 优先命中本地永久音轨（含跨版本稳定文本索引兜底），零重复生成！
+      const persistedUri = await getPersistedAudioUri(key, fallbackKey);
       if (persistedUri !== null) return persistedUri;
 
       // 2. 首次生成：请求云端自然 TTS -> 永久保存到本地 -> 波形 VAD 校准（最多等 450ms，不阻塞起播）
       const buf = await synthesizeSentenceAudioBuffer(text, this.prefs.ai);
-      const uri = await persistAudioBuffer(key, buf);
+      const uri = await persistAudioBuffer(key, buf, fallbackKey);
       const spans = tokenizeWithSpans(text);
       const calibTask = calibrateWordTimingsForBuffer(buf, spans, this.prefs.ai)
         .then((calibrated) => {
@@ -837,8 +937,11 @@ export class MiraaStudioEngine {
   ): Promise<{ cues: SubtitleCue[]; done: number; failed: number; lastError: string | null } | null> {
     const ep = this.episode;
     if (ep === null || ep.cues.length === 0) return null;
-    if (!this.prefs.ai.baseUrl.trim() || !this.prefs.ai.apiKey.trim()) {
-      throw new Error('请先在「设置 → 统一 AI 接口中心」填写 API 地址与 API Key。');
+    const capability = getRemoteTtsCapability(this.prefs.ai);
+    if (!capability.supported) {
+      throw new Error(
+        capability.reason ?? '当前 AI 服务商暂不支持云端 TTS 音轨合成，请先在设置中检查接口配置。'
+      );
     }
     const total = ep.cues.length;
     const nextCues: SubtitleCue[] = [];
@@ -856,9 +959,10 @@ export class MiraaStudioEngine {
         message: `正在生成本地音轨 ${i + 1} / ${total} 句…`,
       });
       const key = this.ttsCacheKey(cue.enText);
+      const fallbackKey = this.ttsTextFallbackKey(cue.enText);
       const spans = tokenizeWithSpans(cue.enText);
 
-      let persisted = await getPersistedAudioUri(key);
+      let persisted = await getPersistedAudioUri(key, fallbackKey);
       let calibratedTokens = cue.wordTokens;
       const alreadyAligned =
         persisted !== null &&
@@ -871,7 +975,7 @@ export class MiraaStudioEngine {
           let buf: ArrayBuffer | null = null;
           if (persisted === null) {
             buf = await synthesizeSentenceAudioBuffer(cue.enText, this.prefs.ai);
-            persisted = await persistAudioBuffer(key, buf);
+            persisted = await persistAudioBuffer(key, buf, fallbackKey);
           } else if (Platform.OS === 'web') {
             try {
               const resp = await fetch(persisted);

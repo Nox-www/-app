@@ -1308,6 +1308,7 @@ test('P12: Plan Sheet, Home, DailyTaskService, StudySession, Walkman, and Quiz r
     });
     const quizDataMod = loadTs('src/features/ext-quiz-spelling/quizData.ts', {
       '@core/database/repositories': h.repoMod,
+      '@core/database/starredWords': { listStarredWordIds: async () => [] },
       '@core/scheduler/DailyTaskService': dailySvc,
     });
 

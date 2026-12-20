@@ -651,7 +651,8 @@ test('markStudyListFirstStudied persists first_studied_date to sync_oplog idempo
   db.close();
 
   const homeSrc = readFileSync('app/(tabs)/index.tsx', 'utf8');
-  assert.match(homeSrc, /isRevealed=\{Boolean\(unmaskedIds\[item\.id\]\)\}/);
+  assert.match(homeSrc, /isRevealed:\s*Boolean\(unmaskedIds\[item\.word\.id\]\)/);
+  assert.match(homeSrc, /isRevealed=\{rowDisplay\.isRevealed\}/);
   assert.match(homeSrc, /await completeStudyUnit\(/);
   assert.ok(
     homeSrc.indexOf('await completeStudyUnit(') < homeSrc.indexOf("await eventBus.emit('session:finished'"),
