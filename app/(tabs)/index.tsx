@@ -335,6 +335,7 @@ export default function MainWordListScreen() {
   const bookListsRef = useRef<StudyList[]>([]);
   const reviewIntervalsRef = useRef<readonly number[]>([]);
   const masteredReturnDaysRef = useRef<readonly number[]>([]);
+  const [masteredReturnDays, setMasteredReturnDays] = useState<number[]>([]);
   const bookPlanStateRef = useRef<BookPlanState | null>(null);
   const autoAnchoredBookKeyRef = useRef<string>('');
   const manualDaySelectedForTodayRef = useRef<string | null>(null);
@@ -724,6 +725,7 @@ export default function MainWordListScreen() {
       if (reqSeq !== loadSeqRef.current) return;
       const reviewIntervals = scheduleBundle.offsets;
       masteredReturnDaysRef.current = scheduleBundle.masteredReturnDays;
+      setMasteredReturnDays(scheduleBundle.masteredReturnDays);
       if (restoredMode && restoredMode !== displayModeRef.current) {
         displayModeRef.current = restoredMode;
         setDisplayMode(restoredMode);
@@ -903,7 +905,14 @@ export default function MainWordListScreen() {
   const refreshCurrentUnitProgressInPlace = useCallback(async () => {
     const unit = activeUnitRef.current;
     const revKey = unitRevealKeyRef.current;
-    await hydrateSyncedHomeProgress(revKey);
+    const [, scheduleBundle] = await Promise.all([
+      hydrateSyncedHomeProgress(revKey),
+      loadScheduleBundle().catch(() => null),
+    ]);
+    if (scheduleBundle) {
+      masteredReturnDaysRef.current = scheduleBundle.masteredReturnDays;
+      setMasteredReturnDays(scheduleBundle.masteredReturnDays);
+    }
     if (!unit || unit.wordIds.length === 0) return;
     const [progMap, candidates] = await Promise.all([
       listProgressByWordIds(unit.wordIds), getWordsByIds(unit.wordIds),
@@ -911,6 +920,7 @@ export default function MainWordListScreen() {
     if (unitRevealKeyRef.current !== revKey) return;
     setProgressMap(progMap);
     const reconfirmedMap = persistedReconfirmedReturnByUnitKey[revKey] ?? {};
+    const activeReturnDays = scheduleBundle?.masteredReturnDays ?? masteredReturnDaysRef.current;
     const isVisibleWord = (wordId: string): boolean => {
       const isMastered = progMap[wordId]?.colorTag === 'mastered_green';
       if (!isMastered) return true;
@@ -918,7 +928,7 @@ export default function MainWordListScreen() {
         resolveMasteredReturnMilestone({
           unitKind: unit.kind,
           reviewOffset: unit.reviewOffset,
-          masteredReturnDays: masteredReturnDaysRef.current,
+          masteredReturnDays: activeReturnDays,
           isMastered: true,
           alreadyDismissedInUnit: Boolean(reconfirmedMap[wordId]),
         }) !== null
@@ -942,19 +952,24 @@ export default function MainWordListScreen() {
       setUnmaskedIds({});
       return;
     }
-    const unitLoadIdentity = `${unitRevealKey}:${planRevision}:${activeUnit.wordIds.join(',')}`;
-    const isSameLoadedUnit = loadedUnitKeyRef.current === unitLoadIdentity;
-
-    const [restoredMode, , freshStarred] = await Promise.all([
+    const [restoredMode, , freshStarred, scheduleBundle] = await Promise.all([
       ensureLocalMaskHydrated(),
       ensureLocalGroupLockHydrated(),
       loadStarredWordMap(true).catch(() => starredMapRef.current),
+      loadScheduleBundle().catch(() => null),
     ]);
     if (restoredMode && restoredMode !== displayModeRef.current) {
       displayModeRef.current = restoredMode;
       setDisplayMode(restoredMode);
     }
     setStarredMap(freshStarred);
+    const activeReturnDays = scheduleBundle?.masteredReturnDays ?? masteredReturnDaysRef.current;
+    if (scheduleBundle) {
+      masteredReturnDaysRef.current = scheduleBundle.masteredReturnDays;
+      setMasteredReturnDays(scheduleBundle.masteredReturnDays);
+    }
+    const unitLoadIdentity = `${unitRevealKey}:${planRevision}:${activeReturnDays.join(',')}:${activeUnit.wordIds.join(',')}`;
+    const isSameLoadedUnit = loadedUnitKeyRef.current === unitLoadIdentity;
     await hydrateSyncedHomeProgress(unitRevealKey);
     const [loadedWords, progMap] = await Promise.all([
       getWordsByIds(activeUnit.wordIds),
@@ -970,7 +985,7 @@ export default function MainWordListScreen() {
         resolveMasteredReturnMilestone({
           unitKind: activeUnit.kind,
           reviewOffset: activeUnit.reviewOffset,
-          masteredReturnDays: masteredReturnDaysRef.current,
+          masteredReturnDays: activeReturnDays,
           isMastered: true,
           alreadyDismissedInUnit: Boolean(reconfirmedMap[wordId]),
         }) !== null
@@ -1841,6 +1856,19 @@ export default function MainWordListScreen() {
     return rows;
   }, [displayMode, effectiveGroupLock, unmaskedIds, words]);
 
+  const activeUnitIncludesMasteredReturn = useMemo(
+    () =>
+      activeUnit
+        ? resolveMasteredReturnMilestone({
+            unitKind: activeUnit.kind,
+            reviewOffset: activeUnit.reviewOffset,
+            masteredReturnDays,
+            isMastered: true,
+          }) !== null
+        : false,
+    [activeUnit, masteredReturnDays]
+  );
+
   const toolActionOptions = useMemo<CapsuleExpandOption[]>(
     () => [
       {
@@ -1857,6 +1885,7 @@ export default function MainWordListScreen() {
                 !activeUnit?.list?.id && activeUnit?.wordIds?.length
                   ? activeUnit.wordIds.join(',')
                   : '',
+              includeMastered: activeUnitIncludesMasteredReturn ? '1' : '',
               unitLabel: activeUnit?.shortLabel ?? 'List 1',
             },
           }),
@@ -1874,6 +1903,7 @@ export default function MainWordListScreen() {
                 !activeUnit?.list?.id && activeUnit?.wordIds?.length
                   ? activeUnit.wordIds.join(',')
                   : '',
+              includeMastered: activeUnitIncludesMasteredReturn ? '1' : '',
             },
           }),
       },
@@ -1916,6 +1946,8 @@ export default function MainWordListScreen() {
     [
       activeUnit?.list?.id,
       activeUnit?.shortLabel,
+      activeUnit?.wordIds,
+      activeUnitIncludesMasteredReturn,
       cycleDisplayMode,
       displayMode,
       handleToggleGroupLockPress,
@@ -2163,6 +2195,7 @@ export default function MainWordListScreen() {
             customMeanings,
             starredMap,
             effectiveGroupLock,
+            masteredReturnDays,
           }}
           onContentSizeChange={() => {
             if (!focused.current) return;
@@ -2334,7 +2367,7 @@ export default function MainWordListScreen() {
                     ? resolveMasteredReturnMilestone({
                         unitKind: activeUnit.kind,
                         reviewOffset: activeUnit.reviewOffset,
-                        masteredReturnDays: masteredReturnDaysRef.current,
+                        masteredReturnDays,
                         isMastered: progressMap[item.word.id]?.colorTag === 'mastered_green',
                       })
                     : null

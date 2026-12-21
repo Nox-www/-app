@@ -48,6 +48,7 @@ export function ChoiceQuizScreen() {
     direction?: string;
     source?: string;
     wordIds?: string;
+    includeMastered?: string;
   }>();
   const settings = useAppStore((s) => s.settings);
   const planRevision = useAppStore((s) => s.planRevision);
@@ -131,6 +132,7 @@ export function ChoiceQuizScreen() {
             source: resolvedSource,
             listId: params.listId || null,
             wordIds: customIds,
+            includeMastered: params.includeMastered === '1',
             limit: null,
           },
           {
@@ -158,6 +160,7 @@ export function ChoiceQuizScreen() {
     };
   }, [
     clearAdvanceTimer,
+    params.includeMastered,
     params.listId,
     params.source,
     params.wordIds,

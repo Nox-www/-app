@@ -246,8 +246,10 @@ async function loadFromList(
   }
 
   const allWords = orderWordsByIds(list.wordIds, await getWordsByIds(list.wordIds));
-  // 与首页单元词表保持一致：自动排除已左滑标「熟」的单词（若全单元均已标熟则回退全集供复测）
-  const activeWords = await filterUnmasteredWithFallback(allWords);
+  // 与首页单元词表保持一致：常态排除熟词；熟词归位回顾节点（如第 7/15/30 天）则全量保留回归
+  const activeWords = request.includeMastered
+    ? allWords
+    : await filterUnmasteredWithFallback(allWords);
   const bookPool = await loadBookPool(list.bookId);
   const targets = applyLimit(activeWords, request.limit, MAX_LIST_ITEMS, options.shuffle);
 

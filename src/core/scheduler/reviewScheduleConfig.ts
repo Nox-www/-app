@@ -129,7 +129,7 @@ export function normalizeStoredSchedule(saved: StoredScheduleConfig | null): Loa
 
 /**
  * 判断某个已标「熟·移出」的单词在当前学习单元是否应当按里程碑自动归位回顾：
- * - 仅在复习单元（unitKind === 'review'）且当前复习节点（reviewOffset，如 7 / 15 / 30）命中 masteredReturnDays 时返回该天数；
+ * - 仅在复习单元（unitKind === 'mandatory_review' || unitKind === 'review'）且当前复习节点（reviewOffset，如 7 / 15 / 30）命中 masteredReturnDays 时返回该天数；
  * - 若用户已在本轮该复习单元中再次左滑确认「熟·移出」（alreadyDismissedInUnit === true），则本次不再展示。
  */
 export function resolveMasteredReturnMilestone(params: {
@@ -140,7 +140,7 @@ export function resolveMasteredReturnMilestone(params: {
   alreadyDismissedInUnit?: boolean;
 }): number | null {
   if (!params.isMastered || params.alreadyDismissedInUnit) return null;
-  if (params.unitKind !== 'review') return null;
+  if (params.unitKind !== 'mandatory_review' && params.unitKind !== 'review') return null;
   if (typeof params.reviewOffset !== 'number' || !Number.isFinite(params.reviewOffset)) return null;
   const offset = Math.round(params.reviewOffset);
   if (offset <= 0) return null;

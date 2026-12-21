@@ -128,6 +128,8 @@ export interface QuizRequest {
   listId: string | null;
   /** 自定义词 ID 列表（如首页加餐单元、词本自定义集合） */
   wordIds?: readonly string[] | null;
+  /** 熟词归位回顾节点（如第 7/15/30 天）开启时，保留熟词共同参与测验 */
+  includeMastered?: boolean;
   /** 本轮最多考多少个词；null 表示用默认上限 */
   limit: number | null;
 }

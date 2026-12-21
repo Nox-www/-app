@@ -394,7 +394,17 @@ test('reviewScheduleConfig persists masteredReturnDays and returns mastered word
   });
   assert.deepEqual(normalized.masteredReturnDays, [7, 15, 30]);
 
-  // Day 7 review of List 1 -> mastered word returns with milestone 7
+  // Day 7 review of List 1 -> mastered word returns with milestone 7 (real PlanUnit kind is 'mandatory_review')
+  assert.equal(
+    schedCfg.resolveMasteredReturnMilestone({
+      unitKind: 'mandatory_review',
+      reviewOffset: 7,
+      masteredReturnDays: [7, 15, 30],
+      isMastered: true,
+      alreadyDismissedInUnit: false,
+    }),
+    7
+  );
   assert.equal(
     schedCfg.resolveMasteredReturnMilestone({
       unitKind: 'review',
@@ -409,7 +419,7 @@ test('reviewScheduleConfig persists masteredReturnDays and returns mastered word
   // Day 2 review of List 1 -> stays hidden
   assert.equal(
     schedCfg.resolveMasteredReturnMilestone({
-      unitKind: 'review',
+      unitKind: 'mandatory_review',
       reviewOffset: 2,
       masteredReturnDays: [7, 15, 30],
       isMastered: true,
@@ -421,7 +431,7 @@ test('reviewScheduleConfig persists masteredReturnDays and returns mastered word
   // Once user swipes it left again during Day 7 review -> stays hidden for this review unit
   assert.equal(
     schedCfg.resolveMasteredReturnMilestone({
-      unitKind: 'review',
+      unitKind: 'mandatory_review',
       reviewOffset: 7,
       masteredReturnDays: [7, 15, 30],
       isMastered: true,
@@ -551,4 +561,167 @@ test('WebDavSyncEngine syncOnAppOpen throttles safely and syncOnExitIfDirty flus
   } finally {
     unsub();
   }
+});
+
+// ==========================================================
+// 6. Switching review schedule updates already-studied lists & Day 7/15/30 mastered return
+// ==========================================================
+
+test('Changing review schedule to 1/2/3/4/7/15/30 propagates 3/7/15/30 reviews to previously studied List 1-3 and Day 10 List 3 returns mastered words', () => {
+  const schedMod = loadTs('src/core/scheduler/EbbinghausScheduler.ts', {});
+  const flex = loadTs('src/core/scheduler/flexiblePlan.ts', {
+    './EbbinghausScheduler': schedMod,
+  });
+  const schedCfg = loadTs('src/core/scheduler/reviewScheduleConfig.ts', {
+    '../database/PluginKVStore': { PluginKVStore: { get: async () => null, set: async () => {} } },
+    '../database/schema': { CORE_PLUGIN_ID: '__core__' },
+    './EbbinghausScheduler': { ebbinghausScheduler: { setIntervalsDays() {} } },
+  });
+
+  const lists = Array.from({ length: 12 }, (_, i) => ({
+    id: `book_list_${i + 1}`,
+    bookId: 'book_5520',
+    listIndex: i + 1,
+    title: `List ${i + 1}`,
+    wordIds: Array.from({ length: 40 }, (_, w) => `l${i + 1}_w${w + 1}`),
+    completedReviewStages: [],
+    updatedAt: 1000,
+  }));
+
+  // Reproduce user's exact history:
+  // Day 1 (Dec 16): List 1 learned under [1,2,3,4]
+  // Day 2 (Dec 17): List 2 learned under [1,2,3,4], List 1 off=1 done
+  // Day 3 (Dec 20): List 3 learned under [1,2,4,7,15], List 2 off=1 & List 1 off=2 done
+  // Day 4 (Dec 21, today): active schedule switched to [1,2,3,4,7,15,30]
+  const state = flex.createEmptyBookPlanState('book_5520');
+  state.firstStudyCompletions['book_list_1'] = {
+    bookId: 'book_5520', roundId: 'r1', listId: 'book_list_1',
+    completedDay: 1, completedDate: '2026-12-16', completedAt: 1000,
+    source: 'home', intervalsSnapshot: [1, 2, 3, 4], deviceId: 'dev_1',
+  };
+  state.firstStudyCompletions['book_list_2'] = {
+    bookId: 'book_5520', roundId: 'r1', listId: 'book_list_2',
+    completedDay: 2, completedDate: '2026-12-17', completedAt: 2000,
+    source: 'home', intervalsSnapshot: [1, 2, 3, 4], deviceId: 'dev_1',
+  };
+  state.firstStudyCompletions['book_list_3'] = {
+    bookId: 'book_5520', roundId: 'r1', listId: 'book_list_3',
+    completedDay: 3, completedDate: '2026-12-20', completedAt: 3000,
+    source: 'home', intervalsSnapshot: [1, 2, 4, 7, 15], deviceId: 'dev_1',
+  };
+  state.reviewCompletions['book_list_1::0'] = {
+    bookId: 'book_5520', roundId: 'r1', listId: 'book_list_1',
+    stage: 0, offset: 1, dueDay: 2, completedDay: 2, completedDate: '2026-12-17', completedAt: 2100,
+    source: 'home', deviceId: 'dev_1',
+  };
+  state.reviewCompletions['book_list_1::1'] = {
+    bookId: 'book_5520', roundId: 'r1', listId: 'book_list_1',
+    stage: 1, offset: 2, dueDay: 3, completedDay: 3, completedDate: '2026-12-20', completedAt: 3100,
+    source: 'home', deviceId: 'dev_1',
+  };
+  state.reviewCompletions['book_list_2::0'] = {
+    bookId: 'book_5520', roundId: 'r1', listId: 'book_list_2',
+    stage: 0, offset: 1, dueDay: 3, completedDay: 3, completedDate: '2026-12-20', completedAt: 3200,
+    source: 'home', deviceId: 'dev_1',
+  };
+  state.checkIns['1'] = { bookId: 'book_5520', roundId: 'r1', day: 1, completedDate: '2026-12-16', completedAt: 1500, deviceId: 'dev_1' };
+  state.checkIns['2'] = { bookId: 'book_5520', roundId: 'r1', day: 2, completedDate: '2026-12-17', completedAt: 2500, deviceId: 'dev_1' };
+  state.checkIns['3'] = { bookId: 'book_5520', roundId: 'r1', day: 3, completedDate: '2026-12-20', completedAt: 3500, deviceId: 'dev_1' };
+
+  const newIntervals = [1, 2, 3, 4, 7, 15, 30];
+  const proj = flex.projectFutureDays({
+    state,
+    lists,
+    activeReviewIntervals: newIntervals,
+    dailyNewListQuota: 1,
+    todayKey: '2026-12-21',
+  });
+  assert.equal(proj.activeDay, 4);
+
+  const rowAt = (d) => proj.rows.find((r) => r.day === d);
+  const reviewsOn = (d) =>
+    (rowAt(d)?.allReviewItems ?? []).map((it) => `${it.label}@${it.offset}`);
+
+  // Day 6: List 3 MUST appear in 3天后 (fixes the missing '-' gap!)
+  assert.ok(reviewsOn(6).includes('List3@3'), `Day 6 missing List3@3: ${reviewsOn(6).join(', ')}`);
+  assert.ok(reviewsOn(6).includes('List2@4'), `Day 6 missing List2@4: ${reviewsOn(6).join(', ')}`);
+
+  // Day 8, 16, 31: List 1 MUST appear in 7天后, 15天后, 30天后!
+  assert.ok(reviewsOn(8).includes('List1@7'), `Day 8 missing List1@7: ${reviewsOn(8).join(', ')}`);
+  assert.ok(reviewsOn(16).includes('List1@15'), `Day 16 missing List1@15: ${reviewsOn(16).join(', ')}`);
+  assert.ok(reviewsOn(31).includes('List1@30'), `Day 31 missing List1@30: ${reviewsOn(31).join(', ')}`);
+
+  // Day 9, 17, 32: List 2 MUST appear in 7天后, 15天后, 30天后!
+  assert.ok(reviewsOn(9).includes('List2@7'), `Day 9 missing List2@7: ${reviewsOn(9).join(', ')}`);
+  assert.ok(reviewsOn(17).includes('List2@15'), `Day 17 missing List2@15: ${reviewsOn(17).join(', ')}`);
+  assert.ok(reviewsOn(32).includes('List2@30'), `Day 32 missing List2@30: ${reviewsOn(32).join(', ')}`);
+
+  // Day 10, 18, 33: List 3 MUST appear in 7天后, 15天后, 30天后!
+  assert.ok(reviewsOn(10).includes('List3@7'), `Day 10 missing List3@7: ${reviewsOn(10).join(', ')}`);
+  assert.ok(reviewsOn(18).includes('List3@15'), `Day 18 missing List3@15: ${reviewsOn(18).join(', ')}`);
+  assert.ok(reviewsOn(33).includes('List3@30'), `Day 33 missing List3@30: ${reviewsOn(33).join(', ')}`);
+
+  // Day 10 Home PlanUnit for List 3 (7天后): mastered words MUST return!
+  const day10Plan = flex.buildDayPlan({
+    state,
+    lists,
+    day: 10,
+    activeDay: 4,
+    activeReviewIntervals: newIntervals,
+    dailyNewListQuota: 1,
+  });
+  const list3Day7Unit = day10Plan.units.find(
+    (u) => u.listId === 'book_list_3' && u.reviewOffset === 7
+  );
+  assert.ok(list3Day7Unit, 'Day 10 must contain List 3 (7天后) unit');
+  assert.equal(list3Day7Unit.kind, 'mandatory_review');
+  assert.equal(
+    schedCfg.resolveMasteredReturnMilestone({
+      unitKind: list3Day7Unit.kind,
+      reviewOffset: list3Day7Unit.reviewOffset,
+      masteredReturnDays: [7, 15, 30],
+      isMastered: true,
+    }),
+    7,
+    'Mastered words in List 3 (7天后) MUST return on Day 10'
+  );
+
+  // Day 4 Home PlanUnit for List 3 (1天后): mastered words stay hidden
+  const day4Plan = flex.buildDayPlan({
+    state,
+    lists,
+    day: 4,
+    activeDay: 4,
+    activeReviewIntervals: newIntervals,
+    dailyNewListQuota: 1,
+  });
+  const list3Day1Unit = day4Plan.units.find(
+    (u) => u.listId === 'book_list_3' && u.reviewOffset === 1
+  );
+  assert.ok(list3Day1Unit);
+  assert.equal(
+    schedCfg.resolveMasteredReturnMilestone({
+      unitKind: list3Day1Unit.kind,
+      reviewOffset: list3Day1Unit.reviewOffset,
+      masteredReturnDays: [7, 15, 30],
+      isMastered: true,
+    }),
+    null,
+    'Mastered words in List 3 (1天后) must remain hidden'
+  );
+
+  // Switching back to shorter schedule [1,2,3,4] removes future uncompleted 7/15/30 reviews cleanly
+  const sprintProj = flex.projectFutureDays({
+    state,
+    lists,
+    activeReviewIntervals: [1, 2, 3, 4],
+    dailyNewListQuota: 1,
+    todayKey: '2026-12-21',
+  });
+  const sprintDay10 = sprintProj.rows.find((r) => r.day === 10)?.allReviewItems ?? [];
+  assert.equal(
+    sprintDay10.some((it) => it.offset === 7),
+    false,
+    'Switching back to [1,2,3,4] removes uncompleted 7-day reviews'
+  );
 });

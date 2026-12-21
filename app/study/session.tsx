@@ -87,7 +87,9 @@ export default function StudySessionScreen() {
     unitLabel?: string;
     source?: string;
     wordIds?: string;
+    includeMastered?: string;
   }>();
+  const includeMastered = params.includeMastered === '1';
   const settings = useAppStore((state) => state.settings);
   const planRevision = useAppStore((state) => state.planRevision);
   const hydratePrefs = useStudyPrefsStore((state) => state.hydrate);
@@ -315,10 +317,14 @@ export default function StudySessionScreen() {
             getWordsByIds(target.wordIds),
             listAllWordProgress(),
           ]);
-          const masteredSet = new Set(
-            allProg.filter((p) => p.colorTag === 'mastered_green').map((p) => p.wordId)
-          );
-          words = loaded.filter((w) => !masteredSet.has(w.id));
+          if (includeMastered) {
+            words = loaded;
+          } else {
+            const masteredSet = new Set(
+              allProg.filter((p) => p.colorTag === 'mastered_green').map((p) => p.wordId)
+            );
+            words = loaded.filter((w) => !masteredSet.has(w.id));
+          }
         }
       }
 
@@ -334,7 +340,7 @@ export default function StudySessionScreen() {
     } finally {
       setLoading(false);
     }
-  }, [customWordIds]);
+  }, [customWordIds, includeMastered]);
 
   useEffect(() => {
     const isSpecialUnit =

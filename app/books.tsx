@@ -1869,7 +1869,7 @@ const styles = StyleSheet.create({
     alignItems: 'flex-start',
   },
   colCell: {
-    width: 62,
+    width: 64,
     textAlign: 'center',
   },
   dayCellText: {

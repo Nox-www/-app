@@ -765,15 +765,82 @@ function collectPriorCarryOverListIds(
   return candidates.map((c) => c.listId);
 }
 
-/** 计算某 Day `day` 到期的全部复习任务（基于每个首学完成 List 自身保存的 intervalsSnapshot） */
+function getMaxCheckedInDay(state: BookPlanState): number {
+  let maxDay = 0;
+  for (const ci of Object.values(state.checkIns)) {
+    if (isDateKey(ci.completedDate) && ci.day > maxDay) {
+      maxDay = ci.day;
+    }
+  }
+  return maxDay;
+}
+
+/** 当前生效复习节奏优先覆盖未完成的后续节点；仅在未提供有效节奏时退回首学快照 */
+function resolveEffectiveReviewOffsets(
+  comp: FirstStudyCompletionFact,
+  activeReviewIntervals?: readonly number[]
+): number[] {
+  const active = activeReviewIntervals ? sanitizeIntervals(activeReviewIntervals) : [];
+  if (active.length > 0) return active;
+  return sanitizeIntervals(comp.intervalsSnapshot);
+}
+
+/** 按 offset 精确查找已完成复习（跨节奏调整避免重复要求或漏判），并为新节点分配零冲突 stage 槽位 */
+function resolveReviewStageForOffset(
+  state: BookPlanState,
+  listId: string,
+  offset: number,
+  preferredStage: number
+): { stage: number; done: ReviewCompletionFact | null } {
+  for (const fact of Object.values(state.reviewCompletions)) {
+    if (fact.listId === listId && fact.offset === offset) {
+      return { stage: fact.stage, done: fact };
+    }
+  }
+  const atPreferred = state.reviewCompletions[reviewFactId(listId, preferredStage)];
+  if (!atPreferred) {
+    return { stage: preferredStage, done: null };
+  }
+  if (!(atPreferred.offset > 0)) {
+    return { stage: preferredStage, done: atPreferred };
+  }
+  let candidate = preferredStage + 1;
+  while (state.reviewCompletions[reviewFactId(listId, candidate)]) {
+    candidate += 1;
+  }
+  return { stage: candidate, done: null };
+}
+
+/** 按 (listId, stage) 或 (listId, offset) 识别某条复习任务是否已完成 */
+function findReviewCompletionForRef(
+  state: BookPlanState,
+  rev: ReviewTaskRef
+): ReviewCompletionFact | null {
+  const exact = state.reviewCompletions[reviewFactId(rev.listId, rev.stage)];
+  if (exact && (!(exact.offset > 0) || exact.offset === rev.offset)) {
+    return exact;
+  }
+  if (rev.offset > 0) {
+    for (const fact of Object.values(state.reviewCompletions)) {
+      if (fact.listId === rev.listId && fact.offset === rev.offset) {
+        return fact;
+      }
+    }
+  }
+  return null;
+}
+
+/** 计算某 Day `day` 到期的全部复习任务（已学 List 自动同步跟随最新生效的 activeReviewIntervals） */
 function computeDueReviewsForDay(
   state: BookPlanState,
   day: number,
   byId: ReadonlyMap<string, { list: StudyList; idx: number }>,
-  includeAlreadyCompletedOnThisDay: boolean
+  includeAlreadyCompletedOnThisDay: boolean,
+  activeReviewIntervals?: readonly number[]
 ): ReviewTaskRef[] {
   const results: ReviewTaskRef[] = [];
-  const seen = new Set<string>();
+  const seenOffsetKey = new Set<string>();
+  const maxCheckedInDay = getMaxCheckedInDay(state);
 
   const completions = Object.values(state.firstStudyCompletions)
     .filter((f) => byId.has(f.listId) && f.completedDay < day)
@@ -784,36 +851,50 @@ function computeDueReviewsForDay(
     });
 
   for (const comp of completions) {
-    const offsets = sanitizeIntervals(comp.intervalsSnapshot);
-    for (let stage = 0; stage < offsets.length; stage += 1) {
-      const offset = offsets[stage];
+    const offsets = resolveEffectiveReviewOffsets(comp, activeReviewIntervals);
+    const snapshotSet = new Set(sanitizeIntervals(comp.intervalsSnapshot));
+    for (let idx = 0; idx < offsets.length; idx += 1) {
+      const offset = offsets[idx];
       const dueDay = comp.completedDay + offset;
       if (dueDay > day) continue;
-      const done = state.reviewCompletions[reviewFactId(comp.listId, stage)];
+      const { stage, done } = resolveReviewStageForOffset(state, comp.listId, offset, idx);
+      const offKey = `${comp.listId}::off:${offset}`;
       if (done) {
-        if (includeAlreadyCompletedOnThisDay && done.completedDay === day) {
-          const uid = reviewUnitId(comp.listId, stage);
-          if (!seen.has(uid)) {
-            seen.add(uid);
-            results.push({ listId: comp.listId, stage, offset, dueDay, unitId: uid });
-          }
+        if (includeAlreadyCompletedOnThisDay && done.completedDay === day && !seenOffsetKey.has(offKey)) {
+          seenOffsetKey.add(offKey);
+          results.push({
+            listId: comp.listId,
+            stage,
+            offset,
+            dueDay,
+            unitId: reviewUnitId(comp.listId, stage),
+          });
         }
         continue;
       }
+      // 若某个新追加的复习节点在已打卡历史日之前就已过期，且原节奏本不包含它，则不追溯补债
+      if (dueDay <= maxCheckedInDay && !snapshotSet.has(offset)) {
+        continue;
+      }
       // 到期（dueDay <= day）且尚未完成 -> 补入当日必做复习
-      const uid = reviewUnitId(comp.listId, stage);
-      if (!seen.has(uid)) {
-        seen.add(uid);
-        results.push({ listId: comp.listId, stage, offset, dueDay, unitId: uid });
+      if (!seenOffsetKey.has(offKey)) {
+        seenOffsetKey.add(offKey);
+        results.push({
+          listId: comp.listId,
+          stage,
+          offset,
+          dueDay,
+          unitId: reviewUnitId(comp.listId, stage),
+        });
       }
     }
   }
 
-  // 稳定排序：按词书内 List 顺序，再按阶段
+  // 稳定排序：按词书内 List 顺序，再按间隔天数 / 阶段
   results.sort((a, b) => {
     const ia = byId.get(a.listId)?.idx ?? 0;
     const ib = byId.get(b.listId)?.idx ?? 0;
-    return ia - ib || a.stage - b.stage;
+    return ia - ib || a.offset - b.offset || a.stage - b.stage;
   });
   return results;
 }
@@ -911,25 +992,35 @@ export function reconcileBookPlanState(params: {
         }
       }
 
-      // 合并当日到期且未完成（或今天刚完成）的复习
-      const dueNow = computeDueReviewsForDay(next, day, byId, true);
-      const revByUnit = new Map<string, ReviewTaskRef>();
+      // 合并当日到期且未完成（或今天刚完成）的复习；若用户已切换复习节奏，则按新节奏重建未完成复习项
+      const dueNow = computeDueReviewsForDay(next, day, byId, true, intervals);
+      const currentScheduleVer = scheduleVersionFromIntervals(intervals);
+      const scheduleChanged =
+        intervals.length > 0 &&
+        Boolean(sheet.scheduleVersion) &&
+        sheet.scheduleVersion !== currentScheduleVer;
+      const revByKey = new Map<string, ReviewTaskRef>();
       for (const r of sheet.mandatoryReviews) {
         if (!byId.has(r.listId)) continue;
-        // 若该阶段已在更早 Day 完成，则不重复要求
-        const revDone = next.reviewCompletions[reviewFactId(r.listId, r.stage)];
+        const revDone = findReviewCompletionForRef(next, r);
         if (revDone && revDone.completedDay < day) continue;
-        revByUnit.set(r.unitId, { ...r });
-      }
-      for (const r of dueNow) {
-        if (!revByUnit.has(r.unitId)) {
-          revByUnit.set(r.unitId, r);
+        // 节奏切换后：今天已完成的历史复习保留展示，未完成的改由新节奏 dueNow 决定
+        if (scheduleChanged && (!revDone || revDone.completedDay !== day)) continue;
+        const rk = `${r.listId}::off:${r.offset}`;
+        if (!revByKey.has(rk)) {
+          revByKey.set(rk, { ...r });
         }
       }
-      const nextReviews = Array.from(revByUnit.values()).sort((a, b) => {
+      for (const r of dueNow) {
+        const rk = `${r.listId}::off:${r.offset}`;
+        if (!revByKey.has(rk)) {
+          revByKey.set(rk, r);
+        }
+      }
+      const nextReviews = Array.from(revByKey.values()).sort((a, b) => {
         const ia = byId.get(a.listId)?.idx ?? 0;
         const ib = byId.get(b.listId)?.idx ?? 0;
-        return ia - ib || a.stage - b.stage;
+        return ia - ib || a.offset - b.offset || a.stage - b.stage;
       });
 
       const changedNew =
@@ -937,7 +1028,11 @@ export function reconcileBookPlanState(params: {
         keptNewIds.some((id, idx) => id !== sheet.mandatoryNewListIds[idx]);
       const changedRev =
         nextReviews.length !== sheet.mandatoryReviews.length ||
-        nextReviews.some((r, idx) => r.unitId !== sheet.mandatoryReviews[idx]?.unitId);
+        nextReviews.some(
+          (r, idx) =>
+            r.unitId !== sheet.mandatoryReviews[idx]?.unitId ||
+            r.offset !== sheet.mandatoryReviews[idx]?.offset
+        );
 
       const cleanedConflicts = (sheet.conflictCarryOverListIds ?? []).filter(
         (cid) => byId.has(cid) && !next.firstStudyCompletions[cid] && !seenNew.has(cid)
@@ -946,13 +1041,13 @@ export function reconcileBookPlanState(params: {
         cleanedConflicts.length !== (sheet.conflictCarryOverListIds ?? []).length ||
         cleanedConflicts.some((id, idx) => id !== (sheet.conflictCarryOverListIds ?? [])[idx]);
 
-      if (changedNew || changedRev || changedConflicts) {
+      if (changedNew || changedRev || changedConflicts || scheduleChanged) {
         next.daySheets[String(day)] = {
           ...sheet,
           mandatoryNewListIds: keptNewIds,
           conflictCarryOverListIds: cleanedConflicts,
           mandatoryReviews: nextReviews,
-          scheduleVersion: sheet.scheduleVersion || scheduleVersionFromIntervals(intervals),
+          scheduleVersion: currentScheduleVer || sheet.scheduleVersion,
         };
         updatedSheetDays.push(day);
       }
@@ -982,7 +1077,7 @@ export function reconcileBookPlanState(params: {
 
         if (allDone) {
           for (const rev of finalSheet.mandatoryReviews) {
-            const comp = next.reviewCompletions[reviewFactId(rev.listId, rev.stage)];
+            const comp = findReviewCompletionForRef(next, rev);
             if (!comp) {
               allDone = false;
               break;
@@ -1026,7 +1121,8 @@ function computeMandatoryPreviewForUnsavedDay(
   day: number,
   sortedLists: readonly StudyList[],
   byId: ReadonlyMap<string, { list: StudyList; idx: number }>,
-  quota: number
+  quota: number,
+  activeReviewIntervals?: readonly number[]
 ): { mandatoryNewListIds: string[]; mandatoryReviews: ReviewTaskRef[] } {
   const saved = state.daySheets[String(day)];
   if (saved) {
@@ -1055,22 +1151,34 @@ function computeMandatoryPreviewForUnsavedDay(
     }
   }
 
-  const mandatoryReviews = computeDueReviewsForDay(state, day, byId, true);
+  const mandatoryReviews = computeDueReviewsForDay(
+    state,
+    day,
+    byId,
+    true,
+    activeReviewIntervals
+  );
   return { mandatoryNewListIds, mandatoryReviews };
 }
 
 /** 找出所有已完成首学但尚有未完成复习阶段的最晚到期 Day */
 function findMaxPendingReviewDueDay(
   state: BookPlanState,
-  byId: ReadonlyMap<string, { list: StudyList; idx: number }>
+  byId: ReadonlyMap<string, { list: StudyList; idx: number }>,
+  activeReviewIntervals?: readonly number[]
 ): number {
   let maxDay = 0;
+  const maxCheckedInDay = getMaxCheckedInDay(state);
   for (const comp of Object.values(state.firstStudyCompletions)) {
     if (!byId.has(comp.listId)) continue;
-    const offsets = sanitizeIntervals(comp.intervalsSnapshot);
-    for (let stage = 0; stage < offsets.length; stage += 1) {
-      if (state.reviewCompletions[reviewFactId(comp.listId, stage)]) continue;
-      const dueDay = comp.completedDay + offsets[stage];
+    const offsets = resolveEffectiveReviewOffsets(comp, activeReviewIntervals);
+    const snapshotSet = new Set(sanitizeIntervals(comp.intervalsSnapshot));
+    for (let idx = 0; idx < offsets.length; idx += 1) {
+      const offset = offsets[idx];
+      const { done } = resolveReviewStageForOffset(state, comp.listId, offset, idx);
+      if (done) continue;
+      const dueDay = comp.completedDay + offset;
+      if (dueDay <= maxCheckedInDay && !snapshotSet.has(offset)) continue;
       if (dueDay > maxDay) maxDay = dueDay;
     }
   }
@@ -1096,16 +1204,17 @@ export function computeFlexibleActiveDay(params: {
   lastCompletedDay: number;
   lastCompletedDate: string | null;
 } {
-  const { state, lists, dailyNewListQuota, todayKey } = params;
+  const { state, lists, activeReviewIntervals, dailyNewListQuota, todayKey } = params;
   const sortedLists = sortStudyLists(lists);
   const byId = listOrderMap(sortedLists);
   const quota = normalizeQuota(dailyNewListQuota);
+  const intervals = sanitizeIntervals(activeReviewIntervals);
 
   if (sortedLists.length === 0) {
     return { activeDay: 1, lastCompletedDay: 0, lastCompletedDate: null };
   }
 
-  const maxPendingReviewDay = findMaxPendingReviewDueDay(state, byId);
+  const maxPendingReviewDay = findMaxPendingReviewDueDay(state, byId, intervals);
   const hasUncompletedNewLists = sortedLists.some((l) => !state.firstStudyCompletions[l.id]);
   const safetyCap = Math.max(400, sortedLists.length * 2 + maxPendingReviewDay + 365);
 
@@ -1125,7 +1234,14 @@ export function computeFlexibleActiveDay(params: {
       continue;
     }
 
-    const preview = computeMandatoryPreviewForUnsavedDay(state, day, sortedLists, byId, quota);
+    const preview = computeMandatoryPreviewForUnsavedDay(
+      state,
+      day,
+      sortedLists,
+      byId,
+      quota,
+      intervals
+    );
     const hasMandatory =
       preview.mandatoryNewListIds.length > 0 || preview.mandatoryReviews.length > 0;
     if (hasMandatory) {
@@ -1218,7 +1334,8 @@ export function previewAppend(params: {
     activeDay,
     sortedLists,
     byId,
-    quota
+    quota,
+    intervals
   );
   for (const lid of mandatoryPreview.mandatoryNewListIds) {
     occupied.add(lid);
@@ -1328,7 +1445,8 @@ export function buildDayPlan(input: BuildDayPlanInput): BuiltDayPlan {
       safeDay,
       sortedLists,
       byId,
-      quota
+      quota,
+      intervals
     );
     mandatoryNewListIds = preview.mandatoryNewListIds;
     mandatoryReviews = preview.mandatoryReviews;
@@ -1379,7 +1497,7 @@ export function buildDayPlan(input: BuildDayPlanInput): BuiltDayPlan {
     const entry = byId.get(rev.listId);
     if (!entry) continue;
     const short = formatListShortTitle(entry.list, entry.idx);
-    const done = Boolean(state.reviewCompletions[reviewFactId(rev.listId, rev.stage)]);
+    const done = Boolean(findReviewCompletionForRef(state, rev));
     mandatoryUnits.push({
       id: rev.unitId,
       label: `${short} (${rev.offset}天后)`,
@@ -1558,17 +1676,34 @@ function simulateDaysFromState(params: {
   const quota = normalizeQuota(dailyNewListQuota);
   const intervals = sanitizeIntervals(activeReviewIntervals);
   const maxInterval = intervals.length > 0 ? intervals[intervals.length - 1] : 0;
+  const maxCheckedInDay = getMaxCheckedInDay(state);
 
-  // 内存模拟状态（从真实事实初始化，绝不修改外部 state）
-  const simFirst = new Map<string, { completedDay: number; intervals: number[] }>();
+  // 内存模拟状态（从真实事实初始化，绝不修改外部 state；已学 List 未完成的后续复习跟随最新 activeReviewIntervals）
+  const simFirst = new Map<
+    string,
+    { completedDay: number; intervals: number[]; snapshotSet: Set<number> }
+  >();
   for (const comp of Object.values(state.firstStudyCompletions)) {
     if (!byId.has(comp.listId)) continue;
+    const snap = sanitizeIntervals(comp.intervalsSnapshot);
     simFirst.set(comp.listId, {
       completedDay: comp.completedDay,
-      intervals: sanitizeIntervals(comp.intervalsSnapshot),
+      intervals: resolveEffectiveReviewOffsets(comp, intervals),
+      snapshotSet: new Set(snap),
     });
   }
-  const simRevDone = new Set<string>(Object.keys(state.reviewCompletions));
+  const simRevDoneOffsets = new Set<string>();
+  for (const fact of Object.values(state.reviewCompletions)) {
+    if (fact.offset > 0) {
+      simRevDoneOffsets.add(`${fact.listId}::off:${fact.offset}`);
+    } else {
+      const comp = state.firstStudyCompletions[fact.listId];
+      const fallbackOff = comp ? sanitizeIntervals(comp.intervalsSnapshot)[fact.stage] : undefined;
+      if (typeof fallbackOff === 'number' && fallbackOff > 0) {
+        simRevDoneOffsets.add(`${fact.listId}::off:${fallbackOff}`);
+      }
+    }
+  }
 
   const days: SimulatedDayData[] = [];
   const dayMap = new Map<number, SimulatedDayData>();
@@ -1582,7 +1717,14 @@ function simulateDaysFromState(params: {
       mandatoryNewListIds = saved.mandatoryNewListIds.filter((id) => byId.has(id));
       mandatoryReviews = saved.mandatoryReviews.filter((r) => byId.has(r.listId));
     } else {
-      const p = computeMandatoryPreviewForUnsavedDay(state, d, sortedLists, byId, quota);
+      const p = computeMandatoryPreviewForUnsavedDay(
+        state,
+        d,
+        sortedLists,
+        byId,
+        quota,
+        intervals
+      );
       mandatoryNewListIds = p.mandatoryNewListIds;
       mandatoryReviews = p.mandatoryReviews;
     }
@@ -1627,11 +1769,17 @@ function simulateDaysFromState(params: {
     if (d === activeDay) {
       for (const lid of mandatoryNewListIds) {
         if (!simFirst.has(lid)) {
-          simFirst.set(lid, { completedDay: d, intervals });
+          simFirst.set(lid, {
+            completedDay: d,
+            intervals,
+            snapshotSet: new Set(intervals),
+          });
         }
       }
       for (const rev of mandatoryReviews) {
-        simRevDone.add(reviewFactId(rev.listId, rev.stage));
+        if (rev.offset > 0) {
+          simRevDoneOffsets.add(`${rev.listId}::off:${rev.offset}`);
+        }
       }
     }
   }
@@ -1664,8 +1812,12 @@ function simulateDaysFromState(params: {
 
   const hasPendingSimulatedReviews = (): boolean => {
     for (const [lid, info] of simFirst.entries()) {
-      for (let stage = 0; stage < info.intervals.length; stage += 1) {
-        if (!simRevDone.has(reviewFactId(lid, stage))) return true;
+      for (let idx = 0; idx < info.intervals.length; idx += 1) {
+        const offset = info.intervals[idx];
+        if (simRevDoneOffsets.has(`${lid}::off:${offset}`)) continue;
+        const dueDay = info.completedDay + offset;
+        if (dueDay <= maxCheckedInDay && !info.snapshotSet.has(offset)) continue;
+        return true;
       }
     }
     return false;
@@ -1718,12 +1870,14 @@ function simulateDaysFromState(params: {
     // 收集当日到期复习（dueDay <= d 且未在模拟中完成）
     const mandatoryReviews: ReviewTaskRef[] = [];
     for (const [lid, info] of simFirst.entries()) {
-      for (let stage = 0; stage < info.intervals.length; stage += 1) {
-        const rKey = reviewFactId(lid, stage);
-        if (simRevDone.has(rKey)) continue;
-        const offset = info.intervals[stage];
+      for (let idx = 0; idx < info.intervals.length; idx += 1) {
+        const offset = info.intervals[idx];
+        const offKey = `${lid}::off:${offset}`;
+        if (simRevDoneOffsets.has(offKey)) continue;
         const dueDay = info.completedDay + offset;
+        if (dueDay <= maxCheckedInDay && !info.snapshotSet.has(offset)) continue;
         if (dueDay <= d) {
+          const { stage } = resolveReviewStageForOffset(state, lid, offset, idx);
           mandatoryReviews.push({
             listId: lid,
             stage,
@@ -1737,7 +1891,7 @@ function simulateDaysFromState(params: {
     mandatoryReviews.sort((a, b) => {
       const ia = byId.get(a.listId)?.idx ?? 0;
       const ib = byId.get(b.listId)?.idx ?? 0;
-      return ia - ib || a.stage - b.stage;
+      return ia - ib || a.offset - b.offset || a.stage - b.stage;
     });
 
     const row: SimulatedDayData = {
@@ -1752,10 +1906,14 @@ function simulateDaysFromState(params: {
 
     // 模拟当天完成
     for (const lid of mandatoryNewListIds) {
-      simFirst.set(lid, { completedDay: d, intervals });
+      simFirst.set(lid, {
+        completedDay: d,
+        intervals,
+        snapshotSet: new Set(intervals),
+      });
     }
     for (const rev of mandatoryReviews) {
-      simRevDone.add(reviewFactId(rev.listId, rev.stage));
+      simRevDoneOffsets.add(`${rev.listId}::off:${rev.offset}`);
     }
 
     if (maxTargetDay !== undefined && d >= maxTargetDay && !canAssignNew && !hasPendingSimulatedReviews()) {

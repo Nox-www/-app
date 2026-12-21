@@ -50,7 +50,12 @@ import {
 export function SpellingDictationScreen() {
   const theme = useAppTheme();
   const router = useRouter();
-  const params = useLocalSearchParams<{ listId?: string; source?: string; wordIds?: string }>();
+  const params = useLocalSearchParams<{
+    listId?: string;
+    source?: string;
+    wordIds?: string;
+    includeMastered?: string;
+  }>();
   const settings = useAppStore((s) => s.settings);
   const planRevision = useAppStore((s) => s.planRevision);
   const accent = settings.accent;
@@ -131,6 +136,7 @@ export function SpellingDictationScreen() {
             source: resolvedSource,
             listId: params.listId || null,
             wordIds: customIds,
+            includeMastered: params.includeMastered === '1',
             limit: null,
           },
           {
@@ -157,6 +163,7 @@ export function SpellingDictationScreen() {
   }, [
     clearAdvanceTimer,
     hydratePrefs,
+    params.includeMastered,
     params.listId,
     params.source,
     params.wordIds,

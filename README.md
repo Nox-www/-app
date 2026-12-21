@@ -1,12 +1,12 @@
 <div align="center">
 
-# Parro v4.2
+# Parro v4.2.1
 
 **像云朵一样轻的全离线优先英语学习台 · 极简刷词 × 分组锁定与星标生词 × 原生抽轨双语精听 × 随身听**
 
 [![Latest Release](https://img.shields.io/github/v/release/Nox-www/-app?label=Android%20APK&color=5B9BD5&style=flat-square)](https://github.com/Nox-www/-app/releases/latest)
 [![Build Android APK](https://img.shields.io/github/actions/workflow/status/Nox-www/-app/release-apk.yml?label=APK%20Build&style=flat-square)](https://github.com/Nox-www/-app/actions/workflows/release-apk.yml)
-[![Version](https://img.shields.io/badge/Version-v4.2-3D79AE?style=flat-square)](https://github.com/Nox-www/-app/releases/latest)
+[![Version](https://img.shields.io/badge/Version-v4.2.1-3D79AE?style=flat-square)](https://github.com/Nox-www/-app/releases/latest)
 [![Expo SDK](https://img.shields.io/badge/Expo%20SDK-58-4630EB?style=flat-square)](https://expo.dev)
 [![React Native](https://img.shields.io/badge/React%20Native-0.88-61DAFB?style=flat-square)](https://reactnative.dev)
 [![TypeScript](https://img.shields.io/badge/TypeScript-6.0-3178C6?style=flat-square)](https://www.typescriptlang.org)
