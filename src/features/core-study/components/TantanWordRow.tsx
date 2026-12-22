@@ -1,16 +1,19 @@
 /**
  * src/features/core-study/components/TantanWordRow.tsx
  * --------------------------------------------------------
- * Parro v3.01 单词行卡片（Web HTTP 鼠标/触控 + Android/iOS 原生全端丝滑左右滑）：
+ * Parro 单词行卡片（Web HTTP 鼠标/触控 + Android/iOS 原生全端丝滑左右滑）：
  *   - 改用 PanResponder 驱动 Reanimated translateX（彻底解决 HTTP Web 端无法左右滑问题）
- *   - 左滑（熟）：超过 1/3 宽度自动标熟并将卡片平滑滑出列表，下方单词自动重排
- *   - 右滑（不熟 + 经典三功能）：轻滑 < 1/3 露出「标记-1 | 编辑 | 生词」；超过 1/3 自动标「不熟 +1」并回弹
+ *   - 左滑：固定从左至右显示「本轮移除」「熟·移除」（「熟·移除」始终在最右侧）
+ *       · 轻度左滑：展开两个操作按钮由用户手动选择
+ *       · 深度左滑：快捷触发「本轮移除」二次确认弹窗（任何情况下绝不快捷触发「熟·移除」）
+ *       · 分组锁定 / 星标生词组期间：隐藏「本轮移除」、禁用深度左滑，仅保留最右侧「熟·移除」手动点击
+ *   - 右滑：轻滑露出「标记-1 | 编辑 | 星标」
  *   - 滑动时卡片保持 16px R 角与 1px 边框，底层操作色块无缝铺满，两边框之间 0 空白缝隙
  *   - 全局单行互斥：任一时刻仅允许一个单词行展开
  */
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Alert, PanResponder, Platform, Pressable, StyleSheet, Text, View } from 'react-native';
+import { PanResponder, Platform, Pressable, StyleSheet, Text, View } from 'react-native';
 import Animated, {
   Easing,
   FadeIn,
@@ -60,7 +63,11 @@ export interface TantanWordRowProps {
   onToggleStar?: (word: Word) => void;
   /** 行唯一侧滑键（分组锁定模式下同一词在原组与星标组分别独立侧滑） */
   swipeKey?: string;
-  /** 左滑标「熟」：滑出列表并重新排列 */
+  /** 是否允许「本轮移除」（分组锁定与星标生词组传 false，仅保留最右侧「熟·移除」） */
+  allowRoundDismiss?: boolean;
+  /** 本轮移除确认完成回调（仅从当前轮次隐藏，不修改熟词/不熟度/星标状态） */
+  onRoundDismiss?: (word: Word) => void;
+  /** 左滑点击「熟·移除」并确认后的回调：标熟移出列表并重新排列 */
   onMasterAndDismiss: (word: Word) => void;
   /** 若该词属于熟词定期回流回顾（如第 7/15/30 天回归），展示柔和回归提示标签 */
   returnedMilestoneDay?: number | null;
@@ -71,9 +78,6 @@ export interface TantanWordRowProps {
 const CIRCLED_NUMS = ['', '①', '②', '③', '④', '⑤', '⑥', '⑦', '⑧', '⑨', '⑩'] as const;
 const ROW_HEIGHT = 66;
 const ROW_MARGIN_BOTTOM = 8;
-const RIGHT_SNAP_WIDTH = 186;
-/** 足够容纳「✓ 熟 · 移出」+ 卡片圆角余量，防止悬停时勾选图标被前景卡片遮挡 */
-const LEFT_SNAP_WIDTH = 120;
 
 function formatUnfamiliarBadge(count: number): string {
   if (count <= 0) return '';
@@ -101,6 +105,8 @@ export const TantanWordRow = React.memo(function TantanWordRow({
   isStarred,
   onToggleStar,
   swipeKey,
+  allowRoundDismiss = true,
+  onRoundDismiss,
   onMasterAndDismiss,
   returnedMilestoneDay,
   onSwipeActive,
@@ -113,15 +119,32 @@ export const TantanWordRow = React.memo(function TantanWordRow({
   const lastSwipeEndAtRef = useRef(0);
   const didDragRef = useRef(false);
   const crossedEditMarkerRef = useRef(false);
-  const crossedThirdRef = useRef(false);
+  const crossedLeftDeepRef = useRef(false);
   const dismissingRef = useRef(false);
 
-  // 三个按钮宽度按卡片宽度自适应（标记-1 | 编辑 | 星标），保证不同设备比例一致
+  // 右滑三个按钮宽度按卡片宽度自适应（标记-1 | 编辑 | 星标），保证不同设备比例一致
   const actionBtnWidth = Math.round(Math.min(76, Math.max(58, rowWidth * 0.185)));
   const rightActionsWidth = actionBtnWidth * 3;
   const editRightEdge = Math.round(actionBtnWidth * 1.65);
   const rightMetricsRef = useRef({ actionsW: rightActionsWidth, editEnd: editRightEdge });
   rightMetricsRef.current = { actionsW: rightActionsWidth, editEnd: editRightEdge };
+
+  // 左滑按钮宽度与深拉阈值：未锁定时展示「本轮移除 | 熟·移除」，锁定/星标组仅展示最右侧「熟·移除」
+  const canRoundDismiss = allowRoundDismiss && typeof onRoundDismiss === 'function';
+  const leftDualBtnWidth = Math.round(Math.min(92, Math.max(78, rowWidth * 0.235)));
+  const leftSingleBtnWidth = Math.round(Math.min(112, Math.max(92, rowWidth * 0.27)));
+  const leftSnapWidth = canRoundDismiss ? leftDualBtnWidth * 2 : leftSingleBtnWidth;
+  const leftDeepThreshold = Math.max(Math.round(rowWidth * 0.48), leftSnapWidth + 44);
+  const leftMetricsRef = useRef({
+    canRoundDismiss,
+    snapW: leftSnapWidth,
+    deepThreshold: leftDeepThreshold,
+  });
+  leftMetricsRef.current = {
+    canRoundDismiss,
+    snapW: leftSnapWidth,
+    deepThreshold: leftDeepThreshold,
+  };
 
   const translateX = useSharedValue(0);
   const rowHeightSV = useSharedValue(ROW_HEIGHT);
@@ -175,52 +198,76 @@ export const TantanWordRow = React.memo(function TantanWordRow({
     onSwipeActive?.(resolvedSwipeKey, closeSwipe);
   }, [closeSwipe, onSwipeActive, resolvedSwipeKey]);
 
-  /** 左滑超过 1/3 或点击「熟」按钮：弹窗二次确认，确认后滑出列表并全局从所有词本计划移除 */
-  const executeMasterSlideOut = useCallback(() => {
-    if (dismissingRef.current) return;
-    dismissingRef.current = true;
-    hapticSuccess();
-    const exitX = -(rowWidthRef.current + 48);
-    translateX.value = withTiming(
-      exitX,
-      { duration: 210, easing: Easing.out(Easing.cubic) },
-      (finished) => {
-        if (finished) {
-          rowOpacitySV.value = withTiming(0, { duration: 120 });
-          rowHeightSV.value = withTiming(0, { duration: 165, easing: Easing.out(Easing.cubic) });
-          rowMarginSV.value = withTiming(
-            0,
-            { duration: 165, easing: Easing.out(Easing.cubic) },
-            (done) => {
-              if (done) runOnJS(onMasterAndDismiss)(word);
-            }
-          );
+  /** 确认移除后的统一滑出 + 高度收起补位动画 */
+  const executeSlideOut = useCallback(
+    (kind: 'round' | 'master') => {
+      if (dismissingRef.current) return;
+      if (kind === 'round' && typeof onRoundDismiss !== 'function') return;
+      dismissingRef.current = true;
+      hapticSuccess();
+      const exitX = -(rowWidthRef.current + 48);
+      const onFinish = kind === 'round' ? onRoundDismiss! : onMasterAndDismiss;
+      translateX.value = withTiming(
+        exitX,
+        { duration: 210, easing: Easing.out(Easing.cubic) },
+        (finished) => {
+          if (finished) {
+            rowOpacitySV.value = withTiming(0, { duration: 120 });
+            rowHeightSV.value = withTiming(0, { duration: 165, easing: Easing.out(Easing.cubic) });
+            rowMarginSV.value = withTiming(
+              0,
+              { duration: 165, easing: Easing.out(Easing.cubic) },
+              (done) => {
+                if (done) runOnJS(onFinish)(word);
+              }
+            );
+          }
         }
-      }
-    );
-  }, [onMasterAndDismiss, rowHeightSV, rowMarginSV, rowOpacitySV, translateX, word]);
+      );
+    },
+    [onMasterAndDismiss, onRoundDismiss, rowHeightSV, rowMarginSV, rowOpacitySV, translateX, word]
+  );
 
+  /** 本轮移除二次确认（轻滑点击「本轮移除」或深度左滑均走此入口） */
+  const triggerRoundDismiss = useCallback(() => {
+    if (dismissingRef.current || !leftMetricsRef.current.canRoundDismiss) return;
+    parroAlert(
+      '是否从本轮移除？',
+      '该单词将在本轮训练中隐藏，下次计划复习时自动恢复。',
+      [
+        {
+          text: '取消',
+          style: 'cancel',
+          onPress: () => closeSwipe(),
+        },
+        {
+          text: '确认移除',
+          onPress: () => executeSlideOut('round'),
+        },
+      ]
+    );
+  }, [closeSwipe, executeSlideOut]);
+
+  /** 熟·移除二次确认（仅允许手动点击最右侧「熟·移除」按钮触发，任何滑动均不直接触发） */
   const triggerMasterSlideOut = useCallback(() => {
     if (dismissingRef.current) return;
-    if (typeof returnedMilestoneDay === 'number' && returnedMilestoneDay > 0) {
-      // 熟词定期回归回顾中再次左滑「熟·移出」：直接确认仍熟练并滑出，无需重复弹出破坏性警告
-      executeMasterSlideOut();
-      return;
-    }
-    const msg = `是否确定移除「${word.spelling}」？移除后其他词本计划均不出现。`;
-    parroAlert('确认移除单词', msg, [
-      {
-        text: '取消',
-        style: 'cancel',
-        onPress: () => closeSwipe(),
-      },
-      {
-        text: '确定移除',
-        style: 'destructive',
-        onPress: () => executeMasterSlideOut(),
-      },
-    ]);
-  }, [closeSwipe, executeMasterSlideOut, returnedMilestoneDay, word.spelling]);
+    parroAlert(
+      '是否标记为熟词并移除？',
+      '该单词将被标记为熟词，退出常规复习，后续按照熟词回归设置参与复习。',
+      [
+        {
+          text: '取消',
+          style: 'cancel',
+          onPress: () => closeSwipe(),
+        },
+        {
+          text: '确认移除',
+          style: 'destructive',
+          onPress: () => executeSlideOut('master'),
+        },
+      ]
+    );
+  }, [closeSwipe, executeSlideOut]);
 
   // 保留 prop 兼容，不再在右滑深拉时自动标不熟
   void onIncrementUnfamiliar;
@@ -228,18 +275,31 @@ export const TantanWordRow = React.memo(function TantanWordRow({
   // 用 ref 保持最新回调，避免 PanResponder 频繁重建
   const callbacksRef = useRef({
     notifySwipeActive,
-    triggerMasterSlideOut,
+    triggerRoundDismiss,
     closeSwipe,
   });
   callbacksRef.current = {
     notifySwipeActive,
-    triggerMasterSlideOut,
+    triggerRoundDismiss,
     closeSwipe,
   };
 
   useEffect(() => {
     dismissingRef.current = false;
-  }, [word.id]);
+    currentOffsetRef.current = 0;
+    translateX.value = 0;
+    rowHeightSV.value = ROW_HEIGHT;
+    rowMarginSV.value = ROW_MARGIN_BOTTOM;
+    rowOpacitySV.value = 1;
+    setSwipeDir('none');
+  }, [resolvedSwipeKey, rowHeightSV, rowMarginSV, rowOpacitySV, translateX, word.id]);
+
+  // 切换分组锁定状态时自动收起已展开的左滑，防止按钮数量突变错位
+  useEffect(() => {
+    if (currentOffsetRef.current < 0 && !dismissingRef.current) {
+      closeSwipe();
+    }
+  }, [canRoundDismiss, closeSwipe]);
 
   const panResponder = useMemo(
     () =>
@@ -260,7 +320,7 @@ export const TantanWordRow = React.memo(function TantanWordRow({
           didDragRef.current = false;
           crossedEditMarkerRef.current =
             currentOffsetRef.current >= rightMetricsRef.current.editEnd;
-          crossedThirdRef.current = false;
+          crossedLeftDeepRef.current = false;
           callbacksRef.current.notifySwipeActive();
         },
         onPanResponderMove: (_evt, gs) => {
@@ -269,8 +329,9 @@ export const TantanWordRow = React.memo(function TantanWordRow({
             lastSwipeEndAtRef.current = Date.now();
           }
           const width = Math.max(200, rowWidthRef.current);
-          const leftThird = Math.max(width / 3, LEFT_SNAP_WIDTH + 28);
           const { actionsW, editEnd } = rightMetricsRef.current;
+          const { canRoundDismiss: allowRound, snapW: leftSnapW, deepThreshold } =
+            leftMetricsRef.current;
           const rawNext = startOffsetRef.current + gs.dx;
           rawRightPullRef.current = rawNext;
 
@@ -281,8 +342,14 @@ export const TantanWordRow = React.memo(function TantanWordRow({
             next = Math.min(actionsW + 24, actionsW + extra * 0.18);
           } else if (rawNext > 0) {
             next = rawNext;
-          } else {
+          } else if (allowRound) {
             next = Math.max(-width * 0.72, rawNext);
+          } else if (rawNext < -leftSnapW) {
+            // 分组锁定 / 星标生词组：禁用深度左滑，超出「熟·移除」按钮后纯阻尼限位
+            const extra = -leftSnapW - rawNext;
+            next = -Math.min(leftSnapW + 20, leftSnapW + extra * 0.18);
+          } else {
+            next = rawNext;
           }
 
           currentOffsetRef.current = next;
@@ -300,12 +367,13 @@ export const TantanWordRow = React.memo(function TantanWordRow({
             crossedEditMarkerRef.current = false;
           }
 
-          const isOverLeftThird = next <= -leftThird;
-          if (isOverLeftThird && !crossedThirdRef.current) {
-            crossedThirdRef.current = true;
+          // 深度左滑仅在允许「本轮移除」时给出刻度触感反馈，绝不触发「熟·移除」
+          const isOverLeftDeep = allowRound && next <= -deepThreshold;
+          if (isOverLeftDeep && !crossedLeftDeepRef.current) {
+            crossedLeftDeepRef.current = true;
             hapticSelection();
-          } else if (!isOverLeftThird && crossedThirdRef.current) {
-            crossedThirdRef.current = false;
+          } else if (!isOverLeftDeep && crossedLeftDeepRef.current) {
+            crossedLeftDeepRef.current = false;
           }
           setSwipeDir((prev) => (prev === dir ? prev : dir));
         },
@@ -314,25 +382,37 @@ export const TantanWordRow = React.memo(function TantanWordRow({
             // 记录拖拽结束时间戳，屏蔽浏览器 mouseup 后自动派发的合成 click 误触发 closeSwipe
             lastSwipeEndAtRef.current = Date.now();
           }
-          const width = Math.max(200, rowWidthRef.current);
-          const leftThird = Math.max(width / 3, LEFT_SNAP_WIDTH + 28);
           const { actionsW, editEnd } = rightMetricsRef.current;
+          const { canRoundDismiss: allowRound, snapW: leftSnapW, deepThreshold } =
+            leftMetricsRef.current;
           const current = currentOffsetRef.current;
           const rawRight = rawRightPullRef.current;
 
-          // 向左滑动超过 1/3 -> 自动标「熟」并滑出列表重排
-          if (current <= -leftThird) {
-            callbacksRef.current.triggerMasterSlideOut();
+          // 深度左滑：仅在允许本轮移除时快捷触发「本轮移除」二次确认弹窗（绝不触发熟·移除）
+          if (allowRound && current <= -deepThreshold) {
+            currentOffsetRef.current = -leftSnapW;
+            translateX.value = withTiming(-leftSnapW, {
+              duration: 160,
+              easing: Easing.out(Easing.cubic),
+            });
+            setSwipeDir('left');
+            callbacksRef.current.triggerRoundDismiss();
             return;
           }
 
-          // 若此前已悬停展开，向左回拖超过 24px 即丝滑收起
+          // 若此前已悬停展开右滑，向左回拖超过 24px 即丝滑收起
           if (startOffsetRef.current > 0 && gs.dx < -24) {
             callbacksRef.current.closeSwipe();
             return;
           }
 
-          // 右滑越过「编辑」右边界（按比例精确对齐三按钮）-> 松手自动悬停展示「标记-1 | 编辑 | 生词」
+          // 若此前已悬停展开左滑，向右回拖超过 24px 即丝滑收起
+          if (startOffsetRef.current < 0 && gs.dx > 24) {
+            callbacksRef.current.closeSwipe();
+            return;
+          }
+
+          // 右滑越过「编辑」右边界（按比例精确对齐三按钮）-> 松手自动悬停展示「标记-1 | 编辑 | 星标」
           if (rawRight >= editEnd) {
             currentOffsetRef.current = actionsW;
             translateX.value = withTiming(actionsW, {
@@ -340,9 +420,10 @@ export const TantanWordRow = React.memo(function TantanWordRow({
               easing: Easing.out(Easing.cubic),
             });
             setSwipeDir('right');
-          } else if (current < -40) {
-            currentOffsetRef.current = -LEFT_SNAP_WIDTH;
-            translateX.value = withTiming(-LEFT_SNAP_WIDTH, {
+          } else if (current <= -40) {
+            // 轻度左滑：悬停展开左滑按钮区，由用户手动点击选择
+            currentOffsetRef.current = -leftSnapW;
+            translateX.value = withTiming(-leftSnapW, {
               duration: 170,
               easing: Easing.out(Easing.cubic),
             });
@@ -369,9 +450,16 @@ export const TantanWordRow = React.memo(function TantanWordRow({
     transform: [{ translateX: translateX.value }],
   }));
 
+  const roundDismissBg = theme.mint;
+  const roundDismissFg = theme.onMint;
+  const masterDismissBg = theme.semantic.mintGreen.bg;
+  const masterDismissFg = theme.semantic.mintGreen.fg;
+
   const underlayBg =
     swipeDir === 'left'
-      ? theme.semantic.mintGreen.bg
+      ? canRoundDismiss
+        ? roundDismissBg
+        : masterDismissBg
       : swipeDir === 'right'
         ? theme.swipeStar
         : theme.card;
@@ -441,17 +529,60 @@ export const TantanWordRow = React.memo(function TantanWordRow({
       )}
 
       {swipeDir === 'left' && (
-        <Pressable
-          style={[styles.rightUnderlay, { backgroundColor: theme.semantic.mintGreen.bg }]}
-          onPress={triggerMasterSlideOut}
+        <View
+          style={[
+            styles.rightUnderlay,
+            { backgroundColor: canRoundDismiss ? roundDismissBg : masterDismissBg },
+          ]}
         >
-          <View style={styles.rightActionBox}>
-            <LineIcon name="check" size={18} color={theme.semantic.mintGreen.fg} />
-            <Text style={[styles.deepLabel, { color: theme.semantic.mintGreen.fg }]} numberOfLines={1}>
-              熟 · 移出
-            </Text>
+          <View style={styles.leftSwipeActionsRow}>
+            {canRoundDismiss ? (
+              <Pressable
+                accessibilityLabel="本轮移除"
+                style={({ pressed }) => [
+                  styles.leftSwipeBtn,
+                  {
+                    width: leftDualBtnWidth,
+                    backgroundColor: roundDismissBg,
+                    borderRightWidth: StyleSheet.hairlineWidth,
+                    borderRightColor: theme.cardBorder,
+                    opacity: pressed ? 0.82 : 1,
+                  },
+                ]}
+                onPress={triggerRoundDismiss}
+              >
+                <LineIcon name="eye-off" size={16} color={roundDismissFg} />
+                <Text
+                  style={[styles.leftSwipeBtnLabel, { color: roundDismissFg }]}
+                  numberOfLines={1}
+                >
+                  本轮移除
+                </Text>
+              </Pressable>
+            ) : null}
+
+            <Pressable
+              accessibilityLabel="熟·移除"
+              style={({ pressed }) => [
+                styles.leftSwipeBtn,
+                {
+                  width: canRoundDismiss ? leftDualBtnWidth : leftSingleBtnWidth,
+                  backgroundColor: masterDismissBg,
+                  opacity: pressed ? 0.82 : 1,
+                },
+              ]}
+              onPress={triggerMasterSlideOut}
+            >
+              <LineIcon name="check" size={16} color={masterDismissFg} />
+              <Text
+                style={[styles.leftSwipeBtnLabel, { color: masterDismissFg }]}
+                numberOfLines={1}
+              >
+                熟·移除
+              </Text>
+            </Pressable>
           </View>
-        </Pressable>
+        </View>
       )}
 
       {/* ================= 前景滑动单词卡片（全程保持 16px R 角与 1px 边框） ================= */}
@@ -724,18 +855,23 @@ const styles = StyleSheet.create({
     bottom: 0,
     left: 0,
     flexDirection: 'row',
-    alignItems: 'center',
+    alignItems: 'stretch',
     justifyContent: 'flex-end',
   },
-  rightActionBox: {
-    width: LEFT_SNAP_WIDTH,
-    height: '100%',
-    paddingLeft: 10,
-    paddingRight: 10,
+  leftSwipeActionsRow: {
     flexDirection: 'row',
+    height: '100%',
+  },
+  leftSwipeBtn: {
+    height: '100%',
+    paddingHorizontal: 6,
     alignItems: 'center',
     justifyContent: 'center',
-    gap: 5,
+    gap: 3,
+  },
+  leftSwipeBtnLabel: {
+    fontSize: 11.5,
+    fontWeight: '700',
   },
   returnBadge: {
     paddingHorizontal: 5,

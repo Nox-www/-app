@@ -118,6 +118,108 @@ export const HOME_PROGRESS_KEY = 'home_revealed_progress_v1';
 export const STARRED_WORDS_PLUGIN_ID = 'core-study';
 export const STARRED_WORDS_KEY = 'starred_words_v1';
 
+/** 本轮移除状态的跨设备逐单元/逐词 LWW 同步命名空间 */
+export const ROUND_DISMISSED_PLUGIN_ID = 'core-study';
+export const ROUND_DISMISSED_KEY = 'round_dismissed_v1';
+
+const MAX_SYNCED_ROUND_SCOPES = 80;
+
+export interface SyncedRoundDismissedSnapshot {
+  byScopeKey: Record<
+    string,
+    {
+      entries: Record<string, { dismissed: boolean; updatedAt: number }>;
+      updatedAt: number;
+    }
+  >;
+  updatedAt: number;
+}
+
+export function mergeRoundDismissedSnapshot(
+  localRaw: unknown,
+  incomingRaw: unknown
+): SyncedRoundDismissedSnapshot {
+  const read = (raw: unknown): SyncedRoundDismissedSnapshot => {
+    const rec = asRecord(raw);
+    const byScopeKey: SyncedRoundDismissedSnapshot['byScopeKey'] = {};
+    let updatedAt = rec ? Math.max(0, Math.trunc(readNumber(rec, 'updatedAt', 0))) : 0;
+    const rawScopes = rec ? asRecord(rec.byScopeKey) : null;
+    if (rawScopes) {
+      for (const [scopeKey, bucketRaw] of Object.entries(rawScopes)) {
+        const bucketRec = asRecord(bucketRaw);
+        if (!scopeKey || !bucketRec) continue;
+        let bucketTs = Math.max(0, Math.trunc(readNumber(bucketRec, 'updatedAt', 0)));
+        const entries: Record<string, { dismissed: boolean; updatedAt: number }> = {};
+        const rawEntries = asRecord(bucketRec.entries);
+        if (rawEntries) {
+          for (const [wid, val] of Object.entries(rawEntries)) {
+            const entryRec = asRecord(val);
+            if (!wid || !entryRec) continue;
+            const dismissed = entryRec.dismissed === true;
+            const ts = Math.max(0, Math.trunc(readNumber(entryRec, 'updatedAt', bucketTs)));
+            entries[wid] = { dismissed, updatedAt: ts };
+            if (ts > bucketTs) bucketTs = ts;
+          }
+        }
+        if (Object.keys(entries).length > 0) {
+          byScopeKey[scopeKey] = { entries, updatedAt: bucketTs };
+          if (bucketTs > updatedAt) updatedAt = bucketTs;
+        }
+      }
+    }
+    return { byScopeKey, updatedAt };
+  };
+
+  const local = read(localRaw);
+  const incoming = read(incomingRaw);
+  const allScopeKeys = new Set<string>([
+    ...Object.keys(local.byScopeKey),
+    ...Object.keys(incoming.byScopeKey),
+  ]);
+
+  const mergedScopes: SyncedRoundDismissedSnapshot['byScopeKey'] = {};
+  let maxTs = Math.max(local.updatedAt, incoming.updatedAt);
+
+  for (const scopeKey of allScopeKeys) {
+    const localBucket = local.byScopeKey[scopeKey];
+    const incBucket = incoming.byScopeKey[scopeKey];
+    const entries: Record<string, { dismissed: boolean; updatedAt: number }> = {
+      ...(localBucket?.entries ?? {}),
+    };
+    let bucketTs = Math.max(localBucket?.updatedAt ?? 0, incBucket?.updatedAt ?? 0);
+
+    for (const [wid, inc] of Object.entries(incBucket?.entries ?? {})) {
+      const cur = entries[wid];
+      if (!cur || inc.updatedAt > cur.updatedAt) {
+        entries[wid] = { dismissed: inc.dismissed, updatedAt: inc.updatedAt };
+      } else if (inc.updatedAt === cur.updatedAt && inc.dismissed && !cur.dismissed) {
+        entries[wid] = { dismissed: true, updatedAt: inc.updatedAt };
+      }
+      if (entries[wid].updatedAt > bucketTs) bucketTs = entries[wid].updatedAt;
+    }
+
+    if (Object.keys(entries).length > 0) {
+      mergedScopes[scopeKey] = { entries, updatedAt: bucketTs };
+      if (bucketTs > maxTs) maxTs = bucketTs;
+    }
+  }
+
+  const scopeKeys = Object.keys(mergedScopes);
+  if (scopeKeys.length > MAX_SYNCED_ROUND_SCOPES) {
+    scopeKeys.sort((a, b) => {
+      const diff = (mergedScopes[b]?.updatedAt ?? 0) - (mergedScopes[a]?.updatedAt ?? 0);
+      return diff !== 0 ? diff : b.localeCompare(a);
+    });
+    const trimmed: SyncedRoundDismissedSnapshot['byScopeKey'] = {};
+    for (const k of scopeKeys.slice(0, MAX_SYNCED_ROUND_SCOPES)) {
+      trimmed[k] = mergedScopes[k];
+    }
+    return { byScopeKey: trimmed, updatedAt: maxTs };
+  }
+
+  return { byScopeKey: mergedScopes, updatedAt: maxTs };
+}
+
 export interface SyncedStarredWordsSnapshot {
   entries: Record<string, { starred: boolean; updatedAt: number }>;
   updatedAt: number;
@@ -1842,8 +1944,9 @@ async function mergePluginKv(
   const episode = pluginId === STUDIO_PLUGIN && key.startsWith('ep:');
   const isHomeProgress = pluginId === HOME_PROGRESS_PLUGIN_ID && key === HOME_PROGRESS_KEY;
   const isStarredWords = pluginId === STARRED_WORDS_PLUGIN_ID && key === STARRED_WORDS_KEY;
+  const isRoundDismissed = pluginId === ROUND_DISMISSED_PLUGIN_ID && key === ROUND_DISMISSED_KEY;
   const isPlanV2 = pluginId === PLAN_V2_PLUGIN_ID && key.startsWith(PLAN_V2_PREFIX);
-  const needLocalValue = episode || isHomeProgress || isStarredWords || isPlanV2;
+  const needLocalValue = episode || isHomeProgress || isStarredWords || isRoundDismissed || isPlanV2;
   const local = await db.getFirstAsync<{ updated_at: number; json_value?: string }>(
     'SELECT updated_at' + (needLocalValue ? ', json_value' : '') + ' FROM plugin_kv WHERE plugin_id = ? AND key = ?;',
     [pluginId, key]
@@ -1858,7 +1961,7 @@ async function mergePluginKv(
     }
   }
   const newer = shouldApply(record.updatedAt, local?.updated_at);
-  if (!newer && !((episode || isHomeProgress || isStarredWords || isPlanV2) && !record.isDeleted)) {
+  if (!newer && !((episode || isHomeProgress || isStarredWords || isRoundDismissed || isPlanV2) && !record.isDeleted)) {
     stats.skipped += 1;
     return;
   }
@@ -1906,6 +2009,14 @@ async function mergePluginKv(
   } else if (isStarredWords) {
     const saved = parseJsonValue<unknown>(local?.json_value);
     const merged = mergeStarredWordsSnapshot(saved, value);
+    value = merged;
+    if (local !== null && toJsonString(value) === local.json_value) {
+      stats.skipped++;
+      return;
+    }
+  } else if (isRoundDismissed) {
+    const saved = parseJsonValue<unknown>(local?.json_value);
+    const merged = mergeRoundDismissedSnapshot(saved, value);
     value = merged;
     if (local !== null && toJsonString(value) === local.json_value) {
       stats.skipped++;
@@ -2864,6 +2975,13 @@ export function dedupeRecords(records: readonly TansyncRecord[]): TansyncRecord[
         !record.isDeleted && !previous.isDeleted) {
       const recent = record.updatedAt >= previous.updatedAt ? record : previous;
       const value = mergeStarredWordsSnapshot(asRecord(previous.payload)?.value, asRecord(record.payload)?.value);
+      map.set(key, { ...recent, payload: { ...asRecord(recent.payload), value } });
+      continue;
+    }
+    if (record.tableName === 'plugin_kv' && record.recordId === ROUND_DISMISSED_PLUGIN_ID + '::' + ROUND_DISMISSED_KEY &&
+        !record.isDeleted && !previous.isDeleted) {
+      const recent = record.updatedAt >= previous.updatedAt ? record : previous;
+      const value = mergeRoundDismissedSnapshot(asRecord(previous.payload)?.value, asRecord(record.payload)?.value);
       map.set(key, { ...recent, payload: { ...asRecord(recent.payload), value } });
       continue;
     }

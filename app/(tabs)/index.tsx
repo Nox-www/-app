@@ -48,6 +48,14 @@ import {
   subscribeStarredWords,
   toggleWordStarred,
 } from '@core/database/starredWords';
+import {
+  buildRoundScopeKey,
+  extractDismissedMapForScope,
+  loadRoundDismissedMap,
+  restoreAllInRoundScope,
+  setWordRoundDismissed,
+  subscribeRoundDismissed,
+} from '@core/database/roundDismissed';
 import { eventBus } from '@core/event-bus/EventBus';
 import {
   HOME_PROGRESS_KEY,
@@ -332,6 +340,7 @@ export default function MainWordListScreen() {
   const [completedDayDates, setCompletedDayDates] = useState<Record<string, string>>({});
   const completedDayDatesByBookIdRef = useRef<Record<string, Record<string, string>>>({});
   const activeBookIdKeyRef = useRef<string>('default');
+  const [activeBookIdKey, setActiveBookIdKey] = useState<string>('default');
   const bookListsRef = useRef<StudyList[]>([]);
   const reviewIntervalsRef = useRef<readonly number[]>([]);
   const masteredReturnDaysRef = useRef<readonly number[]>([]);
@@ -397,6 +406,9 @@ export default function MainWordListScreen() {
   const [starredMap, setStarredMap] = useState<Record<string, boolean>>({});
   const starredMapRef = useRef<Record<string, boolean>>({});
   starredMapRef.current = starredMap;
+  const [roundDismissedMap, setRoundDismissedMap] = useState<Record<string, boolean>>({});
+  const roundDismissedMapRef = useRef<Record<string, boolean>>({});
+  roundDismissedMapRef.current = roundDismissedMap;
   const [groupLockState, setGroupLockState] = useState<UnitGroupLockState | null>(null);
   const [groupLockModalOpen, setGroupLockModalOpen] = useState(false);
   const [groupSizeDraft, setGroupSizeDraft] = useState('10');
@@ -539,6 +551,10 @@ export default function MainWordListScreen() {
     const unsubStarred = subscribeStarredWords((snap) => {
       setStarredMap(extractStarredWordMap(snap));
     });
+    const unsubRound = subscribeRoundDismissed((snap) => {
+      const curScope = roundScopeKeyRef.current;
+      setRoundDismissedMap(curScope ? extractDismissedMapForScope(snap, curScope) : {});
+    });
     const unsubBg = eventBus.on('app:will-background', async () => {
       await Promise.all([
         persistHomeProgressNow(),
@@ -548,6 +564,7 @@ export default function MainWordListScreen() {
     });
     return () => {
       unsubStarred();
+      unsubRound();
       unsubBg();
       if (persistProgressTimerRef.current !== null) {
         clearTimeout(persistProgressTimerRef.current);
@@ -769,6 +786,7 @@ export default function MainWordListScreen() {
 
       const bookIdKey = activeBook?.id ?? 'default';
       activeBookIdKeyRef.current = bookIdKey;
+      setActiveBookIdKey((prev) => (prev === bookIdKey ? prev : bookIdKey));
 
       // 通过弹性计划仓库加载（并在首次自动幂等迁移）本词书事实
       const loaded = await loadOrMigrateBookPlan({
@@ -896,10 +914,16 @@ export default function MainWordListScreen() {
   );
 
   const unitRevealKey = activeUnit ? `${targetDateKey}:${activeUnit.id}` : '';
+  const roundScopeKey = useMemo(
+    () => (activeUnit ? buildRoundScopeKey(activeBookIdKey, activeUnit.id) : ''),
+    [activeBookIdKey, activeUnit]
+  );
   const activeUnitRef = useRef<DayUnit | null>(null);
   activeUnitRef.current = activeUnit;
   const unitRevealKeyRef = useRef<string>('');
   unitRevealKeyRef.current = unitRevealKey;
+  const roundScopeKeyRef = useRef<string>('');
+  roundScopeKeyRef.current = roundScopeKey;
 
   /** 原地刷新当前单元进度与不熟度（不重置 FlatList 滚动位置，也不破坏用户手动随机排序） */
   const refreshCurrentUnitProgressInPlace = useCallback(async () => {
@@ -950,12 +974,14 @@ export default function MainWordListScreen() {
       setProgressMap({});
       setRevealedIds({});
       setUnmaskedIds({});
+      setRoundDismissedMap({});
       return;
     }
-    const [restoredMode, , freshStarred, scheduleBundle] = await Promise.all([
+    const [restoredMode, , freshStarred, freshRoundDismissed, scheduleBundle] = await Promise.all([
       ensureLocalMaskHydrated(),
       ensureLocalGroupLockHydrated(),
       loadStarredWordMap(true).catch(() => starredMapRef.current),
+      loadRoundDismissedMap(roundScopeKey, true).catch(() => roundDismissedMapRef.current),
       loadScheduleBundle().catch(() => null),
     ]);
     if (restoredMode && restoredMode !== displayModeRef.current) {
@@ -963,6 +989,9 @@ export default function MainWordListScreen() {
       setDisplayMode(restoredMode);
     }
     setStarredMap(freshStarred);
+    if (roundScopeKeyRef.current === roundScopeKey) {
+      setRoundDismissedMap(freshRoundDismissed);
+    }
     const activeReturnDays = scheduleBundle?.masteredReturnDays ?? masteredReturnDaysRef.current;
     if (scheduleBundle) {
       masteredReturnDaysRef.current = scheduleBundle.masteredReturnDays;
@@ -1057,14 +1086,13 @@ export default function MainWordListScreen() {
       setUnmaskedIds(savedRevealed ? { ...savedRevealed } : {});
     }
 
-    // 恢复本单元的分组锁定状态（若已开启，自动与当前列表词项及最新星标同步对齐）
+    // 恢复本单元的分组锁定状态（若已开启，仅对齐当前剩余可见词项及最新星标，不清除本轮移除记录）
     const savedLock = unitRevealKey ? persistedGroupLockByUnitKey[unitRevealKey] ?? null : null;
     if (savedLock && savedLock.locked) {
-      const aligned = reconcileLockedUnitState(
-        savedLock,
-        ordered.map((w) => w.id),
-        freshStarred
-      );
+      const visibleOrderedIds = ordered
+        .filter((w) => !freshRoundDismissed[w.id])
+        .map((w) => w.id);
+      const aligned = reconcileLockedUnitState(savedLock, visibleOrderedIds, freshStarred);
       if (unitRevealKey) persistedGroupLockByUnitKey[unitRevealKey] = aligned;
       setGroupLockState(aligned);
     } else {
@@ -1080,17 +1108,25 @@ export default function MainWordListScreen() {
         settings.accent
       );
     }
-  }, [activeUnit, hydrateSyncedHomeProgress, planRevision, settings.accent, unitRevealKey]);
+  }, [activeUnit, hydrateSyncedHomeProgress, planRevision, roundScopeKey, settings.accent, unitRevealKey]);
 
   // 响应词书排版（词量/随机或原书序）、复习节奏、在学词书或日期变化，立即重装当日单元
   useEffect(() => {
     void loadDayUnits();
   }, [loadDayUnits]);
 
-  // 监听 WebDAV 同步完成或离线包导入：立即刷新首页不熟度、熟词过滤、星标与当日揭开进度
+  // 监听 WebDAV 同步完成或离线包导入：立即刷新首页不熟度、熟词过滤、星标、本轮移除与当日揭开进度
   useEffect(() => {
     return eventBus.on('sync:completed', () => {
       void loadStarredWordMap(true).then((map) => setStarredMap(map)).catch(() => undefined);
+      const curScope = roundScopeKeyRef.current;
+      if (curScope) {
+        void loadRoundDismissedMap(curScope, true)
+          .then((map) => {
+            if (roundScopeKeyRef.current === curScope) setRoundDismissedMap(map);
+          })
+          .catch(() => undefined);
+      }
       void loadDayUnits().then(() => refreshCurrentUnitProgressInPlace());
     });
   }, [loadDayUnits, refreshCurrentUnitProgressInPlace]);
@@ -1101,6 +1137,14 @@ export default function MainWordListScreen() {
       checkDateRollover();
       resetUnfamiliarSessionCooldowns();
       void loadStarredWordMap(true).then((map) => setStarredMap(map)).catch(() => undefined);
+      const curScope = roundScopeKeyRef.current;
+      if (curScope) {
+        void loadRoundDismissedMap(curScope, true)
+          .then((map) => {
+            if (roundScopeKeyRef.current === curScope) setRoundDismissedMap(map);
+          })
+          .catch(() => undefined);
+      }
       void loadDayUnits().then(() => refreshCurrentUnitProgressInPlace());
       // 切回背词 Tab 时防御性恢复此前滚动位置，绝不跳回第一个单词
       const targetOffset =
@@ -1144,6 +1188,13 @@ export default function MainWordListScreen() {
   const progressPct =
     totalCount > 0 ? Math.min(100, Math.round((revealedCount / totalCount) * 100)) : 100;
   const isCurrentChecked = activeUnit ? Boolean(checkedUnitIds[activeUnit.id]) : false;
+
+  /** 本轮剩余可见词表（剔除已执行「本轮移除」的单词；与学习进度/打卡判定完全独立） */
+  const visibleWords = useMemo(
+    () => words.filter((w) => !roundDismissedMap[w.id]),
+    [roundDismissedMap, words]
+  );
+  const roundRemainingCount = visibleWords.length;
 
   // ---------- 单词行交互 ----------
 
@@ -1194,17 +1245,19 @@ export default function MainWordListScreen() {
     [markUnmasked, recordStudiedProgressOnly]
   );
 
-  /** 当前单元实时对齐后的分组锁定态（未锁定时为 null） */
+  /** 当前单元实时对齐后的分组锁定态（未锁定时为 null；仅对当前剩余可见词进行分组） */
   const effectiveGroupLock = useMemo<UnitGroupLockState | null>(() => {
-    if (!groupLockState || !groupLockState.locked || words.length === 0) return null;
+    if (!groupLockState || !groupLockState.locked || visibleWords.length === 0) return null;
     return reconcileLockedUnitState(
       groupLockState,
-      words.map((w) => w.id),
+      visibleWords.map((w) => w.id),
       starredMap
     );
-  }, [groupLockState, starredMap, words]);
+  }, [groupLockState, starredMap, visibleWords]);
 
   const isGroupLocked = effectiveGroupLock !== null;
+  const roundCleared =
+    !isGroupLocked && activeUnit !== null && totalCount > 0 && roundRemainingCount === 0;
 
   const commitGroupLockState = useCallback(
     (next: UnitGroupLockState, flush = false) => {
@@ -1348,7 +1401,28 @@ export default function MainWordListScreen() {
     [handleToggleStar]
   );
 
-  /** 向左滑动标「熟」：落库为 mastered_green 并直接从当前列表移出重排（熟词回归中再划则记为本轮已确认） */
+  /** 本轮移除：仅在当前计划单元轮次中暂时隐藏该词，不改动熟词/不熟度/星标/打卡/复习计划 */
+  const handleRoundDismiss = useCallback(async (word: Word) => {
+    const scope = roundScopeKeyRef.current;
+    if (!scope) return;
+    setRoundDismissedMap((prev) => (prev[word.id] ? prev : { ...prev, [word.id]: true }));
+    await setWordRoundDismissed(scope, word.id, true);
+  }, []);
+
+  /** 恢复本组：恢复当前 List 内全部被「本轮移除」的单词（绝不恢复已执行「熟·移除」的单词） */
+  const handleRestoreRound = useCallback(async () => {
+    const scope = roundScopeKeyRef.current;
+    if (!scope || words.length === 0) return;
+    closeActiveSwipe();
+    hapticSelection();
+    setRoundDismissedMap({});
+    await restoreAllInRoundScope(
+      scope,
+      words.map((w) => w.id)
+    );
+  }, [closeActiveSwipe, words]);
+
+  /** 向左滑动点击「熟·移除」：落库为 mastered_green 并从当前列表移出重排（熟词回归中再划则记为本轮已确认） */
   const handleMasterAndDismiss = useCallback(
     async (word: Word) => {
       setWords((prev) => prev.filter((w) => w.id !== word.id));
@@ -1630,14 +1704,14 @@ export default function MainWordListScreen() {
 
   const handleOpenGroupLockModal = useCallback(() => {
     closeActiveSwipe();
-    if (words.length === 0) {
+    if (visibleWords.length === 0) {
       showToast('当前列表暂无可分组单词');
       return;
     }
-    const defaultX = Math.min(persistedLastGroupSize, Math.max(1, words.length));
+    const defaultX = Math.min(persistedLastGroupSize, Math.max(1, visibleWords.length));
     setGroupSizeDraft(String(defaultX));
     setGroupLockModalOpen(true);
-  }, [closeActiveSwipe, showToast, words.length]);
+  }, [closeActiveSwipe, showToast, visibleWords.length]);
 
   const handleUnlockGroupLock = useCallback(() => {
     if (!effectiveGroupLock) return;
@@ -1684,11 +1758,11 @@ export default function MainWordListScreen() {
 
   const currentListStarredCount = useMemo(() => {
     let n = 0;
-    for (const w of words) {
+    for (const w of visibleWords) {
       if (starredMap[w.id]) n += 1;
     }
     return n;
-  }, [starredMap, words]);
+  }, [starredMap, visibleWords]);
 
   const handleConfirmGroupLock = useCallback(() => {
     const size = parsedGroupSizeDraft;
@@ -1696,15 +1770,16 @@ export default function MainWordListScreen() {
       showToast('请输入大于 0 的每组单词数');
       return;
     }
-    if (words.length === 0) {
+    if (visibleWords.length === 0) {
       setGroupLockModalOpen(false);
       return;
     }
     hapticSuccess();
     persistedLastGroupSize = size;
     const prevStarredOrder = groupLockState?.starredGroup.orderedWordIds;
+    // 仅对当前 List 剩余可见单词进行分组，不恢复、不清除此前的本轮移除记录
     const locked = createLockedUnitState(
-      words.map((w) => w.id),
+      visibleWords.map((w) => w.id),
       size,
       starredMap,
       prevStarredOrder
@@ -1722,7 +1797,7 @@ export default function MainWordListScreen() {
     parsedGroupSizeDraft,
     showToast,
     starredMap,
-    words,
+    visibleWords,
   ]);
 
   const handleShuffleSingleGroup = useCallback(
@@ -1764,22 +1839,28 @@ export default function MainWordListScreen() {
       return;
     }
     setWords((prev) => {
-      if (prev.length <= 1) return prev;
-      const copy = prev.slice();
-      for (let i = copy.length - 1; i > 0; i -= 1) {
-        const j = Math.floor(Math.random() * (i + 1));
-        const tmp = copy[i];
-        copy[i] = copy[j];
-        copy[j] = tmp;
+      const dismissed = roundDismissedMapRef.current;
+      const visible: Word[] = [];
+      const hidden: Word[] = [];
+      for (const w of prev) {
+        if (dismissed[w.id]) hidden.push(w);
+        else visible.push(w);
       }
-      return copy;
+      if (visible.length <= 1) return prev;
+      for (let i = visible.length - 1; i > 0; i -= 1) {
+        const j = Math.floor(Math.random() * (i + 1));
+        const tmp = visible[i];
+        visible[i] = visible[j];
+        visible[j] = tmp;
+      }
+      return visible.concat(hidden);
     });
     showToast('已随机打乱当前单词排序');
   }, [closeActiveSwipe, commitGroupLockState, effectiveGroupLock, showToast]);
 
   const listRows = useMemo<HomeListRow[]>(() => {
     if (!effectiveGroupLock) {
-      return words.map((word, idx) => ({
+      return visibleWords.map((word, idx) => ({
         kind: 'word',
         rowKey: word.id,
         sectionId: null,
@@ -1787,7 +1868,7 @@ export default function MainWordListScreen() {
         indexInSection: idx,
       }));
     }
-    const wordById = new Map(words.map((w) => [w.id, w]));
+    const wordById = new Map(visibleWords.map((w) => [w.id, w]));
     const rows: HomeListRow[] = [];
     effectiveGroupLock.groups.forEach((group, gIdx) => {
       const groupWords: Word[] = [];
@@ -1854,7 +1935,7 @@ export default function MainWordListScreen() {
       });
     }
     return rows;
-  }, [displayMode, effectiveGroupLock, unmaskedIds, words]);
+  }, [displayMode, effectiveGroupLock, unmaskedIds, visibleWords]);
 
   const activeUnitIncludesMasteredReturn = useMemo(
     () =>
@@ -1869,43 +1950,57 @@ export default function MainWordListScreen() {
     [activeUnit, masteredReturnDays]
   );
 
+  /** 启动当前 List 闪卡（覆盖当前 List 全部可训练单词，包含本轮移除词，不含熟·移除词；不重置本轮移除状态） */
+  const openCurrentListFlashcard = useCallback(() => {
+    router.push({
+      pathname: '/study/session',
+      params: {
+        mode: 'zh_to_en_flashcard',
+        listId: activeUnit?.list?.id ?? '',
+        wordIds:
+          !activeUnit?.list?.id && words.length > 0
+            ? words.map((w) => w.id).join(',')
+            : '',
+        includeMastered: activeUnitIncludesMasteredReturn ? '1' : '',
+        unitLabel: activeUnit?.shortLabel ?? 'List 1',
+      },
+    });
+  }, [
+    activeUnit?.list?.id,
+    activeUnit?.shortLabel,
+    activeUnitIncludesMasteredReturn,
+    router,
+    words,
+  ]);
+
+  /** 启动当前 List 测验（拼写 + 选择，范围与闪卡完全一致；不重置本轮移除状态） */
+  const openCurrentListQuiz = useCallback(() => {
+    router.push({
+      pathname: '/study/quiz',
+      params: {
+        listId: activeUnit?.list?.id ?? '',
+        wordIds:
+          !activeUnit?.list?.id && words.length > 0
+            ? words.map((w) => w.id).join(',')
+            : '',
+        includeMastered: activeUnitIncludesMasteredReturn ? '1' : '',
+      },
+    });
+  }, [activeUnit?.list?.id, activeUnitIncludesMasteredReturn, router, words]);
+
   const toolActionOptions = useMemo<CapsuleExpandOption[]>(
     () => [
       {
         id: 'flashcard',
         label: '闪卡',
         icon: 'layers',
-        onPress: () =>
-          router.push({
-            pathname: '/study/session',
-            params: {
-              mode: 'zh_to_en_flashcard',
-              listId: activeUnit?.list?.id ?? '',
-              wordIds:
-                !activeUnit?.list?.id && activeUnit?.wordIds?.length
-                  ? activeUnit.wordIds.join(',')
-                  : '',
-              includeMastered: activeUnitIncludesMasteredReturn ? '1' : '',
-              unitLabel: activeUnit?.shortLabel ?? 'List 1',
-            },
-          }),
+        onPress: openCurrentListFlashcard,
       },
       {
         id: 'quiz',
         label: '测验',
         icon: 'edit-3',
-        onPress: () =>
-          router.push({
-            pathname: '/study/quiz',
-            params: {
-              listId: activeUnit?.list?.id ?? '',
-              wordIds:
-                !activeUnit?.list?.id && activeUnit?.wordIds?.length
-                  ? activeUnit.wordIds.join(',')
-                  : '',
-              includeMastered: activeUnitIncludesMasteredReturn ? '1' : '',
-            },
-          }),
+        onPress: openCurrentListQuiz,
       },
       {
         id: 'walkman',
@@ -1945,14 +2040,13 @@ export default function MainWordListScreen() {
     ],
     [
       activeUnit?.list?.id,
-      activeUnit?.shortLabel,
-      activeUnit?.wordIds,
-      activeUnitIncludesMasteredReturn,
       cycleDisplayMode,
       displayMode,
       handleToggleGroupLockPress,
       isGroupLocked,
       nextMaskLabel,
+      openCurrentListFlashcard,
+      openCurrentListQuiz,
       router,
       shuffleHomeWords,
     ]
@@ -2113,7 +2207,7 @@ export default function MainWordListScreen() {
         </View>
       </View>
 
-      {/* ================= 分组锁定轻提示栏（仅在开启分组锁定时展示，默认关闭 0 侵入） ================= */}
+      {/* ================= 分组锁定轻提示栏 / 未锁定时显示当前 List 本轮剩余训练数量 ================= */}
       {effectiveGroupLock ? (
         <View
           style={[
@@ -2147,6 +2241,30 @@ export default function MainWordListScreen() {
             <LineIcon name="unlock" size={12} color={theme.textSecondary} />
             <Text style={[styles.groupLockUnlockText, { color: theme.textSecondary }]}>解除</Text>
           </Pressable>
+        </View>
+      ) : activeUnit && totalCount > 0 ? (
+        <View style={styles.roundCountRow}>
+          <View
+            style={[
+              styles.roundCountPill,
+              {
+                backgroundColor: theme.sunken,
+                borderColor: theme.cardBorder,
+              },
+            ]}
+          >
+            <Text style={[styles.roundCountText, { color: theme.textSecondary }]} numberOfLines={1}>
+              {activeUnit.shortLabel} ·{' '}
+              <Text
+                style={{
+                  color: roundRemainingCount < totalCount ? theme.accent : theme.textPrimary,
+                  fontWeight: '700',
+                }}
+              >
+                {roundRemainingCount}/{totalCount}
+              </Text>
+            </Text>
+          </View>
         </View>
       ) : null}
 
@@ -2183,6 +2301,70 @@ export default function MainWordListScreen() {
             }}
           />
         </View>
+      ) : roundCleared ? (
+        <View style={styles.roundEmptyWrap}>
+          <View style={styles.roundQuickRow}>
+            <Pressable
+              accessibilityLabel="恢复本组"
+              onPress={() => void handleRestoreRound()}
+              style={({ pressed }) => [
+                styles.roundQuickBtn,
+                {
+                  backgroundColor: theme.mint,
+                  borderColor: theme.accent,
+                  transform: [{ scale: pressed ? 0.97 : 1 }],
+                },
+              ]}
+            >
+              <LineIcon name="rotate-ccw" size={15} color={theme.onMint} />
+              <Text style={[styles.roundQuickBtnText, { color: theme.onMint }]} numberOfLines={1}>
+                恢复本组
+              </Text>
+            </Pressable>
+
+            <Pressable
+              accessibilityLabel="闪卡"
+              onPress={() => {
+                hapticSelection();
+                openCurrentListFlashcard();
+              }}
+              style={({ pressed }) => [
+                styles.roundQuickBtn,
+                {
+                  backgroundColor: theme.card,
+                  borderColor: theme.cardBorder,
+                  transform: [{ scale: pressed ? 0.97 : 1 }],
+                },
+              ]}
+            >
+              <LineIcon name="layers" size={15} color={theme.accent} />
+              <Text style={[styles.roundQuickBtnText, { color: theme.textPrimary }]} numberOfLines={1}>
+                闪卡
+              </Text>
+            </Pressable>
+
+            <Pressable
+              accessibilityLabel="测验"
+              onPress={() => {
+                hapticSelection();
+                openCurrentListQuiz();
+              }}
+              style={({ pressed }) => [
+                styles.roundQuickBtn,
+                {
+                  backgroundColor: theme.card,
+                  borderColor: theme.cardBorder,
+                  transform: [{ scale: pressed ? 0.97 : 1 }],
+                },
+              ]}
+            >
+              <LineIcon name="edit-3" size={15} color={theme.accent} />
+              <Text style={[styles.roundQuickBtnText, { color: theme.textPrimary }]} numberOfLines={1}>
+                测验
+              </Text>
+            </Pressable>
+          </View>
+        </View>
       ) : (
         <FlatList<HomeListRow>
           ref={flatListRef}
@@ -2194,6 +2376,7 @@ export default function MainWordListScreen() {
             displayMode,
             customMeanings,
             starredMap,
+            roundDismissedMap,
             effectiveGroupLock,
             masteredReturnDays,
           }}
@@ -2361,6 +2544,8 @@ export default function MainWordListScreen() {
                 onEditMeaning={handleEditMeaning}
                 onToggleNotebook={(w) => void handleToggleNotebook(w)}
                 onToggleStar={(w) => void handleToggleStar(w)}
+                allowRoundDismiss={!isGroupLocked && item.sectionId !== STARRED_GROUP_ID}
+                onRoundDismiss={(w) => void handleRoundDismiss(w)}
                 onMasterAndDismiss={(w) => void handleMasterAndDismiss(w)}
                 returnedMilestoneDay={
                   activeUnit
@@ -2586,7 +2771,7 @@ export default function MainWordListScreen() {
             <View style={[styles.lockPreviewBox, { backgroundColor: theme.sunken }]}>
               <Text style={[styles.lockPreviewText, { color: theme.textPrimary }]}>
                 {parsedGroupSizeDraft
-                  ? `当前共 ${words.length} 词，将划分为 ${formatGroupPartitionPreview(words.length, parsedGroupSizeDraft).summary}`
+                  ? `当前共 ${visibleWords.length} 词，将划分为 ${formatGroupPartitionPreview(visibleWords.length, parsedGroupSizeDraft).summary}`
                   : '请输入大于 0 的数字'}
               </Text>
               {currentListStarredCount > 0 ? (
@@ -2700,6 +2885,51 @@ const styles = StyleSheet.create({
     flex: 1,
     padding: 20,
     justifyContent: 'center',
+  },
+  roundCountRow: {
+    paddingHorizontal: 20,
+    paddingBottom: 6,
+    flexDirection: 'row',
+    alignItems: 'center',
+  },
+  roundCountPill: {
+    paddingHorizontal: 10,
+    paddingVertical: 3,
+    borderRadius: radius.pill,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  roundCountText: {
+    fontSize: 12,
+    fontWeight: '600',
+  },
+  roundEmptyWrap: {
+    flex: 1,
+    paddingHorizontal: 20,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  roundQuickRow: {
+    width: '100%',
+    maxWidth: 420,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 10,
+  },
+  roundQuickBtn: {
+    flex: 1,
+    height: 44,
+    paddingHorizontal: 12,
+    borderRadius: radius.pill,
+    borderWidth: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+  },
+  roundQuickBtnText: {
+    fontSize: 13.5,
+    fontWeight: '700',
   },
   listContent: {
     paddingTop: 2,
