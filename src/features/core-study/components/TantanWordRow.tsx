@@ -129,8 +129,13 @@ export const TantanWordRow = React.memo(function TantanWordRow({
   const rightMetricsRef = useRef({ actionsW: rightActionsWidth, editEnd: editRightEdge });
   rightMetricsRef.current = { actionsW: rightActionsWidth, editEnd: editRightEdge };
 
-  // 左滑按钮宽度与深拉阈值：未锁定时展示「本轮移除 | 熟·移除」，锁定/星标组仅展示最右侧「熟·移除」
-  const canRoundDismiss = allowRoundDismiss && typeof onRoundDismiss === 'function';
+  const unfamiliarCount =
+    typeof progress?.unfamiliarCount === 'number' ? progress.unfamiliarCount : 0;
+  const starred =
+    typeof isStarred === 'boolean' ? isStarred : progress?.inVocabNotebook === true;
+
+  // 左滑按钮宽度与深拉阈值：未锁定且非星标词展示「本轮移除 | 熟·移除」，锁定/星标词/星标组仅展示最右侧「熟·移除」
+  const canRoundDismiss = allowRoundDismiss && !starred && typeof onRoundDismiss === 'function';
   const leftDualBtnWidth = Math.round(Math.min(92, Math.max(78, rowWidth * 0.235)));
   const leftSingleBtnWidth = Math.round(Math.min(112, Math.max(92, rowWidth * 0.27)));
   const leftSnapWidth = canRoundDismiss ? leftDualBtnWidth * 2 : leftSingleBtnWidth;
@@ -153,10 +158,6 @@ export const TantanWordRow = React.memo(function TantanWordRow({
 
   const [swipeDir, setSwipeDir] = useState<'none' | 'right' | 'left'>('none');
 
-  const unfamiliarCount =
-    typeof progress?.unfamiliarCount === 'number' ? progress.unfamiliarCount : 0;
-  const starred =
-    typeof isStarred === 'boolean' ? isStarred : progress?.inVocabNotebook === true;
   const resolvedSwipeKey = swipeKey ?? word.id;
   const handleStarPress = onToggleStar ?? onToggleNotebook;
   const stripColors = getUnfamiliarStripColors(unfamiliarCount, theme.mode);

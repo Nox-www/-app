@@ -60,13 +60,23 @@ const UNSUPPORTED_REMOTE_TTS_HOSTS: ReadonlyArray<{ pattern: RegExp; label: stri
   { pattern: /(?:^|\/\/)open\.bigmodel\.cn(?:\/|$)/i, label: '智谱 GLM' },
 ];
 
+export function isDashScopeCodingPlan(baseUrl: string, apiKey = ''): boolean {
+  return (
+    /coding\.dashscope(?:-intl)?\.aliyuncs\.com/i.test(baseUrl.trim()) ||
+    /^sk-sp-/i.test(apiKey.trim())
+  );
+}
+
 export function isDashScopeBaseUrl(baseUrl: string): boolean {
-  return /dashscope(?:-intl)?\.aliyuncs\.com/i.test(baseUrl.trim());
+  const trimmed = baseUrl.trim();
+  if (/coding\.dashscope(?:-intl)?\.aliyuncs\.com/i.test(trimmed)) return false;
+  return /dashscope(?:-intl)?\.aliyuncs\.com/i.test(trimmed);
 }
 
 /**
  * 服务商云端 TTS 能力矩阵：
- *   - 阿里云百炼（DashScope）：走原生 HTTPS `/api/v1/services/aigc/multimodal-generation/generation`（绝不请求不存在的 `/compatible-mode/v1/audio/speech`）
+ *   - 阿里云百炼 Coding Plan（coding.dashscope.aliyuncs.com / sk-sp-）：仅含代码对话模型，明确标记不支持云端 TTS
+ *   - 阿里云百炼（标准 DashScope）：走原生 HTTPS `/api/v1/services/aigc/multimodal-generation/generation`（并兜底 `SpeechSynthesizer`）
  *   - 硅基流动（SiliconFlow）：走 OpenAI 兼容 `/audio/speech` + 公开模型自动回退
  *   - DeepSeek / Kimi / 智谱官方：明确标记不支持云端 TTS，直接给出可操作中文提示，避免发出 404 请求
  *   - OpenAI / OneAPI / 自定义网关：走标准 `/audio/speech`
@@ -82,6 +92,15 @@ export function getRemoteTtsCapability(
       protocol: 'unsupported',
       providerLabel: '未配置',
       reason: '请先在「设置 → 统一 AI 接口中心」填写 API 地址与 API Key。',
+    };
+  }
+  if (isDashScopeCodingPlan(baseUrl, apiKey)) {
+    return {
+      supported: false,
+      protocol: 'unsupported',
+      providerLabel: '阿里云百炼 Coding Plan',
+      reason:
+        '阿里云百炼 Coding Plan 套餐 Key（sk-sp-...）仅包含代码对话模型，不包含云端 TTS 语音合成；可直接使用「本机离线合成音轨」，或改用标准阿里云百炼（非 Coding Plan）/ 硅基流动 Key。',
     };
   }
   if (isDashScopeBaseUrl(baseUrl)) {
@@ -132,6 +151,15 @@ export function resolveDashScopeTtsEndpoint(baseUrl: string): string {
   return `${origin}/api/v1/services/aigc/multimodal-generation/generation`;
 }
 
+/** 阿里云百炼 Qwen-Audio-3.x HTTP 语音合成端点（当 multimodal-generation 模型未开通时自动兜底尝试） */
+export function resolveDashScopeSpeechEndpoint(baseUrl: string): string {
+  const trimmed = baseUrl.trim();
+  const withProto = /^https?:\/\//i.test(trimmed) ? trimmed : 'https://' + trimmed;
+  const match = withProto.match(/^(https?:\/\/[^/]+)/i);
+  const origin = match ? match[1] : 'https://dashscope.aliyuncs.com';
+  return `${origin}/api/v1/services/audio/tts/SpeechSynthesizer`;
+}
+
 // ==========================================================
 // 1. HTTP 基础
 // ==========================================================
@@ -169,9 +197,14 @@ async function postWithTimeout(
         detail = '';
       }
       if (label === 'TTS' && response.status === 404) {
+        if (/Model not exist|model_not_found/i.test(detail)) {
+          throw new Error(
+            `[TTS] 语音合成模型不存在或当前账号/地域未开通（HTTP 404：${detail}）`
+          );
+        }
         const suffix = detail.length > 0 ? `（服务端返回：${detail}）` : '';
         throw new Error(
-          `[TTS] 当前 AI 服务商接口不支持该语音合成路径（HTTP 404）${suffix}。请确认服务商预设为阿里云百炼（千问）、硅基流动或支持 /audio/speech 的 OpenAI 兼容网关，或关闭云端 TTS 改用本地朗读。`
+          `[TTS] 当前 AI 服务商接口不支持该语音合成路径（HTTP 404）${suffix}。请确认服务商预设为阿里云百炼（千问）、硅基流动或支持 /audio/speech 的 OpenAI 兼容网关，或改用本机离线合成/本地朗读。`
         );
       }
       throw new Error(
@@ -347,7 +380,19 @@ function resolveSiliconFlowVoice(model: string, rawVoice: string): string {
   return `${model}:${safeSuffix}`;
 }
 
-const DASHSCOPE_HTTP_TTS_MODELS = ['qwen3-tts-flash', 'qwen-tts'] as const;
+const DASHSCOPE_MULTIMODAL_TTS_MODELS = [
+  'qwen3-tts-flash',
+  'qwen3-tts-instruct-flash',
+  'qwen3-tts-flash-2025-11-27',
+  'qwen-tts-latest',
+  'qwen-tts-2025-05-22',
+] as const;
+
+const DASHSCOPE_SPEECH_SYNTH_MODELS = [
+  { model: 'qwen-audio-3.1-tts-flash', voice: 'longanhuan_v3.1' },
+  { model: 'qwen-audio-3.0-tts-flash', voice: 'longanhuan_v3.0' },
+] as const;
+
 const DASHSCOPE_QWEN_TTS_VOICES = new Set([
   'Cherry',
   'Ethan',
@@ -358,7 +403,16 @@ const DASHSCOPE_QWEN_TTS_VOICES = new Set([
   'Sunny',
 ]);
 
-let resolvedDashScopeTtsModel: string | null = null;
+interface DashScopeTtsRoute {
+  origin: string;
+  endpoint: string;
+  kind: 'multimodal' | 'speech_synth';
+  model: string;
+  voice: string;
+  minimalPayload?: boolean;
+}
+
+let resolvedDashScopeTtsRoute: DashScopeTtsRoute | null = null;
 
 function resolveDashScopeVoice(rawVoice: string): string {
   const trimmed = rawVoice.trim();
@@ -424,80 +478,154 @@ async function fetchBinaryWithTimeout(url: string, timeoutMs: number, label: str
 
 /**
  * 阿里云百炼（DashScope）原生 HTTPS 语音合成：
- * 请求 POST https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation
- * 使用 qwen3-tts-flash / qwen-tts 返回可下载 WAV 音频（或 base64），彻底避免兼容模式 /audio/speech 404。
+ *   1. 优先尝试 /api/v1/services/aigc/multimodal-generation/generation（qwen3-tts-flash / qwen3-tts-instruct-flash / qwen-tts-latest 等），
+ *      若因参数格式返回 400 自动降级为精简入参重试；
+ *   2. 若全部 multimodal-generation 模型均不可用，自动兜底尝试 2026 Audio 3.x 端点 /api/v1/services/audio/tts/SpeechSynthesizer；
+ *   3. 成功一次即缓存有效路由，后续句单次直达；若全部失败则汇总真实原因（不再用已废弃的 qwen-tts 掩盖首条报错）。
  */
 async function synthesizeDashScopeTtsBuffer(
   shapedInput: string,
   cfg: AiApiConfig
 ): Promise<ArrayBuffer> {
-  const endpoint = resolveDashScopeTtsEndpoint(cfg.baseUrl);
+  const multimodalEndpoint = resolveDashScopeTtsEndpoint(cfg.baseUrl);
+  const speechEndpoint = resolveDashScopeSpeechEndpoint(cfg.baseUrl);
+  const originMatch = multimodalEndpoint.match(/^(https?:\/\/[^/]+)/i);
+  const origin = originMatch ? originMatch[1] : 'https://dashscope.aliyuncs.com';
   const voice = resolveDashScopeVoice(cfg.ttsVoice);
   const languageType = inferDashScopeLanguageType(shapedInput);
 
-  const modelCandidates: string[] = [];
-  const pushModel = (m: string) => {
-    const t = m.trim();
-    if (!t || modelCandidates.includes(t)) return;
-    modelCandidates.push(t);
+  const routes: DashScopeTtsRoute[] = [];
+  const pushRoute = (route: DashScopeTtsRoute) => {
+    const key = `${route.kind}|${route.model}`;
+    if (!route.model.trim() || routes.some((r) => `${r.kind}|${r.model}` === key)) return;
+    routes.push(route);
   };
 
-  // 若用户手填了原生 Qwen-TTS 系列模型名则优先尝试；旧版 cosyvoice* / OpenAI 占位模型直接跳过，避免无谓报错
-  if (cfg.ttsModel && /^qwen/i.test(cfg.ttsModel.trim())) {
-    pushModel(cfg.ttsModel);
-  }
-  if (resolvedDashScopeTtsModel) {
-    pushModel(resolvedDashScopeTtsModel);
-  }
-  for (const fallback of DASHSCOPE_HTTP_TTS_MODELS) {
-    pushModel(fallback);
+  if (resolvedDashScopeTtsRoute && resolvedDashScopeTtsRoute.origin === origin) {
+    pushRoute(resolvedDashScopeTtsRoute);
   }
 
+  const configuredModel = cfg.ttsModel?.trim() ?? '';
+  if (configuredModel && /^qwen/i.test(configuredModel) && configuredModel.toLowerCase() !== 'qwen-tts') {
+    if (/^qwen-audio-3/i.test(configuredModel)) {
+      pushRoute({
+        origin,
+        endpoint: speechEndpoint,
+        kind: 'speech_synth',
+        model: configuredModel,
+        voice: 'longanhuan_v3.1',
+      });
+    } else {
+      pushRoute({
+        origin,
+        endpoint: multimodalEndpoint,
+        kind: 'multimodal',
+        model: configuredModel,
+        voice,
+      });
+    }
+  }
+
+  for (const fallback of DASHSCOPE_MULTIMODAL_TTS_MODELS) {
+    pushRoute({
+      origin,
+      endpoint: multimodalEndpoint,
+      kind: 'multimodal',
+      model: fallback,
+      voice,
+    });
+  }
+
+  for (const speechFallback of DASHSCOPE_SPEECH_SYNTH_MODELS) {
+    pushRoute({
+      origin,
+      endpoint: speechEndpoint,
+      kind: 'speech_synth',
+      model: speechFallback.model,
+      voice: speechFallback.voice,
+    });
+  }
+
+  const attemptErrors: string[] = [];
   let lastError: unknown = null;
-  for (const model of modelCandidates) {
+
+  const parseDashScopeAudioResponse = async (response: Response): Promise<ArrayBuffer> => {
+    const contentType = response.headers.get('content-type') ?? '';
+    if (/audio\/|application\/octet-stream/i.test(contentType)) {
+      const bin = await response.arrayBuffer();
+      if (bin.byteLength <= 128) {
+        throw new Error('[TTS] 阿里云百炼返回的音频内容为空，请重试');
+      }
+      return bin;
+    }
+    const payload = (await response.json()) as {
+      code?: string;
+      message?: string;
+      output?: {
+        audio?: {
+          url?: string;
+          data?: string;
+        };
+      };
+    };
+    if (payload.code && payload.message && !payload.output?.audio) {
+      throw new Error(`[TTS] 百炼返回错误（${payload.code}）：${payload.message}`);
+    }
+    const audioUrl = payload.output?.audio?.url?.trim() ?? '';
+    const audioBase64 = payload.output?.audio?.data?.trim() ?? '';
+    let buffer: ArrayBuffer;
+    if (audioBase64.length > 64) {
+      buffer = base64ToArrayBuffer(audioBase64);
+    } else if (audioUrl.length > 0) {
+      buffer = await fetchBinaryWithTimeout(audioUrl, TTS_TIMEOUT_MS, 'TTS');
+    } else {
+      throw new Error('[TTS] 阿里云百炼未返回音频数据或下载链接，请检查语音合成模型权限');
+    }
+    if (buffer.byteLength <= 128) {
+      throw new Error('[TTS] 阿里云百炼返回的音频内容为空，请重试');
+    }
+    return buffer;
+  };
+
+  for (const route of routes) {
     for (let attempt = 0; attempt < 2; attempt += 1) {
       try {
+        const body =
+          route.kind === 'speech_synth'
+            ? {
+                model: route.model,
+                input: {
+                  text: shapedInput,
+                  voice: route.voice,
+                  format: 'mp3',
+                },
+              }
+            : route.minimalPayload
+              ? {
+                  model: route.model,
+                  input: {
+                    text: shapedInput,
+                    voice: 'Cherry',
+                  },
+                }
+              : {
+                  model: route.model,
+                  input: {
+                    text: shapedInput,
+                    voice: route.voice,
+                    language_type: languageType,
+                  },
+                };
+
         const response = await postWithTimeout(
-          endpoint,
+          route.endpoint,
           cfg.apiKey,
-          {
-            model,
-            input: {
-              text: shapedInput,
-              voice,
-              language_type: languageType,
-            },
-          },
+          body,
           TTS_TIMEOUT_MS,
           'TTS'
         );
-        const payload = (await response.json()) as {
-          code?: string;
-          message?: string;
-          output?: {
-            audio?: {
-              url?: string;
-              data?: string;
-            };
-          };
-        };
-        if (payload.code && payload.message && !payload.output?.audio) {
-          throw new Error(`[TTS] 百炼返回错误（${payload.code}）：${payload.message}`);
-        }
-        const audioUrl = payload.output?.audio?.url?.trim() ?? '';
-        const audioBase64 = payload.output?.audio?.data?.trim() ?? '';
-        let buffer: ArrayBuffer;
-        if (audioBase64.length > 64) {
-          buffer = base64ToArrayBuffer(audioBase64);
-        } else if (audioUrl.length > 0) {
-          buffer = await fetchBinaryWithTimeout(audioUrl, TTS_TIMEOUT_MS, 'TTS');
-        } else {
-          throw new Error('[TTS] 阿里云百炼未返回音频数据或下载链接，请检查模型权限（qwen3-tts-flash）');
-        }
-        if (buffer.byteLength <= 128) {
-          throw new Error('[TTS] 阿里云百炼返回的音频内容为空，请重试');
-        }
-        resolvedDashScopeTtsModel = model;
+        const buffer = await parseDashScopeAudioResponse(response);
+        resolvedDashScopeTtsRoute = route;
         return buffer;
       } catch (err: unknown) {
         lastError = err;
@@ -506,15 +634,45 @@ async function synthesizeDashScopeTtsBuffer(
         if (/401|InvalidApiKey|Arrearage|Quota/i.test(msg)) {
           throw err;
         }
+        // 参数格式 400（非 Model not exist）：对同一模型剥离 language_type/自定义音色重试一次
+        if (
+          route.kind === 'multimodal' &&
+          !route.minimalPayload &&
+          attempt === 0 &&
+          /HTTP 400/i.test(msg) &&
+          !/Model not exist/i.test(msg)
+        ) {
+          route.minimalPayload = true;
+          continue;
+        }
         const isTransient = /429|500|502|503|504|超时|network|fetch/i.test(msg);
         if (isTransient && attempt === 0) {
           await new Promise((r) => setTimeout(r, 1200));
           continue;
         }
-        console.warn('[TTS] 百炼原生模型尝试失败，自动回退下一个模型：', model, msg);
+        attemptErrors.push(`${route.model}(${msg.includes('Model not exist') ? 'Model not exist' : msg.slice(0, 60)})`);
+        console.warn('[TTS] 百炼原生模型尝试失败，自动回退下一个候选：', route.model, msg);
         break;
       }
     }
+  }
+
+  const allModelNotExist =
+    attemptErrors.length > 0 && attemptErrors.every((e) => /Model not exist/i.test(e));
+  if (allModelNotExist) {
+    const tried = routes
+      .slice(0, 4)
+      .map((r) => r.model)
+      .join(' / ');
+    throw new Error(
+      `[TTS] 阿里云百炼返回「Model not exist」（已尝试 ${tried} 等模型均不存在或未开通）。请核对：1）百炼控制台是否已开通 Qwen-TTS 语音合成；2）API Key 所属地域（北京/新加坡）与 BaseURL 是否一致；3）若是 Coding Plan 套餐 Key 则不含云端 TTS。可直接点击「改用本机离线合成」免费生成同步音轨。`
+    );
+  }
+
+  if (attemptErrors.length > 0) {
+    throw new Error(
+      `[TTS] 阿里云百炼语音合成失败（${attemptErrors.slice(0, 2).join('；')}）。请检查百炼语音模型权限，或改用本机离线合成音轨。`
+    );
   }
 
   throw lastError instanceof Error ? lastError : new Error('[TTS] 阿里云百炼语音合成失败');

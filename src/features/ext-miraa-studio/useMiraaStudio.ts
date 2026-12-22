@@ -42,6 +42,7 @@ import {
 } from '@features/ext-dictionary';
 
 import { getRemoteTtsCapability } from './aiApi';
+import { hasNativeOfflineTtsSynthesizer } from '../../../modules/parro-walkman';
 import {
   MiraaStudioEngine,
   loadStudioPrefs,
@@ -219,6 +220,8 @@ export function useMiraaStudio() {
   const subtitleProgress = episode && task?.episodeId === episode.id
     ? task : episode?.subtitleProgress ? { ...episode.subtitleProgress, active: false } : null;
   const [preparingTrack, setPreparingTrack] = useState<string | null>(null);
+  const preparingTrackRef = useRef<string | null>(null);
+  preparingTrackRef.current = preparingTrack;
   const [trackTask, setTrackTask] = useState<{
     episodeId: string;
     active: boolean;
@@ -742,10 +745,10 @@ export function useMiraaStudio() {
     [engine]
   );
 
-  /** 一次性生成并永久保存本篇全部本地音轨 + 词级时间戳校准（保存后不再重复生成） */
-  const prepareLocalAudioTrack = useCallback(async () => {
+  /** 一次性生成并永久保存本篇全部本地音轨 + 词级时间戳校准（保存后不再重复生成；云端不可用时 Android 支持一键本机离线合成） */
+  const runPrepareLocalAudioTrack = useCallback(async (preferredSource: 'cloud' | 'local_offline' = 'cloud') => {
     const ep = episodeRef.current;
-    if (ep === null || ep.cues.length === 0 || preparingTrack !== null) return;
+    if (ep === null || ep.cues.length === 0 || preparingTrackRef.current !== null) return;
     // 每次点击「生成」前拉取最新统一 AI 配置，避免刚改完 API Key/TTS 音色未生效
     const latestAi = await loadAiCoachSettings();
     const candidateAi: AiApiConfig = {
@@ -759,20 +762,37 @@ export function useMiraaStudio() {
       remoteTtsEnabled: prefsRef.current.ai.remoteTtsEnabled,
     };
 
-    // 能力预检：若当前服务商不支持云端 TTS 或未配置 Key，直接给出可操作中文说明，不再强行发 14 次 404 请求
-    const ttsCap = getRemoteTtsCapability(candidateAi);
-    if (!ttsCap.supported) {
-      const reason = ttsCap.reason ?? '当前 AI 服务商不支持云端音轨合成，请更换支持云端 TTS 的服务商。';
-      setTrackTask({
-        episodeId: ep.id,
-        active: false,
-        done: 0,
-        total: ep.cues.length,
-        failed: ep.cues.length,
-        message: reason,
-      });
-      parroAlert('无法生成云端音轨', reason);
-      return;
+    const useOfflineNative = preferredSource === 'local_offline';
+    const canOfferOfflineNative = hasNativeOfflineTtsSynthesizer();
+
+    if (!useOfflineNative) {
+      // 能力预检：若当前服务商不支持云端 TTS 或未配置 Key，不再强行发 404 请求；Android 端提供一键本机离线合成
+      const ttsCap = getRemoteTtsCapability(candidateAi);
+      if (!ttsCap.supported) {
+        const reason = ttsCap.reason ?? '当前 AI 服务商不支持云端音轨合成，请更换支持云端 TTS 的服务商。';
+        setTrackTask({
+          episodeId: ep.id,
+          active: false,
+          done: 0,
+          total: ep.cues.length,
+          failed: ep.cues.length,
+          message: reason,
+        });
+        if (canOfferOfflineNative) {
+          parroAlert('当前接口不支持云端 TTS', reason, [
+            { text: '取消', style: 'cancel' },
+            {
+              text: '使用本机离线合成',
+              onPress: () => {
+                void runPrepareLocalAudioTrack('local_offline');
+              },
+            },
+          ]);
+        } else {
+          parroAlert('无法生成云端音轨', reason);
+        }
+        return;
+      }
     }
 
     const freshPrefs: StudioPrefs = {
@@ -787,27 +807,37 @@ export function useMiraaStudio() {
     engine.setPrefs(freshPrefs);
 
     const total = ep.cues.length;
-    setPreparingTrack(`正在生成本地音轨 0/${total} 句…`);
+    const initMsg = `${useOfflineNative ? '正在本机离线合成音轨' : '正在生成本地音轨'} 0/${total} 句…`;
+    preparingTrackRef.current = initMsg;
+    setPreparingTrack(initMsg);
     setTrackTask({
       episodeId: ep.id,
       active: true,
       done: 0,
       total,
       failed: 0,
-      message: `正在生成本地音轨 0 / ${total} 句…`,
+      message: `${useOfflineNative ? '正在本机离线合成音轨' : '正在生成本地音轨'} 0 / ${total} 句…`,
     });
     try {
-      const res = await engine.prepareAndAlignAllCues((info) => {
-        setPreparingTrack(info.message);
-        setTrackTask({
-          episodeId: ep.id,
-          active: true,
-          done: info.done,
-          total: info.total,
-          failed: info.failed,
-          message: info.message,
-        });
-      });
+      const accent = useAppStore.getState().settings.accent;
+      const res = await engine.prepareAndAlignAllCues(
+        (info) => {
+          preparingTrackRef.current = info.message;
+          setPreparingTrack(info.message);
+          setTrackTask({
+            episodeId: ep.id,
+            active: true,
+            done: info.done,
+            total: info.total,
+            failed: info.failed,
+            message: info.message,
+          });
+        },
+        {
+          source: useOfflineNative ? 'local_offline' : 'cloud',
+          accent,
+        }
+      );
       if (res && res.cues.length > 0) {
         const latest = episodeRef.current;
         if (!latest || latest.id !== ep.id || latest.cues.length !== ep.cues.length ||
@@ -820,7 +850,9 @@ export function useMiraaStudio() {
         engine.updateEpisode(updated);
         const doneMsg =
           res.failed === 0
-            ? '本地音轨已永久保存并完成同步校准！'
+            ? useOfflineNative
+              ? '本机离线音轨已永久保存并完成同步校准！'
+              : '本地音轨已永久保存并完成同步校准！'
             : `已保存 ${res.done}/${total} 句，${res.failed} 句失败（点右上圆环可重试）`;
         setTrackTask({
           episodeId: ep.id,
@@ -845,11 +877,39 @@ export function useMiraaStudio() {
         failed: total,
         message: `生成失败：${errMsg}`,
       });
-      if (episodeRef.current?.id === ep.id) parroAlert('音轨生成失败', errMsg);
+      preparingTrackRef.current = null;
+      setPreparingTrack(null);
+      if (episodeRef.current?.id === ep.id) {
+        if (!useOfflineNative && canOfferOfflineNative) {
+          parroAlert('云端音轨生成失败', errMsg, [
+            { text: '知道了', style: 'cancel' },
+            {
+              text: '改用本机离线合成',
+              onPress: () => {
+                void runPrepareLocalAudioTrack('local_offline');
+              },
+            },
+          ]);
+        } else {
+          parroAlert('音轨生成失败', errMsg);
+        }
+      }
+      return;
     } finally {
+      preparingTrackRef.current = null;
       setPreparingTrack(null);
     }
-  }, [engine, preparingTrack, showToast]);
+  }, [engine, showToast]);
+
+  const prepareLocalAudioTrack = useCallback(
+    () => runPrepareLocalAudioTrack('cloud'),
+    [runPrepareLocalAudioTrack]
+  );
+
+  const prepareOfflineLocalAudioTrack = useCallback(
+    () => runPrepareLocalAudioTrack('local_offline'),
+    [runPrepareLocalAudioTrack]
+  );
 
   const removeEpisode = useCallback(
     (id: string) => {
@@ -1146,6 +1206,7 @@ export function useMiraaStudio() {
     attachText,
     updateEpisodeCues,
     prepareLocalAudioTrack,
+    prepareOfflineLocalAudioTrack,
     openEpisode,
     closeEpisode,
     removeEpisode,

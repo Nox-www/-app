@@ -45,6 +45,8 @@ export interface AiChatOptions {
   signal?: AbortSignal;
   /** 临时覆盖本次请求的模型名 */
   model?: string;
+  /** 尝试启用 OpenAI 兼容 JSON Mode（服务端不支持返回 400 时自动降级去掉并记忆） */
+  responseFormatJson?: boolean;
 }
 
 export interface AiProviderPreset {

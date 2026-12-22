@@ -13,9 +13,10 @@ export interface UnifiedAiWordLookupResult {
   spelling: string;
   targetLevel: string;
   detailedMeanings?: Array<{ pos: string; zh: string }>; // 📖 完整多词性详细释义（含常见引申义/熟词僻义）
-  coreNuance: string;          // 🎯 核心神韵：一句话大白话讲透这个词的画面感与地道语感
+  /** @deprecated 已移除展示，仅保留可选字段以兼容旧缓存读取 */
+  coreNuance?: string;
   aiMnemonic: string;          // 💡 一秒妙记：词根词缀拆解 + 谐音/联想画面助记
-  collocations: Array<{ en: string; zh: string }>; // 🔗 2~3个高频真题/地道搭配
+  collocations: Array<{ en: string; zh: string }>; // 🔗 2个高频真题/地道搭配
   iPlusOneSentences: Array<{   // 🪜 i+1 自适应例句（不超纲、不幼稚，优先串联刚学过的词）
     en: string;
     zh: string;
@@ -56,35 +57,30 @@ export function buildWordLookupSkillPrompts(
   contextSentence?: string
 ): { systemPrompt: string; userPrompt: string } {
   const levelDesc = LEVEL_NAMES[profile.targetLevel] ?? LEVEL_NAMES.cet6;
-  const reusedCandidates = profile.masteredSampleWords.slice(0, 8).join(', ');
-  const weakCandidates = profile.recentWeakWords.slice(0, 5).join(', ');
-
-  const systemPrompt = [
-    '你是一位精通认知记忆学与二语习得「i+1 可理解性输入」理论的顶级英语词汇教练。',
-    '无论用户查询哪个单词，你必须严格按照统一的 6 维助记模板输出纯 JSON（不要输出 markdown 代码块包裹符）：',
-    '{',
-    '  "detailedMeanings": [{ "pos": "词性如 v. / n. / adj.", "zh": "该词性下的详尽中文释义（含常用引申义、语境义或熟词僻义）" }],',
-    '  "coreNuance": "用一句生动大白话点透该词的本质画面感/地道语感（35字以内）",',
-    '  "aiMnemonic": "词根词缀拆解 + 趣味谐音或联想记忆钩子，好记不生硬",',
-    '  "collocations": [{ "en": "高频短语搭配", "zh": "精准释义" }],',
-    '  "iPlusOneSentences": [{ "en": "英文例句", "zh": "自然中文译文", "reusedLearnedWords": ["句中顺带复现的已学词"] }],',
-    '  "confusableCompare": "与最易混淆的形近词或近义词的一句话秒辨；若无易混词则列出核心派生词族"',
-    '}',
-    '【硬性难度红线（i+1 原则）】：',
-    '1. 用户当前主攻阶段为：' + levelDesc + '。',
-    '2. 例句和搭配中的陪衬词汇严禁出现超出该阶段的生僻难词，但也绝不能写成小学生式的无营养短句（如 I have a...）。',
+  const reusedCandidates = profile.masteredSampleWords.slice(0, 5).join(', ');
+  const weakCandidates = profile.recentWeakWords.slice(0, 3).join(', ');
+  const reuseHint =
     reusedCandidates.length > 0
-      ? '3. 若语义自然，请优先在例句中巧妙融入 1~2 个用户最近学过的词帮助串记：[' + reusedCandidates + ']' +
-        (weakCandidates.length > 0 ? ' 或薄弱词 [' + weakCandidates + ']' : '') + '。'
-      : '3. 例句需贴近真题阅读或真实生活高频场景。',
+      ? '例句若自然可顺带融入1个已学词[' +
+        reusedCandidates +
+        ']' +
+        (weakCandidates.length > 0 ? '或[' + weakCandidates + ']' : '') +
+        '。'
+      : '';
+
+  // 精简提示词与严格字数上限（~180-230 输出 token），将首次查词耗时压至 2~4 秒内
+  const systemPrompt = [
+    '英语词汇教练，只输出纯JSON（无markdown围栏、无多余解释），按此5键紧凑返回：',
+    '{"detailedMeanings":[{"pos":"词性","zh":"精炼多义/引申义(≤20字)"}],"aiMnemonic":"词根拆解或联想助记(≤38字)","collocations":[{"en":"高频搭配","zh":"简明释义(≤10字)"}],"iPlusOneSentences":[{"en":"自然英文例句(≤16词)","zh":"自然中文","reusedLearnedWords":[]}],"confusableCompare":"易混词一句秒辨或核心派生词族(≤36字)"}',
+    '约束：水平=' + levelDesc + '；detailedMeanings 1~3条，collocations 2条，iPlusOneSentences 1~2条；禁止超纲陪衬词与空话；' + reuseHint,
   ].join('\n');
 
   const baseMeanings = word.meanings.map((m) => (m.pos ? m.pos + ' ' + m.zh : m.zh)).join('；');
   const userPrompt = [
-    '目标查询单词：' + word.spelling,
-    baseMeanings.length > 0 ? '基础词库释义：' + baseMeanings : '',
+    '词：' + word.spelling,
+    baseMeanings.length > 0 ? '基础义：' + baseMeanings : '',
     contextSentence && contextSentence.trim().length > 0
-      ? '用户遇到该词的真实原句语境："' + contextSentence.trim() + '"（请在解析中呼应此语境用法）'
+      ? '原句："' + contextSentence.trim().slice(0, 220) + '"'
       : '',
   ]
     .filter((line) => line.length > 0)
@@ -109,8 +105,8 @@ export function buildWordFollowUpMessages(
     '你正在协助用户针对单词 "' + word.spelling + '" 进行一对一深度追问解答。',
     '用户当前英语水平：' + levelDesc + '。',
     contextSentence ? '当前阅读原句语境："' + contextSentence + '"' : '',
-    initialCard
-      ? '此前已为该词生成的助记摘要：神韵=' + initialCard.coreNuance + '；妙记=' + initialCard.aiMnemonic
+    initialCard && initialCard.aiMnemonic
+      ? '此前已为该词生成的助记摘要：妙记=' + initialCard.aiMnemonic
       : '',
     '回复规范：直奔主题、排版清爽（善用短分点）、举例难度严格适配用户当前水平（i+1），每次回答控制在 150 字以内，清晰好读。',
   ]

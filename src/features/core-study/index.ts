@@ -37,7 +37,11 @@ export {
   type TapWordAction,
 } from './studyPrefs';
 
-export { DEFAULT_USER_PROFILE, buildUserProficiencyProfile } from './profileService';
+export {
+  DEFAULT_USER_PROFILE,
+  buildUserProficiencyProfile,
+  getCachedUserProficiencyProfile,
+} from './profileService';
 export { loadStudySession, type LoadSessionOptions } from './sessionData';
 export {
   useStudySession,

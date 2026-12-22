@@ -1,12 +1,12 @@
 <div align="center">
 
-# Parro v4.3.0
+# Parro v4.3.1
 
 **像云朵一样轻的全离线优先英语学习台 · 极简刷词 × 分组锁定与星标生词 × 原生抽轨双语精听 × 随身听**
 
 [![Latest Release](https://img.shields.io/github/v/release/Nox-www/-app?label=Android%20APK&color=5B9BD5&style=flat-square)](https://github.com/Nox-www/-app/releases/latest)
 [![Build Android APK](https://img.shields.io/github/actions/workflow/status/Nox-www/-app/release-apk.yml?label=APK%20Build&style=flat-square)](https://github.com/Nox-www/-app/actions/workflows/release-apk.yml)
-[![Version](https://img.shields.io/badge/Version-v4.3.0-3D79AE?style=flat-square)](https://github.com/Nox-www/-app/releases/latest)
+[![Version](https://img.shields.io/badge/Version-v4.3.1-3D79AE?style=flat-square)](https://github.com/Nox-www/-app/releases/latest)
 [![Expo SDK](https://img.shields.io/badge/Expo%20SDK-58-4630EB?style=flat-square)](https://expo.dev)
 [![React Native](https://img.shields.io/badge/React%20Native-0.88-61DAFB?style=flat-square)](https://reactnative.dev)
 [![TypeScript](https://img.shields.io/badge/TypeScript-6.0-3178C6?style=flat-square)](https://www.typescriptlang.org)
@@ -49,7 +49,7 @@
 - **多媒介导入与永久本地音轨**：支持导入音视频、SRT/VTT 字幕、PDF/DOCX/TXT 文档与图片 OCR；导入时支持自定义命名，长按列表卡片支持随时重命名或删除；云端自然 TTS 合成音频永久落盘本地，二次打开零流量秒播。
 
 ### 5. 统一 AI 深度解析 × 多端同步与数据防丢
-- **秒级统一查词卡**：兼容硅基流动、DeepSeek、阿里云百炼、OpenAI 等接口（自动注入 `enable_thinking: false` 规避推理模型长延迟），底部单入口抽屉支持自由拖拽高度、双语例句、核心神韵/词根助记/易混辨析与多轮追问；自动同步导出外部 AI 教练所需的学习者画像 `SKILL.md`，并支持 `PARRO_TOMORROW:` 协议一键回流明日加餐词。
+- **秒级统一查词卡**：兼容硅基流动、DeepSeek、阿里云百炼、OpenAI 等接口（全系列关闭隐式思考 + JSON Mode + 双端 SSE 实时流式渲染与后台预热），底部单入口抽屉支持自由拖拽高度、双语例句、详细释义/词根助记/易混辨析与多轮追问；自动同步导出外部 AI 教练所需的学习者画像 `SKILL.md`，并支持 `PARRO_TOMORROW:` 协议一键回流明日加餐词。
 - **精致一致的视觉与防误操作体验**：全站 70+ 枚 `24×24` 纯几何矢量 SVG 图标、支持点击与 1:1 跟手拖拽切换的三栏悬浮胶囊导航栏、6 款马卡龙预设与自定义取色器、全局统一 `ParroDialog` 圆角弹窗（零原生割裂弹窗）、AI 接口与网盘配置**防误删保护锁**。
 - **多重数据零丢失保障**：WebDAV LWW 毫秒级增量同步（含 `devices.json` 多设备昵称与协同设备清单） + `.parro.json` 全量本地备份导出/恢复 + SQLite 只增不删迁移 + 应用内 GitHub Release 自动检测更新推送（同包名 `com.personal.tanmiraa` 原位覆盖安装 100% 保留个人数据）。
 

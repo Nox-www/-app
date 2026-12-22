@@ -133,7 +133,8 @@ export const TTS_MODEL_PRESETS: Record<string, readonly TtsModelPreset[]> = {
   ],
   qwen: [
     { id: 'qwen3_tts_flash', label: 'Qwen3-TTS-Flash（百炼原生·推荐）', model: 'qwen3-tts-flash', defaultVoiceSuffix: 'Cherry' },
-    { id: 'qwen_tts', label: 'Qwen-TTS（百炼原生·稳定）', model: 'qwen-tts', defaultVoiceSuffix: 'Cherry' },
+    { id: 'qwen3_tts_instruct', label: 'Qwen3-TTS-Instruct（可控语调）', model: 'qwen3-tts-instruct-flash', defaultVoiceSuffix: 'Cherry' },
+    { id: 'qwen_audio_31_tts', label: 'Qwen-Audio-3.1-TTS（Audio 3.1）', model: 'qwen-audio-3.1-tts-flash', defaultVoiceSuffix: 'Cherry' },
   ],
 };
 
@@ -225,10 +226,16 @@ export function sanitizeAiCoachSettings(raw: Partial<AiCoachSettings> | null): A
     ttsVoice = buildVoiceForModel('siliconflow', ttsModel, ttsVoice || 'alex');
   }
 
-  // 自动迁移阿里云百炼旧版 WebSocket 专有预设 cosyvoice-v1 / long* -> DashScope 原生 HTTP 模型 qwen3-tts-flash
+  // 自动迁移阿里云百炼旧版 WebSocket 专有预设 cosyvoice-v1 / 已废弃 qwen-tts / long* -> DashScope 原生 HTTP 模型 qwen3-tts-flash
   const isDashScope = providerId === 'qwen' || /dashscope(?:-intl)?\.aliyuncs\.com/i.test(baseUrl);
   if (isDashScope) {
-    if (!ttsModel || /^cosyvoice/i.test(ttsModel) || ttsModel === 'gpt-4o-mini-tts' || ttsModel === 'tts-1') {
+    if (
+      !ttsModel ||
+      /^cosyvoice/i.test(ttsModel) ||
+      ttsModel.toLowerCase() === 'qwen-tts' ||
+      ttsModel === 'gpt-4o-mini-tts' ||
+      ttsModel === 'tts-1'
+    ) {
       ttsModel = 'qwen3-tts-flash';
     }
     if (!ttsVoice || /^long/i.test(ttsVoice) || /^(alloy|alex|nova|echo)$/i.test(ttsVoice) || ttsVoice.includes(':')) {

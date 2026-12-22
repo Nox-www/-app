@@ -41,13 +41,30 @@ function isValidLevel(value: unknown): value is UserProficiencyProfile['targetLe
   return value === 'cet4' || value === 'cet6' || value === 'kaoyan' || value === 'ielts_toefl';
 }
 
-export async function buildUserProficiencyProfile(): Promise<UserProficiencyProfile> {
+const PROFILE_CACHE_TTL_MS = 30_000;
+let cachedProfile: { value: UserProficiencyProfile; bookId: string | null; at: number } | null = null;
+
+/** 同步读取最近一次构建好的学习者画像（供 UnifiedWordSheet 首帧直用，避免先按默认 cet4 发起后又打断重发） */
+export function getCachedUserProficiencyProfile(): UserProficiencyProfile {
+  return cachedProfile?.value ?? DEFAULT_USER_PROFILE;
+}
+
+export async function buildUserProficiencyProfile(forceRefresh = false): Promise<UserProficiencyProfile> {
+  const settings = useAppStore.getState().settings;
+  if (
+    !forceRefresh &&
+    cachedProfile !== null &&
+    cachedProfile.bookId === settings.activeBookId &&
+    Date.now() - cachedProfile.at < PROFILE_CACHE_TTL_MS
+  ) {
+    return cachedProfile.value;
+  }
+
   const override = await PluginKVStore.get<Partial<UserProficiencyProfile>>(
     CORE_STUDY_PLUGIN_ID,
     PROFILE_OVERRIDE_KEY
   );
 
-  const settings = useAppStore.getState().settings;
   const book =
     settings.activeBookId !== null ? await getWordBookById(settings.activeBookId) : null;
 
@@ -71,7 +88,7 @@ export async function buildUserProficiencyProfile(): Promise<UserProficiencyProf
       ? override.estimatedVocabSize
       : null;
 
-  return {
+  const built: UserProficiencyProfile = {
     targetLevel:
       override !== null && isValidLevel(override.targetLevel)
         ? override.targetLevel
@@ -86,4 +103,6 @@ export async function buildUserProficiencyProfile(): Promise<UserProficiencyProf
         ? override.preferredAiProvider
         : DEFAULT_AI_PROVIDER,
   };
+  cachedProfile = { value: built, bookId: settings.activeBookId, at: Date.now() };
+  return built;
 }

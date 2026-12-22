@@ -103,6 +103,26 @@ function formatDateTime(iso: string): string {
   );
 }
 
+/** 各主流服务商的极速查词对话模型建议（1~3 秒极速模型优先） */
+const FAST_CHAT_MODEL_PRESETS: Record<string, ReadonlyArray<{ model: string; label: string }>> = {
+  qwen: [
+    { model: 'qwen-flash', label: 'qwen-flash（极速 1~2s）' },
+    { model: 'qwen-turbo', label: 'qwen-turbo（极速）' },
+    { model: 'qwen-plus', label: 'qwen-plus（均衡）' },
+  ],
+  siliconflow: [
+    { model: 'Qwen/Qwen3-8B', label: 'Qwen3-8B（极速 1~2s）' },
+    { model: 'Qwen/Qwen2.5-7B-Instruct', label: 'Qwen2.5-7B（极速）' },
+    { model: 'deepseek-ai/DeepSeek-V3', label: 'DeepSeek-V3（均衡）' },
+  ],
+  deepseek: [{ model: 'deepseek-chat', label: 'deepseek-chat（非思考·更快）' }],
+  openai: [
+    { model: 'gpt-4o-mini', label: 'gpt-4o-mini（极速）' },
+    { model: 'gpt-4.1-mini', label: 'gpt-4.1-mini（均衡）' },
+  ],
+  glm: [{ model: 'glm-4-flash', label: 'glm-4-flash（极速免费）' }],
+};
+
 export interface AiCoachSettingsSectionProps {
   /** 'api_only' = 仅统一 AI 接口与 TTS；'skill_only' = 仅外部 AI Skill 栏目；默认 'all' */
   mode?: 'all' | 'api_only' | 'skill_only';
@@ -540,6 +560,30 @@ export function AiCoachSettingsSection({ mode = 'all' }: AiCoachSettingsSectionP
       />
 
       <Text style={styles.label}>Model</Text>
+      {FAST_CHAT_MODEL_PRESETS[draft.providerId] ? (
+        <View style={[styles.presetsWrap, { marginBottom: 6 }]}>
+          {FAST_CHAT_MODEL_PRESETS[draft.providerId].map((opt) => {
+            const active = draft.model.trim() === opt.model;
+            return (
+              <Pressable
+                key={opt.model}
+                accessibilityRole="button"
+                disabled={apiLocked}
+                onPress={() => update({ model: opt.model })}
+                style={[
+                  styles.presetChip,
+                  active ? styles.presetChipActive : null,
+                  apiLocked ? { opacity: 0.65 } : null,
+                ]}
+              >
+                <Text style={[styles.presetText, active ? styles.presetTextActive : null]}>
+                  {opt.label}
+                </Text>
+              </Pressable>
+            );
+          })}
+        </View>
+      ) : null}
       <TextInput
         value={draft.model}
         onChangeText={(value) => {

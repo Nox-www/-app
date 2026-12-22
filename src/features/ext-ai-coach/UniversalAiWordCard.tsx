@@ -9,8 +9,8 @@
  * 所以本组件天然在四个查词场景同时生效，零侵入。
  *
  * 能力：
- *   1. 统一 5 栏高颜值卡片（核心神韵 / 一秒妙记 / 高频搭配 / i+1 例句 / 易混秒辨）
- *   2. 优先读 plugin_kv 缓存（0 延迟）；未命中自动或手动生成并缓存
+ *   1. 统一 5 栏高颜值卡片（详细释义 / 一秒妙记 / 高频搭配 / i+1 例句 / 易混秒辨）
+ *   2. 优先读 plugin_kv 缓存（0 延迟）；未命中支持 SSE 流式渐进展示（首段 ~1s 出字）并缓存
  *   3. 右上角 🔄 重新生成
  *   4. 底部常驻「💬 继续提问」：快捷追问胶囊 + 自由输入 + 多轮上下文
  *      追问笔记按 word.id 缓存，下次点开还在，随双机同步
@@ -166,6 +166,8 @@ export function UniversalAiWordCard({
   const configured = isAiConfigured(settings);
 
   const [record, setRecord] = useState<AiWordCardCacheRecord | null>(null);
+  const [streamingPartial, setStreamingPartial] =
+    useState<Partial<UnifiedAiWordLookupResult> | null>(null);
   const [hydrated, setHydrated] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -201,6 +203,7 @@ export function UniversalAiWordCard({
 
     setHydrated(false);
     setRecord(null);
+    setStreamingPartial(null);
     recordRef.current = null;
     setError(null);
     setLoading(false);
@@ -246,11 +249,16 @@ export function UniversalAiWordCard({
     async (force: boolean) => {
       const genSeq = ++genSeqRef.current;
       setLoading(true);
+      setStreamingPartial(null);
       setError(null);
       try {
         const result = await generateWordCard(word, profile, {
           force,
           contextSentence: effectiveContext,
+          onPartial: (partial) => {
+            if (genSeq !== genSeqRef.current) return;
+            setStreamingPartial(partial);
+          },
         });
         if (genSeq !== genSeqRef.current) return;
         const nextRecord: AiWordCardCacheRecord = {
@@ -259,10 +267,12 @@ export function UniversalAiWordCard({
           result,
           cachedAt: Date.now(),
         };
+        setStreamingPartial(null);
         setRecord(nextRecord);
         recordRef.current = nextRecord;
       } catch (caught: unknown) {
         if (genSeq !== genSeqRef.current) return;
+        setStreamingPartial(null);
         setError(describeAiError(caught));
       } finally {
         if (genSeq === genSeqRef.current) setLoading(false);
@@ -406,6 +416,9 @@ export function UniversalAiWordCard({
   // 4. 渲染
   // ------------------------------------------------------
   const result: UnifiedAiWordLookupResult | null = record !== null ? record.result : null;
+  const displayResult: Partial<UnifiedAiWordLookupResult> | null =
+    streamingPartial !== null ? streamingPartial : result;
+  const isStreamingLive = loading && streamingPartial !== null;
   const level = levelLabel(profile.targetLevel);
   const cachedLevelStale =
     result !== null && result.targetLevel.length > 0 && result.targetLevel !== profile.targetLevel;
@@ -450,18 +463,18 @@ export function UniversalAiWordCard({
         </View>
       ) : null}
 
-      {loading && record !== null ? (
+      {loading && record !== null && !isStreamingLive ? (
         <View style={styles.refreshRow}>
           <ActivityIndicator size="small" color={theme.accent} />
           <Text style={styles.refreshText}>正在按最新要求重写，旧卡片先留着看…</Text>
         </View>
       ) : null}
 
-      {record === null && loading ? (
+      {displayResult === null && loading ? (
         <View style={styles.loadingBox}>
           <View style={styles.loadingTitleRow}>
             <ActivityIndicator color={theme.accent} />
-            <Text style={styles.loadingText}>AI 教练正在拆解「{word.spelling}」…</Text>
+            <Text style={styles.loadingText}>AI 教练正在极速拆解「{word.spelling}」…</Text>
           </View>
           <View style={styles.skeleton}>
             <View style={[styles.skeletonLine, styles.skeletonW90]} />
@@ -469,11 +482,11 @@ export function UniversalAiWordCard({
             <View style={[styles.skeletonLine, styles.skeletonW85]} />
             <View style={[styles.skeletonLine, styles.skeletonW60]} />
           </View>
-          <Text style={styles.loadingHint}>首次生成约 3~10 秒，完成后会永久缓存。</Text>
+          <Text style={styles.loadingHint}>首次生成约 2~5 秒（流式实时显示），完成后永久缓存。</Text>
         </View>
       ) : null}
 
-      {record === null && !loading ? (
+      {displayResult === null && !loading ? (
         <View style={styles.emptyBox}>
           <Text style={styles.emptyIcon}>🧠</Text>
           <Text style={styles.emptyTitle}>还没有这个词的深度卡片</Text>
@@ -522,13 +535,13 @@ export function UniversalAiWordCard({
         </View>
       ) : null}
 
-      {result !== null ? (
+      {displayResult !== null ? (
         <View style={styles.content}>
           {/* 详细释义（优先展示 AI 生成的多词性深度释义与引申义，旧缓存自动回退完整词典释义） */}
           {(() => {
             const detailList =
-              result.detailedMeanings && result.detailedMeanings.length > 0
-                ? result.detailedMeanings
+              displayResult.detailedMeanings && displayResult.detailedMeanings.length > 0
+                ? displayResult.detailedMeanings
                 : word.meanings;
             if (detailList.length === 0) return null;
             return (
@@ -559,121 +572,127 @@ export function UniversalAiWordCard({
             );
           })()}
 
-          <View style={styles.section}>
-            <View style={styles.sectionHead}>
-              <Text style={styles.sectionIcon}>🎯</Text>
-              <Text style={styles.sectionTitle}>核心神韵</Text>
-              <Text style={styles.sectionHint}>一句话记住它的画面感</Text>
+          {displayResult.aiMnemonic ? (
+            <View style={styles.section}>
+              <View style={styles.sectionHead}>
+                <Text style={styles.sectionIcon}>💡</Text>
+                <Text style={styles.sectionTitle}>一秒妙记</Text>
+                <Text style={styles.sectionHint}>词根拆解 / 谐音联想</Text>
+              </View>
+              <View style={styles.sunkenBox}>
+                <Text style={styles.bodyText}>{displayResult.aiMnemonic}</Text>
+              </View>
             </View>
-            <View style={styles.coreBox}>
-              <Text style={styles.coreText}>{result.coreNuance}</Text>
-            </View>
-          </View>
+          ) : null}
 
-          <View style={styles.section}>
-            <View style={styles.sectionHead}>
-              <Text style={styles.sectionIcon}>💡</Text>
-              <Text style={styles.sectionTitle}>一秒妙记</Text>
-              <Text style={styles.sectionHint}>词根拆解 / 谐音联想</Text>
-            </View>
-            <View style={styles.sunkenBox}>
-              <Text style={styles.bodyText}>{result.aiMnemonic}</Text>
-            </View>
-          </View>
-
-          <View style={styles.section}>
-            <View style={styles.sectionHead}>
-              <Text style={styles.sectionIcon}>🔗</Text>
-              <Text style={styles.sectionTitle}>高频搭配</Text>
-              <Text style={styles.sectionHint}>写作 / 口语直接搬</Text>
-            </View>
-            <View style={styles.sunkenBox}>
-              {result.collocations.length === 0 ? (
-                <Text style={styles.mutedText}>本次未返回搭配，可点 🔄 重新生成。</Text>
-              ) : (
-                result.collocations.map((collocation, index) => {
-                  const stackVertical =
-                    collocation.en.length + collocation.zh.length > 20 ||
-                    collocation.zh.length > 9 ||
-                    collocation.en.length > 16;
-                  return (
-                    <View
-                      key={collocation.en + '_' + String(index)}
-                      style={[
-                        stackVertical ? styles.colloRowStacked : styles.colloRow,
-                        index > 0 ? styles.colloRowDivider : null,
-                      ]}
-                    >
-                      <Text style={stackVertical ? styles.colloEnStacked : styles.colloEn}>
-                        {collocation.en}
-                      </Text>
-                      {collocation.zh.length > 0 ? (
-                        <Text style={stackVertical ? styles.colloZhStacked : styles.colloZh}>
-                          {collocation.zh}
+          {(!isStreamingLive || (displayResult.collocations && displayResult.collocations.length > 0)) ? (
+            <View style={styles.section}>
+              <View style={styles.sectionHead}>
+                <Text style={styles.sectionIcon}>🔗</Text>
+                <Text style={styles.sectionTitle}>高频搭配</Text>
+                <Text style={styles.sectionHint}>写作 / 口语直接搬</Text>
+              </View>
+              <View style={styles.sunkenBox}>
+                {!displayResult.collocations || displayResult.collocations.length === 0 ? (
+                  <Text style={styles.mutedText}>本次未返回搭配，可点 🔄 重新生成。</Text>
+                ) : (
+                  displayResult.collocations.map((collocation, index) => {
+                    const stackVertical =
+                      collocation.en.length + collocation.zh.length > 20 ||
+                      collocation.zh.length > 9 ||
+                      collocation.en.length > 16;
+                    return (
+                      <View
+                        key={collocation.en + '_' + String(index)}
+                        style={[
+                          stackVertical ? styles.colloRowStacked : styles.colloRow,
+                          index > 0 ? styles.colloRowDivider : null,
+                        ]}
+                      >
+                        <Text style={stackVertical ? styles.colloEnStacked : styles.colloEn}>
+                          {collocation.en}
                         </Text>
+                        {collocation.zh.length > 0 ? (
+                          <Text style={stackVertical ? styles.colloZhStacked : styles.colloZh}>
+                            {collocation.zh}
+                          </Text>
+                        ) : null}
+                      </View>
+                    );
+                  })
+                )}
+              </View>
+            </View>
+          ) : null}
+
+          {(!isStreamingLive || (displayResult.iPlusOneSentences && displayResult.iPlusOneSentences.length > 0)) ? (
+            <View style={styles.section}>
+              <View style={styles.sectionHead}>
+                <Text style={styles.sectionIcon}>🪜</Text>
+                <Text style={styles.sectionTitle}>i+1 能力适配例句</Text>
+                <Text style={styles.sectionHint}>按{level}难度 · 已学词高亮</Text>
+              </View>
+              <View style={styles.sunkenBox}>
+                {!displayResult.iPlusOneSentences || displayResult.iPlusOneSentences.length === 0 ? (
+                  <Text style={styles.mutedText}>本次未返回例句，可点 🔄 重新生成。</Text>
+                ) : (
+                  displayResult.iPlusOneSentences.map((sentence, index) => (
+                    <View
+                      key={sentence.en.slice(0, 24) + '_' + String(index)}
+                      style={[styles.sentenceBlock, index > 0 ? styles.sentenceBlockSpaced : null]}
+                    >
+                      <HighlightedSentence
+                        text={sentence.en}
+                        words={sentence.reusedLearnedWords}
+                        style={styles.sentenceEn}
+                        highlightStyle={styles.sentenceHighlight}
+                      />
+                      <Text style={styles.sentenceZh}>
+                        {sentence.zh.trim().length > 0
+                          ? sentence.zh
+                          : '（暂无中文译文，点击右上角刷新可补全）'}
+                      </Text>
+                      {sentence.reusedLearnedWords.length > 0 ? (
+                        <View style={styles.reuseRow}>
+                          <Text style={styles.reuseLabel}>复现已学</Text>
+                          {sentence.reusedLearnedWords.map((reused, reusedIndex) => (
+                            <View
+                              key={reused + '_' + String(reusedIndex)}
+                              style={styles.reuseChip}
+                            >
+                              <Text style={styles.reuseChipText}>{reused}</Text>
+                            </View>
+                          ))}
+                        </View>
                       ) : null}
                     </View>
-                  );
-                })
-              )}
+                  ))
+                )}
+              </View>
             </View>
-          </View>
+          ) : null}
 
-          <View style={styles.section}>
-            <View style={styles.sectionHead}>
-              <Text style={styles.sectionIcon}>🪜</Text>
-              <Text style={styles.sectionTitle}>i+1 能力适配例句</Text>
-              <Text style={styles.sectionHint}>按{level}难度 · 已学词高亮</Text>
+          {(!isStreamingLive || (displayResult.confusableCompare && displayResult.confusableCompare.length > 0)) ? (
+            <View style={[styles.section, styles.confusableSection]}>
+              <View style={styles.sectionHead}>
+                <Text style={styles.sectionIcon}>⚖️</Text>
+                <Text style={styles.sectionTitle}>易混秒辨</Text>
+                <Text style={styles.sectionHint}>形近 / 近义 / 派生</Text>
+              </View>
+              <Text style={styles.confusableText}>
+                {displayResult.confusableCompare && displayResult.confusableCompare.length > 0
+                  ? displayResult.confusableCompare
+                  : '本次未返回易混辨析。'}
+              </Text>
             </View>
-            <View style={styles.sunkenBox}>
-              {result.iPlusOneSentences.length === 0 ? (
-                <Text style={styles.mutedText}>本次未返回例句，可点 🔄 重新生成。</Text>
-              ) : (
-                result.iPlusOneSentences.map((sentence, index) => (
-                  <View
-                    key={sentence.en.slice(0, 24) + '_' + String(index)}
-                    style={[styles.sentenceBlock, index > 0 ? styles.sentenceBlockSpaced : null]}
-                  >
-                    <HighlightedSentence
-                      text={sentence.en}
-                      words={sentence.reusedLearnedWords}
-                      style={styles.sentenceEn}
-                      highlightStyle={styles.sentenceHighlight}
-                    />
-                    <Text style={styles.sentenceZh}>
-                      {sentence.zh.trim().length > 0
-                        ? sentence.zh
-                        : '（暂无中文译文，点击右上角刷新可补全）'}
-                    </Text>
-                    {sentence.reusedLearnedWords.length > 0 ? (
-                      <View style={styles.reuseRow}>
-                        <Text style={styles.reuseLabel}>复现已学</Text>
-                        {sentence.reusedLearnedWords.map((reused, reusedIndex) => (
-                          <View
-                            key={reused + '_' + String(reusedIndex)}
-                            style={styles.reuseChip}
-                          >
-                            <Text style={styles.reuseChipText}>{reused}</Text>
-                          </View>
-                        ))}
-                      </View>
-                    ) : null}
-                  </View>
-                ))
-              )}
-            </View>
-          </View>
+          ) : null}
 
-          <View style={[styles.section, styles.confusableSection]}>
-            <View style={styles.sectionHead}>
-              <Text style={styles.sectionIcon}>⚖️</Text>
-              <Text style={styles.sectionTitle}>易混秒辨</Text>
-              <Text style={styles.sectionHint}>形近 / 近义 / 派生</Text>
+          {isStreamingLive ? (
+            <View style={styles.refreshRow}>
+              <ActivityIndicator size="small" color={theme.accent} />
+              <Text style={styles.refreshText}>正在继续生成剩余栏目…</Text>
             </View>
-            <Text style={styles.confusableText}>
-              {result.confusableCompare.length > 0 ? result.confusableCompare : '本次未返回易混辨析。'}
-            </Text>
-          </View>
+          ) : null}
         </View>
       ) : null}
 

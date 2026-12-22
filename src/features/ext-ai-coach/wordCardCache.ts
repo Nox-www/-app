@@ -19,7 +19,7 @@ import {
 } from '@core/ai-skills/wordLookupSkill';
 import { PluginKVStore } from '@core/database/PluginKVStore';
 
-import { AiClientError } from './AiClient';
+import { AiClientError, extractJson } from './AiClient';
 import { AI_COACH_PLUGIN_ID, getAiClient } from './aiSettings';
 import type { AiFollowUpCacheRecord, AiWordCardCacheRecord } from './types';
 
@@ -52,7 +52,7 @@ export async function readCachedWordCard(wordId: string): Promise<AiWordCardCach
     if (record === null || typeof record !== 'object') return null;
     const result = record.result;
     if (result === null || typeof result !== 'object') return null;
-    if (typeof result.coreNuance !== 'string' || typeof result.aiMnemonic !== 'string') return null;
+    if (typeof result.aiMnemonic !== 'string') return null;
     if (!Array.isArray(result.collocations) || !Array.isArray(result.iPlusOneSentences)) return null;
     return record;
   } catch (error: unknown) {
@@ -325,7 +325,7 @@ function normalizeSentences(
 }
 
 /**
- * 把任意模型输出规整成统一 5 栏结构（字段名容错 + 缺字段兜底）。
+ * 把任意模型输出规整成统一 5 栏结构（字段名容错 + 缺字段兜底，不再输出「核心神韵」）。
  * 完全无法识别时抛 json_parse，由 UI 提示重新生成。
  */
 export function normalizeWordLookupResult(
@@ -335,7 +335,11 @@ export function normalizeWordLookupResult(
 ): UnifiedAiWordLookupResult {
   let record = asRecord(raw);
   for (let depth = 0; record !== null && depth < 3; depth += 1) {
-    if (record.coreNuance !== undefined || record.aiMnemonic !== undefined || record.collocations !== undefined) {
+    if (
+      record.aiMnemonic !== undefined ||
+      record.collocations !== undefined ||
+      record.detailedMeanings !== undefined
+    ) {
       break;
     }
     const nested =
@@ -354,13 +358,6 @@ export function normalizeWordLookupResult(
     pickArray(record, ['detailedMeanings', 'meanings', 'definitions', '详细释义', '释义']),
     word.meanings
   );
-  const coreNuance = pickString(record, [
-    'coreNuance',
-    'core',
-    'nuance',
-    'essence',
-    '核心神韵',
-  ]);
   const aiMnemonic = pickString(record, ['aiMnemonic', 'mnemonic', 'memory', '助记', '一秒妙记']);
   const collocations = normalizeCollocations(
     pickArray(record, ['collocations', 'collocation', 'phrases', '搭配'])
@@ -379,14 +376,14 @@ export function normalizeWordLookupResult(
   ]);
 
   if (
-    coreNuance.length === 0 &&
     aiMnemonic.length === 0 &&
     collocations.length === 0 &&
-    iPlusOneSentences.length === 0
+    iPlusOneSentences.length === 0 &&
+    detailedMeanings.length === 0
   ) {
     throw new AiClientError(
       'json_parse',
-      'AI 返回的卡片缺少核心字段（神韵/妙记/搭配/例句全空），请点 🔄 重新生成。',
+      'AI 返回的卡片缺少核心字段（释义/妙记/搭配/例句全空），请点 🔄 重新生成。',
       { rawText: JSON.stringify(raw).slice(0, 1200) }
     );
   }
@@ -396,8 +393,6 @@ export function normalizeWordLookupResult(
     spelling: word.spelling,
     targetLevel: profile.targetLevel,
     detailedMeanings,
-    coreNuance:
-      coreNuance.length > 0 ? coreNuance : '（本次未返回核心神韵，可点右上角 🔄 重新生成）',
     aiMnemonic: aiMnemonic.length > 0 ? aiMnemonic : '（本次未返回助记，可点 🔄 重新生成）',
     collocations,
     iPlusOneSentences,
@@ -406,16 +401,113 @@ export function normalizeWordLookupResult(
   };
 }
 
+/** 从流式半截 JSON 文本里实时抠出已完整闭合的字段，让 UI 在 ~1 秒内渐进显示内容 */
+function extractPartialJsonStringField(text: string, key: string): string {
+  const re = new RegExp(`"${key}"\\s*:\\s*"((?:[^"\\\\]|\\\\.)*)"`);
+  const match = re.exec(text);
+  if (!match) return '';
+  try {
+    const parsed = JSON.parse('"' + match[1] + '"') as unknown;
+    return typeof parsed === 'string' ? cleanupText(parsed) : '';
+  } catch {
+    return '';
+  }
+}
+
+function extractPartialJsonArrayField(text: string, key: string): unknown[] | null {
+  const re = new RegExp(`"${key}"\\s*:\\s*\\[`);
+  const match = re.exec(text);
+  if (!match) return null;
+  const start = match.index + match[0].length - 1;
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let i = start; i < text.length; i += 1) {
+    const ch = text.charAt(i);
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      continue;
+    }
+    if (ch === '[') depth += 1;
+    else if (ch === ']') {
+      depth -= 1;
+      if (depth === 0) {
+        try {
+          const parsed = JSON.parse(text.slice(start, i + 1)) as unknown;
+          return Array.isArray(parsed) ? parsed : null;
+        } catch {
+          return null;
+        }
+      }
+    }
+  }
+  return null;
+}
+
+export function extractPartialWordLookup(
+  partialText: string,
+  word: Word,
+  profile: UserProficiencyProfile
+): Partial<UnifiedAiWordLookupResult> | null {
+  const detailedArr = extractPartialJsonArrayField(partialText, 'detailedMeanings');
+  const aiMnemonic = extractPartialJsonStringField(partialText, 'aiMnemonic');
+  const colloArr = extractPartialJsonArrayField(partialText, 'collocations');
+  const sentArr = extractPartialJsonArrayField(partialText, 'iPlusOneSentences');
+  const confusableCompare = extractPartialJsonStringField(partialText, 'confusableCompare');
+
+  const out: Partial<UnifiedAiWordLookupResult> = {
+    wordId: word.id,
+    spelling: word.spelling,
+    targetLevel: profile.targetLevel,
+  };
+  let foundAny = false;
+  if (detailedArr && detailedArr.length > 0) {
+    out.detailedMeanings = normalizeDetailedMeanings(detailedArr, word.meanings);
+    foundAny = true;
+  }
+  if (aiMnemonic.length > 0) {
+    out.aiMnemonic = aiMnemonic;
+    foundAny = true;
+  }
+  if (colloArr && colloArr.length > 0) {
+    out.collocations = normalizeCollocations(colloArr);
+    foundAny = true;
+  }
+  if (sentArr && sentArr.length > 0) {
+    out.iPlusOneSentences = normalizeSentences(sentArr, profile.masteredSampleWords);
+    foundAny = true;
+  }
+  if (confusableCompare.length > 0) {
+    out.confusableCompare = confusableCompare;
+    foundAny = true;
+  }
+  return foundAny ? out : null;
+}
+
 // ==========================================================
-// 3. 生成（并发去重 + 命中缓存直接返回）
+// 3. 生成（流式渐进 + 多订阅并发去重 + 命中缓存直接返回）
 // ==========================================================
 
 export interface GenerateWordCardOptions {
   force?: boolean;
   contextSentence?: string;
+  /** 流式渐进回调：每当某个字段生成完毕即推送，让首屏 1~1.5 秒出字 */
+  onPartial?: (partial: Partial<UnifiedAiWordLookupResult>) => void;
 }
 
-const inflightCards = new Map<string, Promise<UnifiedAiWordLookupResult>>();
+interface InflightCardEntry {
+  promise: Promise<UnifiedAiWordLookupResult>;
+  listeners: Set<(partial: Partial<UnifiedAiWordLookupResult>) => void>;
+  latestPartial: Partial<UnifiedAiWordLookupResult> | null;
+}
+
+const inflightCards = new Map<string, InflightCardEntry>();
 
 export async function generateWordCard(
   word: Word,
@@ -429,8 +521,27 @@ export async function generateWordCard(
 
   const inflightKey = word.id + '|' + profile.targetLevel;
   const running = inflightCards.get(inflightKey);
-  if (running !== undefined) return running;
+  if (running !== undefined) {
+    if (options.onPartial) {
+      if (running.latestPartial) options.onPartial(running.latestPartial);
+      running.listeners.add(options.onPartial);
+    }
+    return running.promise.finally(() => {
+      if (options.onPartial) running.listeners.delete(options.onPartial);
+    });
+  }
 
+  const listeners = new Set<(partial: Partial<UnifiedAiWordLookupResult>) => void>();
+  if (options.onPartial) listeners.add(options.onPartial);
+
+  const entry: InflightCardEntry = {
+    promise: Promise.resolve(null as unknown as UnifiedAiWordLookupResult),
+    listeners,
+    latestPartial: null,
+  };
+
+  let lastEmitAt = 0;
+  let lastEmitSig = '';
   const task: Promise<UnifiedAiWordLookupResult> = (async () => {
     const client = await getAiClient();
     const { systemPrompt, userPrompt } = buildWordLookupSkillPrompts(
@@ -438,13 +549,46 @@ export async function generateWordCard(
       profile,
       options.contextSentence
     );
-    const raw = await client.chatJson<unknown>(
+    const rawText = await client.chatStream(
       [
         { role: 'system', content: systemPrompt },
         { role: 'user', content: userPrompt },
       ],
-      { maxTokens: 900, timeoutMs: 28000 }
+      {
+        maxTokens: 500,
+        temperature: 0.25,
+        timeoutMs: 25000,
+        responseFormatJson: true,
+      },
+      (accumulated) => {
+        const now = Date.now();
+        if (now - lastEmitAt < 80) return;
+        const partial = extractPartialWordLookup(accumulated, word, profile);
+        if (!partial) return;
+        const sig =
+          String(partial.detailedMeanings?.length ?? 0) +
+          '|' +
+          String(partial.aiMnemonic?.length ?? 0) +
+          '|' +
+          String(partial.collocations?.length ?? 0) +
+          '|' +
+          String(partial.iPlusOneSentences?.length ?? 0) +
+          '|' +
+          String(partial.confusableCompare?.length ?? 0);
+        if (sig === lastEmitSig) return;
+        lastEmitSig = sig;
+        lastEmitAt = now;
+        entry.latestPartial = partial;
+        for (const fn of entry.listeners) {
+          try {
+            fn(partial);
+          } catch {
+            // ignore listener error
+          }
+        }
+      }
     );
+    const raw = extractJson<unknown>(rawText);
     const result = normalizeWordLookupResult(raw, word, profile);
     await writeCachedWordCard(result);
     return result;
@@ -452,8 +596,18 @@ export async function generateWordCard(
     inflightCards.delete(inflightKey);
   });
 
-  inflightCards.set(inflightKey, task);
+  entry.promise = task;
+  inflightCards.set(inflightKey, entry);
   return task;
+}
+
+/** 后台静默预热词卡（用户在词典页浏览时提前触发；已缓存 0 请求；失败静默忽略） */
+export function prefetchWordCard(
+  word: Word,
+  profile: UserProficiencyProfile,
+  contextSentence?: string
+): void {
+  void generateWordCard(word, profile, { force: false, contextSentence }).catch(() => undefined);
 }
 
 // ==========================================================

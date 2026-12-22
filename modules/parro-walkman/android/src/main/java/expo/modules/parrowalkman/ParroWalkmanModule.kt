@@ -1,11 +1,34 @@
 package expo.modules.parrowalkman
 
+import android.net.Uri
+import expo.modules.kotlin.Promise
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 
 class ParroWalkmanModule : Module() {
 
   private var stateListener: ((NativeWalkmanState) -> Unit)? = null
+  private val synthScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+  @Volatile
+  private var standaloneSynthesizer: ParroWalkmanTtsSynthesizer? = null
+
+  private fun getStandaloneSynthesizer(): ParroWalkmanTtsSynthesizer {
+    val existing = standaloneSynthesizer
+    if (existing != null) return existing
+    synchronized(this) {
+      val second = standaloneSynthesizer
+      if (second != null) return second
+      val ctx = appContext.reactContext
+        ?: throw IllegalStateException("Android 应用上下文尚未就绪，请重试")
+      return ParroWalkmanTtsSynthesizer(ctx.applicationContext).also {
+        standaloneSynthesizer = it
+      }
+    }
+  }
 
   override fun definition() = ModuleDefinition {
     Name("ParroWalkman")
@@ -125,6 +148,23 @@ class ParroWalkmanModule : Module() {
     Function("clearCache") {
       ParroWalkmanRuntime.clearCache()
       null
+    }
+
+    /** 将单句文本通过系统离线 TextToSpeech 合成真实 WAV 文件并返回 file:// URI（供精听无云端 TTS 时生成本地同步音轨） */
+    AsyncFunction("synthesizeToWav") { text: String, language: String, rate: Double, promise: Promise ->
+      synthScope.launch {
+        try {
+          val synthesizer = getStandaloneSynthesizer()
+          val wavFile = synthesizer.synthesizeStepToFile(
+            text = text,
+            languageTag = language.ifBlank { "en-US" },
+            rate = rate.toFloat().coerceIn(0.5f, 2.0f)
+          )
+          promise.resolve(Uri.fromFile(wavFile).toString())
+        } catch (e: Throwable) {
+          promise.reject("ERR_TTS_SYNTH", e.message ?: "本机离线语音合成失败", e)
+        }
+      }
     }
   }
 }

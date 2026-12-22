@@ -1090,7 +1090,7 @@ export default function MainWordListScreen() {
     const savedLock = unitRevealKey ? persistedGroupLockByUnitKey[unitRevealKey] ?? null : null;
     if (savedLock && savedLock.locked) {
       const visibleOrderedIds = ordered
-        .filter((w) => !freshRoundDismissed[w.id])
+        .filter((w) => Boolean(freshStarred[w.id]) || !freshRoundDismissed[w.id])
         .map((w) => w.id);
       const aligned = reconcileLockedUnitState(savedLock, visibleOrderedIds, freshStarred);
       if (unitRevealKey) persistedGroupLockByUnitKey[unitRevealKey] = aligned;
@@ -1189,10 +1189,10 @@ export default function MainWordListScreen() {
     totalCount > 0 ? Math.min(100, Math.round((revealedCount / totalCount) * 100)) : 100;
   const isCurrentChecked = activeUnit ? Boolean(checkedUnitIds[activeUnit.id]) : false;
 
-  /** 本轮剩余可见词表（剔除已执行「本轮移除」的单词；与学习进度/打卡判定完全独立） */
+  /** 本轮剩余可见词表（剔除已执行「本轮移除」的非星标单词；星标词始终不可本轮移除且保持可见；与学习进度/打卡判定完全独立） */
   const visibleWords = useMemo(
-    () => words.filter((w) => !roundDismissedMap[w.id]),
-    [roundDismissedMap, words]
+    () => words.filter((w) => Boolean(starredMap[w.id]) || !roundDismissedMap[w.id]),
+    [roundDismissedMap, starredMap, words]
   );
   const roundRemainingCount = visibleWords.length;
 
@@ -1401,10 +1401,10 @@ export default function MainWordListScreen() {
     [handleToggleStar]
   );
 
-  /** 本轮移除：仅在当前计划单元轮次中暂时隐藏该词，不改动熟词/不熟度/星标/打卡/复习计划 */
+  /** 本轮移除：仅在当前计划单元轮次中暂时隐藏非星标词（星标词不可本轮移除），不改动熟词/不熟度/星标/打卡/复习计划 */
   const handleRoundDismiss = useCallback(async (word: Word) => {
     const scope = roundScopeKeyRef.current;
-    if (!scope) return;
+    if (!scope || starredMapRef.current[word.id]) return;
     setRoundDismissedMap((prev) => (prev[word.id] ? prev : { ...prev, [word.id]: true }));
     await setWordRoundDismissed(scope, word.id, true);
   }, []);
@@ -1840,10 +1840,11 @@ export default function MainWordListScreen() {
     }
     setWords((prev) => {
       const dismissed = roundDismissedMapRef.current;
+      const starred = starredMapRef.current;
       const visible: Word[] = [];
       const hidden: Word[] = [];
       for (const w of prev) {
-        if (dismissed[w.id]) hidden.push(w);
+        if (dismissed[w.id] && !starred[w.id]) hidden.push(w);
         else visible.push(w);
       }
       if (visible.length <= 1) return prev;
@@ -2544,7 +2545,11 @@ export default function MainWordListScreen() {
                 onEditMeaning={handleEditMeaning}
                 onToggleNotebook={(w) => void handleToggleNotebook(w)}
                 onToggleStar={(w) => void handleToggleStar(w)}
-                allowRoundDismiss={!isGroupLocked && item.sectionId !== STARRED_GROUP_ID}
+                allowRoundDismiss={
+                  !isGroupLocked &&
+                  item.sectionId !== STARRED_GROUP_ID &&
+                  !starredMap[item.word.id]
+                }
                 onRoundDismiss={(w) => void handleRoundDismiss(w)}
                 onMasterAndDismiss={(w) => void handleMasterAndDismiss(w)}
                 returnedMilestoneDay={

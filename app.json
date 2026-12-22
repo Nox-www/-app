@@ -2,14 +2,14 @@
   "expo": {
     "name": "Parro",
     "slug": "tantan-miraa-vocab",
-    "version": "4.3.0",
+    "version": "4.3.1",
     "orientation": "default",
     "icon": "./assets/icon.png",
     "scheme": "parro",
     "userInterfaceStyle": "automatic",
     "android": {
       "package": "com.personal.tanmiraa",
-      "versionCode": 20,
+      "versionCode": 21,
       "predictiveBackGestureEnabled": false,
       "softwareKeyboardLayoutMode": "resize",
       "adaptiveIcon": {

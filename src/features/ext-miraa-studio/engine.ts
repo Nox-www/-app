@@ -25,6 +25,10 @@ import { shortHash } from '@core/database/repositories';
 import { eventBus } from '@core/event-bus/EventBus';
 
 import {
+  hasNativeOfflineTtsSynthesizer,
+  synthesizeNativeOfflineWav,
+} from '../../../modules/parro-walkman';
+import {
   getRemoteTtsCapability,
   isRemoteTtsReady,
   sanitizeAiConfig,
@@ -930,24 +934,35 @@ export class MiraaStudioEngine {
 
   /**
    * 为整篇文章一次性生成并永久保存本地音轨，同时完成每句词级时间戳校准。
-   * 支持单句失败容错与续传，返回校准后的 cues 与统计结果。
+   * 支持：
+   *   - source = 'cloud'（默认）：云端自然 TTS，首句若遇鉴权/404/模型不存在等硬错误立即中止（不再白等 14 句重复报错）
+   *   - source = 'local_offline'：Android 本机离线 TextToSpeech 合成真实 WAV + PCM 波形 VAD 词级对齐，零费用零 404
    */
   public async prepareAndAlignAllCues(
-    onProgress?: (info: { done: number; total: number; failed: number; message: string }) => void
+    onProgress?: (info: { done: number; total: number; failed: number; message: string }) => void,
+    options?: { source?: 'cloud' | 'local_offline'; accent?: 'us' | 'uk' }
   ): Promise<{ cues: SubtitleCue[]; done: number; failed: number; lastError: string | null } | null> {
     const ep = this.episode;
     if (ep === null || ep.cues.length === 0) return null;
-    const capability = getRemoteTtsCapability(this.prefs.ai);
-    if (!capability.supported) {
-      throw new Error(
-        capability.reason ?? '当前 AI 服务商暂不支持云端 TTS 音轨合成，请先在设置中检查接口配置。'
-      );
+    const useOfflineNative = options?.source === 'local_offline';
+    if (useOfflineNative) {
+      if (!hasNativeOfflineTtsSynthesizer()) {
+        throw new Error('当前运行环境暂不支持本机离线音轨合成，请使用 Android 正式版客户端。');
+      }
+    } else {
+      const capability = getRemoteTtsCapability(this.prefs.ai);
+      if (!capability.supported) {
+        throw new Error(
+          capability.reason ?? '当前 AI 服务商暂不支持云端 TTS 音轨合成，请先在设置中检查接口配置。'
+        );
+      }
     }
     const total = ep.cues.length;
     const nextCues: SubtitleCue[] = [];
     let done = 0;
     let failed = 0;
     let lastError: string | null = null;
+    const offlineLang = options?.accent === 'uk' ? 'en-GB' : 'en-US';
 
     for (let i = 0; i < total; i += 1) {
       if (this.episode?.id !== ep.id) throw new Error('已暂停，重新打开原文可续传音轨');
@@ -956,7 +971,7 @@ export class MiraaStudioEngine {
         done,
         total,
         failed,
-        message: `正在生成本地音轨 ${i + 1} / ${total} 句…`,
+        message: `${useOfflineNative ? '正在本机离线合成音轨' : '正在生成本地音轨'} ${i + 1} / ${total} 句…`,
       });
       const key = this.ttsCacheKey(cue.enText);
       const fallbackKey = this.ttsTextFallbackKey(cue.enText);
@@ -974,7 +989,14 @@ export class MiraaStudioEngine {
         try {
           let buf: ArrayBuffer | null = null;
           if (persisted === null) {
-            buf = await synthesizeSentenceAudioBuffer(cue.enText, this.prefs.ai);
+            if (useOfflineNative) {
+              const wavUri = await synthesizeNativeOfflineWav(cue.enText, offlineLang, 1.0);
+              const wavFile = new File(wavUri);
+              const u8 = await wavFile.bytes();
+              buf = u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength) as ArrayBuffer;
+            } else {
+              buf = await synthesizeSentenceAudioBuffer(cue.enText, this.prefs.ai);
+            }
             persisted = await persistAudioBuffer(key, buf, fallbackKey);
           } else if (Platform.OS === 'web') {
             try {
@@ -1010,6 +1032,16 @@ export class MiraaStudioEngine {
           failed += 1;
           lastError = err instanceof Error ? err.message : String(err);
           console.warn(`[ext-miraa-studio] 第 ${i + 1} 句本地音轨生成失败：`, lastError);
+          // 首句即遇到硬性配置/鉴权/404/模型不存在错误时快速失败，避免白跑剩余 N 句重复请求
+          if (
+            !useOfflineNative &&
+            done === 0 &&
+            /HTTP 401|HTTP 403|HTTP 404|Model not exist|InvalidApiKey|Arrearage|Quota|不支持|Coding Plan/i.test(
+              lastError
+            )
+          ) {
+            throw new Error(lastError);
+          }
         }
       } else {
         if (Array.isArray(cue.wordTokens)) {

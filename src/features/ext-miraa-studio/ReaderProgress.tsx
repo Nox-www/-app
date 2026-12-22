@@ -7,6 +7,7 @@ import { LineIcon } from '@core/components/LineIcon';
 import { useAppTheme } from '@core/state/appStore';
 import { floatingShadow, radius } from '@core/theme/theme';
 import { Button, hapticSelection } from '@core/ui';
+import { hasNativeOfflineTtsSynthesizer } from '../../../modules/parro-walkman';
 import type { MiraaStudioController } from './useMiraaStudio';
 
 const circumference = 2 * Math.PI * 15;
@@ -117,14 +118,27 @@ export function ReaderProgress({
               </Text>
             )}
             {!active && (
-              <Button
-                size="sm" label={action} disabled={translating || (media && studio.generatingSubtitles !== null)}
-                onPress={() => {
-                  if (media) setOpen(false);
-                  if (media) void studio.generateAiSubtitlesForEpisode();
-                  else void studio.prepareLocalAudioTrack();
-                }}
-              />
+              <View style={{ gap: 8 }}>
+                <Button
+                  size="sm" label={action} disabled={translating || (media && studio.generatingSubtitles !== null)}
+                  onPress={() => {
+                    if (media) setOpen(false);
+                    if (media) void studio.generateAiSubtitlesForEpisode();
+                    else void studio.prepareLocalAudioTrack();
+                  }}
+                />
+                {!media && hasNativeOfflineTtsSynthesizer() ? (
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    label="本机离线合成音轨（免费零报错）"
+                    disabled={translating}
+                    onPress={() => {
+                      void studio.prepareOfflineLocalAudioTrack();
+                    }}
+                  />
+                ) : null}
+              </View>
             )}
           </ScrollView>
         </View>

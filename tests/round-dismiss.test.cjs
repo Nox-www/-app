@@ -157,16 +157,16 @@ test('roundDismissed persists across restarts, isolates per (bookId, unitId), au
   assert.equal(afterRestore.w2, true); // untouched because w2 wasn't in trainable words
 });
 
-test('Group Lock partitions ONLY remaining visible words (40 - 10 dismissed = 30 -> 3 groups of 10), preserves round-dismiss & order on unlock, and keeps star untouched', () => {
+test('Group Lock partitions ONLY remaining visible words (40 - 10 dismissed = 30 -> 3 groups of 10), preserves round-dismiss & order on unlock, and keeps starred words protected', () => {
   const trainable40 = makeIds(40);
   const dismissedMap = {};
   for (let i = 1; i <= 10; i += 1) dismissedMap[`w${i}`] = true;
 
-  // Starred words include one dismissed word (w3) and two visible words (w15, w28)
-  const starredMap = { w3: true, w15: true, w28: true };
+  // Starred words (w15, w28) cannot be round-dismissed and always remain visible
+  const starredMap = { w15: true, w28: true };
 
-  // Remaining visible = 30 words (w11..w40)
-  const visible30 = trainable40.filter((id) => !dismissedMap[id]);
+  // Remaining visible = 30 words (w11..w40); any starred word is always visible even if a legacy dismissed flag exists
+  const visible30 = trainable40.filter((id) => Boolean(starredMap[id]) || !dismissedMap[id]);
   assert.equal(visible30.length, 30);
 
   const preview = groupLock.formatGroupPartitionPreview(visible30.length, 10);
@@ -178,9 +178,13 @@ test('Group Lock partitions ONLY remaining visible words (40 - 10 dismissed = 30
   assert.deepEqual(locked.groups[0].wordIds, makeIds(20).slice(10));
   assert.deepEqual(locked.groups[1].wordIds, makeIds(30).slice(20));
   assert.deepEqual(locked.groups[2].wordIds, makeIds(40).slice(30));
-  // Round-dismissed words stay hidden during Group Lock, while w3 remains starred in starredMap
-  assert.equal(starredMap.w3, true);
   assert.deepEqual(locked.starredGroup.orderedWordIds, ['w15', 'w28']);
+
+  // Legacy dismissed entry for a newly starred word still surfaces in visible list
+  const visibleWithNewlyStarredW3 = trainable40.filter(
+    (id) => Boolean({ ...starredMap, w3: true }[id]) || !dismissedMap[id]
+  );
+  assert.ok(visibleWithNewlyStarredW3.includes('w3'));
 
   // Shuffle group 1, then unlock -> preserves exact order of visible 30 and never alters dismissedMap
   const shuffled = groupLock.shuffleWithinGroup(locked, 'g1', () => 0.3, 2000);
@@ -302,8 +306,13 @@ test('UI & interaction invariants in TantanWordRow.tsx and app/(tabs)/index.tsx 
   assert.ok(panSlice.includes('triggerRoundDismiss'), 'Deep left-swipe triggers round dismiss confirmation');
   assert.ok(!panSlice.includes('triggerMasterSlideOut'), 'Swipe must NEVER trigger mastered removal');
 
-  // 4. Group Lock & Starred Group disable round dismiss
-  assert.ok(homeSrc.includes('allowRoundDismiss={!isGroupLocked && item.sectionId !== STARRED_GROUP_ID}'));
+  // 4. Group Lock, Starred Group, and any Starred word disable round dismiss
+  assert.ok(
+    rowSrc.includes("const canRoundDismiss = allowRoundDismiss && !starred && typeof onRoundDismiss === 'function';"),
+    'TantanWordRow must block round dismiss for starred words'
+  );
+  assert.ok(homeSrc.includes('!starredMap[item.word.id]'), 'Home must pass allowRoundDismiss=false for starred words');
+  assert.ok(homeSrc.includes('if (!scope || starredMapRef.current[word.id]) return;'), 'handleRoundDismiss must guard against starred words');
 
   // 5. Remaining count shown only when unlocked & 0/X renders ONLY 恢复本组 / 闪卡 / 测验 without 本轮完成
   assert.ok(homeSrc.includes('{roundRemainingCount}/{totalCount}'));

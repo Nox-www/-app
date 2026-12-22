@@ -46,14 +46,15 @@ import { useUserContentStore } from '@core/state/userContentStore';
 import { floatingShadow, radius, spacing } from '@core/theme/theme';
 import { formatConciseMeaningLine } from '@core/utils/conciseMeaning';
 import {
-  DEFAULT_USER_PROFILE,
   buildUserProficiencyProfile,
   formatPhonetic,
+  getCachedUserProficiencyProfile,
 } from '@features/core-study';
 import {
   UniversalAiWordCard,
   getAiClient,
   isAiConfigured,
+  prefetchWordCard,
   useAiCoachSettingsStore,
 } from '@features/ext-ai-coach';
 import {
@@ -124,7 +125,9 @@ export function UnifiedWordSheetHost() {
   const [examplesRefreshing, setExamplesRefreshing] = useState(false);
   const [inNotebook, setInNotebook] = useState(false);
   const [addedTomorrow, setAddedTomorrow] = useState(false);
-  const [profile, setProfile] = useState<UserProficiencyProfile>(DEFAULT_USER_PROFILE);
+  const [profile, setProfile] = useState<UserProficiencyProfile>(() =>
+    getCachedUserProficiencyProfile()
+  );
 
   const [inlineEditing, setInlineEditing] = useState(false);
   const [inlineDraft, setInlineDraft] = useState('');
@@ -229,16 +232,32 @@ export function UnifiedWordSheetHost() {
       }
     })();
 
+    let prewarmTimer: ReturnType<typeof setTimeout> | null = null;
     void buildUserProficiencyProfile()
       .then((loaded) => {
-        if (!cancelled) setProfile(loaded);
+        if (cancelled) return;
+        setProfile(loaded);
+        // 打开查词卡 400ms 后后台静默预热 AI 词卡（已缓存 0 消耗），切到「AI 解析」时秒开或已流式出字
+        if (aiSettings.autoGenerateCard && isAiConfigured(aiSettings)) {
+          prewarmTimer = setTimeout(() => {
+            if (cancelled) return;
+            const targetWord: Word = payload.wordObj ?? {
+              id: wordId,
+              spelling,
+              meanings: [],
+              updatedAt: Date.now(),
+            };
+            prefetchWordCard(targetWord, loaded, payload.contextSentence);
+          }, 400);
+        }
       })
       .catch(() => undefined);
 
     return () => {
       cancelled = true;
+      if (prewarmTimer !== null) clearTimeout(prewarmTimer);
     };
-  }, [payload, spelling, wordId]);
+  }, [aiSettings, payload, spelling, wordId]);
 
   // 顶部横条上下拖动控制卡片高度（最小 minSheetH ~43%，最大 maxSheetH ~84%）
   const handleBarPanResponder = useMemo(
@@ -414,7 +433,7 @@ export function UnifiedWordSheetHost() {
                 content: missing.map((m, i) => `${i + 1}. ${m.en}`).join('\n'),
               },
             ],
-            { temperature: 0.2, maxTokens: 320 }
+            { temperature: 0.2, maxTokens: 240, responseFormatJson: true }
           );
           const list = Array.isArray(res.translations) ? res.translations : [];
           if (alive && list.length > 0) {

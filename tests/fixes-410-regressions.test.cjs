@@ -725,3 +725,201 @@ test('Changing review schedule to 1/2/3/4/7/15/30 propagates 3/7/15/30 reviews t
     'Switching back to [1,2,3,4] removes uncompleted 7-day reviews'
   );
 });
+
+// ==========================================================
+// 9. Remove 核心神韵 + Fast AI word lookup (compact prompt, enable_thinking:false on qwen-plus, partial SSE extraction)
+// ==========================================================
+
+test('AI word lookup removes 核心神韵, shrinks prompt, disables thinking on qwen-plus, and parses streamed partial JSON', async () => {
+  const skillMod = loadTs('src/core/ai-skills/wordLookupSkill.ts', {});
+  const aiClientMod = loadTs('src/features/ext-ai-coach/AiClient.ts', {});
+  const cardCacheMod = loadTs('src/features/ext-ai-coach/wordCardCache.ts', {
+    '@core/ai-skills/wordLookupSkill': skillMod,
+    '@core/database/PluginKVStore': { PluginKVStore: { get: async () => null, set: async () => {} } },
+    './AiClient': aiClientMod,
+    './aiSettings': { AI_COACH_PLUGIN_ID: 'ext-ai-coach', getAiClient: async () => null },
+  });
+
+  const sampleWord = {
+    id: 'w_resilient',
+    spelling: 'resilient',
+    meanings: [{ pos: 'adj.', zh: '有韧性的，能迅速恢复的' }],
+    updatedAt: 1000,
+  };
+  const sampleProfile = {
+    targetLevel: 'cet6',
+    estimatedVocabSize: 3200,
+    masteredSampleWords: ['adapt', 'recover'],
+    recentWeakWords: ['decline'],
+    preferredAiProvider: 'qwen',
+  };
+
+  // 1. Prompt & UI completely omit 核心神韵 / coreNuance
+  const { systemPrompt } = skillMod.buildWordLookupSkillPrompts(sampleWord, sampleProfile);
+  assert.equal(systemPrompt.includes('coreNuance'), false);
+  assert.equal(systemPrompt.includes('核心神韵'), false);
+
+  const cardUiSrc = readFileSync('src/features/ext-ai-coach/UniversalAiWordCard.tsx', 'utf8');
+  assert.equal(cardUiSrc.includes('核心神韵'), false);
+  assert.equal(cardUiSrc.includes('coreNuance'), false);
+
+  // 2. Partial SSE JSON extraction surfaces completed fields progressively before full JSON finishes
+  const partialChunk =
+    '{"detailedMeanings":[{"pos":"adj.","zh":"有弹性的；能迅速振作的"}],"aiMnemonic":"re(回)+sil(跳)→弹回来→有韧性","colloc';
+  const partial = cardCacheMod.extractPartialWordLookup(partialChunk, sampleWord, sampleProfile);
+  assert.ok(partial !== null);
+  assert.equal(partial.detailedMeanings.length, 1);
+  assert.ok(partial.aiMnemonic.includes('弹回来'));
+  assert.equal(partial.collocations, undefined);
+
+  // 3. Normalization succeeds without coreNuance (new format) and still accepts legacy records
+  const normalized = cardCacheMod.normalizeWordLookupResult(
+    {
+      detailedMeanings: [{ pos: 'adj.', zh: '有韧性的；能迅速恢复的' }],
+      aiMnemonic: 're(回)+sil(跳)→弹回来→有韧性',
+      collocations: [{ en: 'resilient economy', zh: '有韧性的经济' }],
+      iPlusOneSentences: [{ en: 'Kids are remarkably resilient and adapt quickly.', zh: '孩子们非常有韧性，适应得很快。', reusedLearnedWords: ['adapt'] }],
+      confusableCompare: 'resilient 重恢复力；flexible 重灵活可变',
+    },
+    sampleWord,
+    sampleProfile
+  );
+  assert.equal(normalized.coreNuance, undefined);
+  assert.equal(normalized.collocations.length, 1);
+  assert.equal(normalized.iPlusOneSentences.length, 1);
+
+  // 4. AiClient sends enable_thinking:false for DashScope qwen-plus (previously missed!) and response_format json_object
+  const sentBodies = [];
+  const origFetch = global.fetch;
+  global.fetch = async (_url, init) => {
+    sentBodies.push(JSON.parse(String(init.body)));
+    return {
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify({ choices: [{ message: { content: '{"ok":true}' } }] }),
+    };
+  };
+  try {
+    const client = new aiClientMod.AiClient({
+      baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+      apiKey: 'sk-test',
+      model: 'qwen-plus',
+    });
+    const text = await client.chat([{ role: 'user', content: 'hi' }], {
+      maxTokens: 500,
+      temperature: 0.25,
+      responseFormatJson: true,
+    });
+    assert.equal(text, '{"ok":true}');
+    assert.equal(sentBodies[0].enable_thinking, false);
+    assert.deepEqual(sentBodies[0].response_format, { type: 'json_object' });
+  } finally {
+    global.fetch = origFetch;
+  }
+});
+
+// ==========================================================
+// 10. DashScope Coding Plan detection + SpeechSynthesizer fallback + truthful Model not exist diagnostic
+// ==========================================================
+
+test('DashScope TTS detects Coding Plan upfront, falls back to SpeechSynthesizer on Model not exist, and reports clear diagnostics', async () => {
+  const miraaTypes = loadTs('src/features/ext-miraa-studio/types.ts', {});
+  const aiApi = loadTs('src/features/ext-miraa-studio/aiApi.ts', {
+    'react-native': { Platform: { OS: 'android' } },
+    'expo-file-system': { File: class {} },
+    './types': miraaTypes,
+  });
+
+  // 1. Coding Plan host or sk-sp- key is explicitly flagged unsupported (no wasted 404 loop)
+  const codingCapByHost = aiApi.getRemoteTtsCapability({
+    baseUrl: 'https://coding.dashscope.aliyuncs.com/v1',
+    apiKey: 'sk-sp-demo123',
+    ttsModel: 'qwen3-tts-flash',
+  });
+  assert.equal(codingCapByHost.supported, false);
+  assert.ok(codingCapByHost.reason.includes('Coding Plan'));
+
+  const codingCapByKey = aiApi.getRemoteTtsCapability({
+    baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+    apiKey: 'sk-sp-demo123',
+    ttsModel: 'qwen3-tts-flash',
+  });
+  assert.equal(codingCapByKey.supported, false);
+  assert.ok(codingCapByKey.reason.includes('Coding Plan'));
+
+  // 2. When multimodal-generation models all return Model not exist (404), auto-falls back to SpeechSynthesizer binary audio
+  const fakeMp3 = new Uint8Array(512).fill(0xff).buffer;
+  const origFetch = global.fetch;
+  const urlsTried = [];
+  global.fetch = async (url, init = {}) => {
+    urlsTried.push({ url: String(url), model: init.body ? JSON.parse(String(init.body)).model : '' });
+    if (String(url).includes('/multimodal-generation/generation')) {
+      return {
+        ok: false,
+        status: 404,
+        headers: { get: () => 'application/json' },
+        text: async () => '{"code":"InvalidParameter","message":"Model not exist."}',
+      };
+    }
+    if (String(url).includes('/audio/tts/SpeechSynthesizer')) {
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => 'audio/mpeg' },
+        arrayBuffer: async () => fakeMp3,
+      };
+    }
+    throw new Error('Unexpected URL ' + url);
+  };
+  try {
+    const out = await aiApi.synthesizeSentenceAudioBuffer('Where did the extra electricity come from?', {
+      baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+      apiKey: 'sk-normal-bailian-key',
+      ocrModel: 'qwen-vl-plus',
+      ttsModel: 'qwen-tts', // legacy deprecated name must be skipped cleanly
+      ttsVoice: 'Cherry',
+      ttsStyle: 'natural',
+      remoteTtsEnabled: true,
+    });
+    assert.equal(out.byteLength, 512);
+    assert.ok(urlsTried.some((u) => u.url.includes('/audio/tts/SpeechSynthesizer') && u.model === 'qwen-audio-3.1-tts-flash'));
+    assert.equal(urlsTried.some((u) => u.model === 'qwen-tts'), false, 'Deprecated bare qwen-tts must not be sent');
+  } finally {
+    global.fetch = origFetch;
+  }
+
+  // 3. When BOTH endpoints return Model not exist (fresh module instance), error explains Model not exist clearly
+  const aiApi2 = loadTs('src/features/ext-miraa-studio/aiApi.ts', {
+    'react-native': { Platform: { OS: 'android' } },
+    'expo-file-system': { File: class {} },
+    './types': miraaTypes,
+  });
+  global.fetch = async () => ({
+    ok: false,
+    status: 404,
+    headers: { get: () => 'application/json' },
+    text: async () => '{"code":"InvalidParameter","message":"Model not exist."}',
+  });
+  try {
+    await assert.rejects(
+      () =>
+        aiApi2.synthesizeSentenceAudioBuffer('Test sentence.', {
+          baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+          apiKey: 'sk-normal-bailian-key',
+          ocrModel: 'qwen-vl-plus',
+          ttsModel: 'qwen3-tts-flash',
+          ttsVoice: 'Cherry',
+          ttsStyle: 'natural',
+          remoteTtsEnabled: true,
+        }),
+      (err) => {
+        assert.ok(err.message.includes('Model not exist'));
+        assert.ok(err.message.includes('改用本机离线合成'));
+        assert.equal(err.message.includes('不支持该语音合成路径'), false);
+        return true;
+      }
+    );
+  } finally {
+    global.fetch = origFetch;
+  }
+});

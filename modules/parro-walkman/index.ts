@@ -53,6 +53,7 @@ interface ParroWalkmanNativeModule {
   jumpTo(index: number): void;
   getState(): NativeWalkmanStateEvent;
   clearCache(): void;
+  synthesizeToWav?(text: string, language: string, rate: number): Promise<string>;
   addListener(
     eventName: 'onStateChange',
     listener: (event: NativeWalkmanStateEvent) => void
@@ -68,4 +69,19 @@ export function hasNativeWalkman(): boolean {
 
 export function getNativeWalkmanModule(): ParroWalkmanNativeModule | null {
   return hasNativeWalkman() ? NativeWalkman : null;
+}
+
+export function hasNativeOfflineTtsSynthesizer(): boolean {
+  return NativeWalkman !== null && typeof NativeWalkman.synthesizeToWav === 'function';
+}
+
+export async function synthesizeNativeOfflineWav(
+  text: string,
+  language = 'en-US',
+  rate = 1.0
+): Promise<string> {
+  if (!NativeWalkman || typeof NativeWalkman.synthesizeToWav !== 'function') {
+    throw new Error('当前环境不支持本机离线 WAV 合成');
+  }
+  return NativeWalkman.synthesizeToWav(text, language, rate);
 }
