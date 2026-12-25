@@ -1,5 +1,14 @@
 export { CapsuleExpand, type CapsuleExpandOption, type CapsuleExpandProps, type ExpandDirection } from './CapsuleExpand';
-export { hapticImpactMedium, hapticSelection, hapticSuccess, hapticWarning } from './haptics';
+export {
+  hapticConfirm,
+  hapticError,
+  hapticImpactMedium,
+  hapticKeyAction,
+  hapticKeyTap,
+  hapticSelection,
+  hapticSuccess,
+  hapticWarning,
+} from './haptics';
 export { ParroDialogHost, parroAlert, parroConfirm, type ParroDialogButton } from './ParroDialog';
 export { PortalProvider, usePortal } from './PortalHost';
 export { Button, Card, Chip, EmptyState, Segmented, Skeleton, ToastBanner, Txt } from './primitives';

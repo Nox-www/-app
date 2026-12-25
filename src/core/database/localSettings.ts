@@ -4,6 +4,7 @@ const protectedFields: Record<string, readonly string[]> = {
   'user_center::api_key_vault_v1': ['apiKey'],
   'user_center::skill_cloud_config_v1': ['customEndpointUrl', 'customBearerToken'],
   '__sync__::webdav_config': ['password', 'username', 'baseUrl'],
+  '__quiz_bot__::grok_webhook_v1': ['webhookUrl', 'webhookKey', 'directBaseUrl', 'directApiKey'],
   'ext-miraa-studio::prefs': ['ai.apiKey'],
 };
 

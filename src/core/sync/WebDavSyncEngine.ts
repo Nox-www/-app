@@ -122,6 +122,105 @@ export const STARRED_WORDS_KEY = 'starred_words_v1';
 export const ROUND_DISMISSED_PLUGIN_ID = 'core-study';
 export const ROUND_DISMISSED_KEY = 'round_dismissed_v1';
 
+/** 测验历史与分析报告的跨设备按记录并集 + LWW + 墓碑同步命名空间 */
+export const QUIZ_HISTORY_PLUGIN_ID = 'ext-quiz-center';
+export const QUIZ_HISTORY_KEY = 'quiz_history_v1';
+
+const MAX_SYNCED_QUIZ_HISTORY = 200;
+
+export interface SyncedQuizHistorySnapshot {
+  records: Array<Record<string, unknown>>;
+  deletedIds: Record<string, number>;
+  updatedAt: number;
+}
+
+export function mergeQuizHistorySnapshot(
+  localRaw: unknown,
+  incomingRaw: unknown
+): SyncedQuizHistorySnapshot {
+  const read = (raw: unknown): SyncedQuizHistorySnapshot => {
+    const rec = asRecord(raw);
+    const deletedIds: Record<string, number> = {};
+    let updatedAt = rec ? Math.max(0, Math.trunc(readNumber(rec, 'updatedAt', 0))) : 0;
+    const rawDel = rec ? asRecord(rec.deletedIds) : null;
+    if (rawDel) {
+      for (const [id, ts] of Object.entries(rawDel)) {
+        if (!id || typeof ts !== 'number' || !Number.isFinite(ts) || ts <= 0) continue;
+        deletedIds[id] = Math.trunc(ts);
+        if (deletedIds[id] > updatedAt) updatedAt = deletedIds[id];
+      }
+    }
+    const records: Array<Record<string, unknown>> = [];
+    if (rec && Array.isArray(rec.records)) {
+      for (const item of rec.records) {
+        const r = asRecord(item);
+        const id = r ? readString(r, 'id') : undefined;
+        if (!r || !id) continue;
+        records.push(r);
+        const ts = Math.max(0, Math.trunc(readNumber(r, 'updatedAt', readNumber(r, 'finishedAt', 0))));
+        if (ts > updatedAt) updatedAt = ts;
+      }
+    }
+    return { records, deletedIds, updatedAt };
+  };
+
+  const local = read(localRaw);
+  const incoming = read(incomingRaw);
+  const deletedIds: Record<string, number> = { ...local.deletedIds };
+  let maxTs = Math.max(local.updatedAt, incoming.updatedAt);
+
+  for (const [id, ts] of Object.entries(incoming.deletedIds)) {
+    if (ts > (deletedIds[id] ?? 0)) deletedIds[id] = ts;
+    if (ts > maxTs) maxTs = ts;
+  }
+
+  const byId = new Map<string, Record<string, unknown>>();
+  const absorb = (item: Record<string, unknown>) => {
+    const id = readString(item, 'id');
+    if (!id) return;
+    const itemTs = Math.max(0, Math.trunc(readNumber(item, 'updatedAt', readNumber(item, 'finishedAt', 0))));
+    if ((deletedIds[id] ?? 0) >= itemTs) return;
+    const prev = byId.get(id);
+    if (!prev) {
+      byId.set(id, item);
+    } else {
+      const prevTs = Math.max(0, Math.trunc(readNumber(prev, 'updatedAt', readNumber(prev, 'finishedAt', 0))));
+      if (itemTs > prevTs) {
+        byId.set(id, item);
+      } else if (itemTs === prevTs) {
+        const itemRounds = Array.isArray(item.rounds) ? item.rounds.length : 0;
+        const prevRounds = Array.isArray(prev.rounds) ? prev.rounds.length : 0;
+        if (itemRounds > prevRounds) byId.set(id, item);
+      }
+    }
+    if (itemTs > maxTs) maxTs = itemTs;
+  };
+  for (const r of local.records) absorb(r);
+  for (const r of incoming.records) absorb(r);
+
+  const mergedRecords = Array.from(byId.values())
+    .sort((a, b) => {
+      const fa = Math.trunc(readNumber(a, 'finishedAt', 0));
+      const fb = Math.trunc(readNumber(b, 'finishedAt', 0));
+      if (fb !== fa) return fb - fa;
+      return (readString(b, 'id') ?? '').localeCompare(readString(a, 'id') ?? '');
+    })
+    .slice(0, MAX_SYNCED_QUIZ_HISTORY);
+
+  const trimmedDeleted: Record<string, number> = {};
+  for (const [k, v] of Object.entries(deletedIds)
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, MAX_SYNCED_QUIZ_HISTORY)) {
+    trimmedDeleted[k] = v;
+  }
+
+  return {
+    records: mergedRecords,
+    deletedIds: trimmedDeleted,
+    updatedAt: maxTs,
+  };
+}
+
 const MAX_SYNCED_ROUND_SCOPES = 80;
 
 export interface SyncedRoundDismissedSnapshot {
@@ -1213,6 +1312,76 @@ class WebDavClient {
     }
   }
 
+  /** 按定稿协议 v1.1 将 SKILL.md 与 learning_state.json 上传至 /VocabSync/profile/ */
+  async putVocabSyncProfile(
+    skillMd: string,
+    stateJson: string,
+    vocabSyncDir = '/VocabSync'
+  ): Promise<void> {
+    if (this.baseUrl.length === 0) {
+      throw new SyncError('config', '请先填写 WebDAV 服务器地址。');
+    }
+    const rootParts = vocabSyncDir
+      .split('/')
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0 && s !== '.' && s !== '..');
+    const cleanRoot = rootParts.length > 0 ? rootParts : ['VocabSync'];
+    const baseTailParts = this.baseUrl
+      .replace(/^https?:\/\/[^/]+/i, '')
+      .split('/')
+      .filter((s) => s.length > 0);
+    const baseEndsWithRoot =
+      baseTailParts.length >= cleanRoot.length &&
+      cleanRoot.every(
+        (seg, idx) =>
+          baseTailParts[baseTailParts.length - cleanRoot.length + idx].toLowerCase() ===
+          seg.toLowerCase()
+      );
+
+    const dirParts = baseEndsWithRoot ? ['profile'] : [...cleanRoot, 'profile'];
+    for (let depth = 1; depth <= dirParts.length; depth += 1) {
+      const targetDir =
+        this.baseUrl +
+        '/' +
+        dirParts
+          .slice(0, depth)
+          .map((seg) => encodeURIComponent(seg))
+          .join('/') +
+        '/';
+      const mk = await this.request('MKCOL', targetDir, { body: '' });
+      if (
+        mk.status !== 200 &&
+        mk.status !== 201 &&
+        mk.status !== 204 &&
+        mk.status !== 405 &&
+        mk.status !== 409 &&
+        mk.status !== 301 &&
+        mk.status !== 302 &&
+        mk.status !== 307 &&
+        mk.status !== 308
+      ) {
+        throw httpErrorOf('创建 /VocabSync/profile 目录', mk.status);
+      }
+    }
+
+    const profileUrl =
+      this.baseUrl + '/' + dirParts.map((seg) => encodeURIComponent(seg)).join('/') + '/';
+    const mdRes = await this.request('PUT', profileUrl + 'SKILL.md', {
+      headers: { 'Content-Type': 'text/markdown; charset=utf-8' },
+      body: skillMd,
+    });
+    if (mdRes.status !== 200 && mdRes.status !== 201 && mdRes.status !== 204) {
+      throw httpErrorOf('上传 /VocabSync/profile/SKILL.md', mdRes.status);
+    }
+    const jsonRes = await this.request('PUT', profileUrl + 'learning_state.json', {
+      headers: { 'Content-Type': 'application/json; charset=utf-8' },
+      body: stateJson,
+    });
+    if (jsonRes.status !== 200 && jsonRes.status !== 201 && jsonRes.status !== 204) {
+      throw httpErrorOf('上传 /VocabSync/profile/learning_state.json', jsonRes.status);
+    }
+  }
+
   async getText(url: string): Promise<string> {
     const response = await this.request('GET', url);
     if (response.status === 404) {
@@ -1945,8 +2114,9 @@ async function mergePluginKv(
   const isHomeProgress = pluginId === HOME_PROGRESS_PLUGIN_ID && key === HOME_PROGRESS_KEY;
   const isStarredWords = pluginId === STARRED_WORDS_PLUGIN_ID && key === STARRED_WORDS_KEY;
   const isRoundDismissed = pluginId === ROUND_DISMISSED_PLUGIN_ID && key === ROUND_DISMISSED_KEY;
+  const isQuizHistory = pluginId === QUIZ_HISTORY_PLUGIN_ID && key === QUIZ_HISTORY_KEY;
   const isPlanV2 = pluginId === PLAN_V2_PLUGIN_ID && key.startsWith(PLAN_V2_PREFIX);
-  const needLocalValue = episode || isHomeProgress || isStarredWords || isRoundDismissed || isPlanV2;
+  const needLocalValue = episode || isHomeProgress || isStarredWords || isRoundDismissed || isQuizHistory || isPlanV2;
   const local = await db.getFirstAsync<{ updated_at: number; json_value?: string }>(
     'SELECT updated_at' + (needLocalValue ? ', json_value' : '') + ' FROM plugin_kv WHERE plugin_id = ? AND key = ?;',
     [pluginId, key]
@@ -1961,7 +2131,7 @@ async function mergePluginKv(
     }
   }
   const newer = shouldApply(record.updatedAt, local?.updated_at);
-  if (!newer && !((episode || isHomeProgress || isStarredWords || isRoundDismissed || isPlanV2) && !record.isDeleted)) {
+  if (!newer && !((episode || isHomeProgress || isStarredWords || isRoundDismissed || isQuizHistory || isPlanV2) && !record.isDeleted)) {
     stats.skipped += 1;
     return;
   }
@@ -2017,6 +2187,14 @@ async function mergePluginKv(
   } else if (isRoundDismissed) {
     const saved = parseJsonValue<unknown>(local?.json_value);
     const merged = mergeRoundDismissedSnapshot(saved, value);
+    value = merged;
+    if (local !== null && toJsonString(value) === local.json_value) {
+      stats.skipped++;
+      return;
+    }
+  } else if (isQuizHistory) {
+    const saved = parseJsonValue<unknown>(local?.json_value);
+    const merged = mergeQuizHistorySnapshot(saved, value);
     value = merged;
     if (local !== null && toJsonString(value) === local.json_value) {
       stats.skipped++;
@@ -2135,12 +2313,33 @@ export class WebDavSyncEngine {
     return getDeviceId();
   }
 
-  /** 将最新生成的外部 AI Skill 文件同步推送至 WebDAV 远程 vocab-memory-coach/ 目录 */
+  /** 将最新生成的外部 AI Skill 文件同步推送至 WebDAV 远程 vocab-memory-coach/ 与 /VocabSync/profile/ 目录 */
   async uploadSkillFilesIfEnabled(skillMd: string, stateJson: string): Promise<boolean> {
     const config = await this.loadConfig();
     if (!config.enabled || config.baseUrl.length === 0) return false;
     const client = new WebDavClient(config);
     await client.putSkillPackage(skillMd, stateJson);
+
+    const botCfg = await PluginKVStore.get<{
+      vocabSyncDir?: string;
+      syncSkillToProfile?: boolean;
+      webhookUrl?: string;
+    }>('__quiz_bot__', 'grok_webhook_v1');
+    const shouldSyncProfile = botCfg?.syncSkillToProfile !== false;
+    if (shouldSyncProfile) {
+      const vocabSyncDir =
+        typeof botCfg?.vocabSyncDir === 'string' && botCfg.vocabSyncDir.trim().length > 0
+          ? botCfg.vocabSyncDir.trim()
+          : '/VocabSync';
+      try {
+        await client.putVocabSyncProfile(skillMd, stateJson, vocabSyncDir);
+      } catch (err: unknown) {
+        if (typeof botCfg?.webhookUrl === 'string' && botCfg.webhookUrl.trim().length > 0) {
+          throw err;
+        }
+        console.warn('[WebDavSyncEngine] 同步 /VocabSync/profile/ 跳过：', err);
+      }
+    }
     return true;
   }
 
@@ -2982,6 +3181,13 @@ export function dedupeRecords(records: readonly TansyncRecord[]): TansyncRecord[
         !record.isDeleted && !previous.isDeleted) {
       const recent = record.updatedAt >= previous.updatedAt ? record : previous;
       const value = mergeRoundDismissedSnapshot(asRecord(previous.payload)?.value, asRecord(record.payload)?.value);
+      map.set(key, { ...recent, payload: { ...asRecord(recent.payload), value } });
+      continue;
+    }
+    if (record.tableName === 'plugin_kv' && record.recordId === QUIZ_HISTORY_PLUGIN_ID + '::' + QUIZ_HISTORY_KEY &&
+        !record.isDeleted && !previous.isDeleted) {
+      const recent = record.updatedAt >= previous.updatedAt ? record : previous;
+      const value = mergeQuizHistorySnapshot(asRecord(previous.payload)?.value, asRecord(record.payload)?.value);
       map.set(key, { ...recent, payload: { ...asRecord(recent.payload), value } });
       continue;
     }

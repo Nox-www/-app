@@ -7,19 +7,21 @@
  */
 
 import React, { useEffect, useState } from 'react';
-import { Pressable, StyleSheet, View } from 'react-native';
+import { Pressable, StyleSheet, Text, View } from 'react-native';
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
 import { LineIcon } from '@core/components/LineIcon';
 import { useAppTheme } from '@core/state/appStore';
+import { radius } from '@core/theme/theme';
 import { Segmented } from '@core/ui';
 import { ChoiceQuizScreen, SpellingDictationScreen } from '@features/ext-quiz-spelling';
 
 export default function MergedQuizScreen() {
   const theme = useAppTheme();
   const router = useRouter();
-  const params = useLocalSearchParams<{ tab?: string }>();
+  const params = useLocalSearchParams<{ tab?: string; quizKind?: string }>();
+  const isDiagnostic = params.quizKind === 'diagnostic';
   const [kind, setKind] = useState<'spelling' | 'choice'>(
     params.tab === 'choice' ? 'choice' : 'spelling'
   );
@@ -44,15 +46,24 @@ export default function MergedQuizScreen() {
           <LineIcon name="chevron-left" size={22} color={theme.textPrimary} />
         </Pressable>
 
-        <Segmented
-          value={kind}
-          onChange={setKind}
-          options={[
-            { value: 'spelling', label: '拼写' },
-            { value: 'choice', label: '选择' },
-          ]}
-          style={{ width: 176 }}
-        />
+        {isDiagnostic ? (
+          <View style={[styles.diagPill, { backgroundColor: theme.semantic.lemon.bg }]}>
+            <LineIcon name="award" size={14} color={theme.semantic.lemon.fg} />
+            <Text style={{ color: theme.semantic.lemon.fg, fontSize: 13.5, fontWeight: '800' }}>
+              综合诊断考 · {kind === 'spelling' ? '拼写' : '选择'}
+            </Text>
+          </View>
+        ) : (
+          <Segmented
+            value={kind}
+            onChange={setKind}
+            options={[
+              { value: 'spelling', label: '拼写' },
+              { value: 'choice', label: '选择' },
+            ]}
+            style={{ width: 176 }}
+          />
+        )}
 
         <View style={styles.backBtn} />
       </View>
@@ -78,6 +89,14 @@ const styles = StyleSheet.create({
     height: 36,
     alignItems: 'center',
     justifyContent: 'center',
+  },
+  diagPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 14,
+    paddingVertical: 6,
+    borderRadius: radius.pill,
   },
   body: { flex: 1 },
 });

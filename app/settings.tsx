@@ -29,7 +29,7 @@ import * as Sharing from 'expo-sharing';
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
-import { audioService } from '@core/audio/AudioService';
+import { audioService, KEY_TAP_STYLE_OPTIONS } from '@core/audio/AudioService';
 import { LineIcon } from '@core/components/LineIcon';
 import { UserCenterSection } from '@core/components/UserCenterSection';
 import {
@@ -57,9 +57,11 @@ import {
   type ThemeMode,
   type ThemeSoftness,
 } from '@core/theme/theme';
-import { Card, Segmented, hapticSelection, parroAlert, usePortal } from '@core/ui';
+import { Card, Segmented, hapticKeyTap, hapticSelection, parroAlert, usePortal } from '@core/ui';
 import { AiCoachSettingsSection } from '@features/ext-ai-coach/AiCoachSettingsSection';
 import { ensureAiCoachSettingsLoaded, invalidateAiClientCache, useAiCoachSettingsStore } from '@features/ext-ai-coach/aiSettings';
+import { BotWebhookSettingsSection } from '@features/ext-quiz-center/BotWebhookSettingsSection';
+import { useQuizPrefsStore } from '@features/ext-quiz-spelling/quizPrefs';
 import { useSyncSettingsStore } from '@features/ext-sync-settings/syncStore';
 import { SyncSettingsSection } from '@features/ext-sync-settings/SyncSettingsSection';
 
@@ -171,9 +173,22 @@ export default function ParroSettingsScreen() {
   const resetAllCustomMeanings = useUserContentStore((s) => s.resetAllCustomMeanings);
   const customCount = Object.keys(useUserContentStore((s) => s.customMeanings)).length;
 
+  const keyTapSound = useQuizPrefsStore((s) => s.keyTapSound);
+  const setKeyTapSound = useQuizPrefsStore((s) => s.setKeyTapSound);
+  const keyTapStyle = useQuizPrefsStore((s) => s.keyTapStyle);
+  const setKeyTapStyle = useQuizPrefsStore((s) => s.setKeyTapStyle);
+  const hapticFeedback = useQuizPrefsStore((s) => s.hapticFeedback);
+  const setHapticFeedback = useQuizPrefsStore((s) => s.setHapticFeedback);
+  const hydrateQuizPrefs = useQuizPrefsStore((s) => s.hydrate);
+
+  useEffect(() => {
+    void hydrateQuizPrefs();
+  }, [hydrateQuizPrefs]);
+
   const [pickerOpen, setPickerOpen] = useState(false);
   const [hexDraft, setHexDraft] = useState(settings.themeSeed.hex);
   const [aiExpanded, setAiExpanded] = useState(false);
+  const [botExpanded, setBotExpanded] = useState(routeParams.expand === 'bot');
   const [skillExpanded, setSkillExpanded] = useState(false);
   const [syncExpanded, setSyncExpanded] = useState(routeParams.expand === 'sync');
   const [userCenterExpanded, setUserCenterExpanded] = useState(false);
@@ -181,6 +196,8 @@ export default function ParroSettingsScreen() {
   useEffect(() => {
     if (routeParams.expand === 'sync') {
       setSyncExpanded(true);
+    } else if (routeParams.expand === 'bot') {
+      setBotExpanded(true);
     }
   }, [routeParams.expand]);
   const [editingTimeIdx, setEditingTimeIdx] = useState<number | null>(null);
@@ -859,6 +876,113 @@ export default function ParroSettingsScreen() {
             </Text>
           </Pressable>
 
+          {/* 拼写按键手感音色与清脆震动（点击音色即时连打试听） */}
+          <View
+            style={[
+              styles.row,
+              {
+                borderBottomColor: theme.divider,
+                flexDirection: 'column',
+                alignItems: 'stretch',
+                gap: 10,
+              },
+            ]}
+          >
+            <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+              <View style={{ flex: 1 }}>
+                <Text style={[styles.rowTitle, { color: theme.textPrimary }]}>拼写按键音与震动</Text>
+                <Text style={{ color: theme.textTertiary, fontSize: 12, marginTop: 2 }}>
+                  点选下方手感音色即可实时试听连打效果
+                </Text>
+              </View>
+              <View style={{ flexDirection: 'row', gap: 6 }}>
+                <Pressable
+                  hitSlop={4}
+                  onPress={() => {
+                    const next = !keyTapSound;
+                    setKeyTapSound(next);
+                    if (next) audioService.playKeyTapPreview(keyTapStyle);
+                  }}
+                  style={{
+                    paddingHorizontal: 10,
+                    paddingVertical: 5,
+                    borderRadius: radius.pill,
+                    backgroundColor: keyTapSound ? theme.mint : theme.sunken,
+                  }}
+                >
+                  <Text
+                    style={{
+                      color: keyTapSound ? theme.onMint : theme.textSecondary,
+                      fontSize: 12,
+                      fontWeight: '700',
+                    }}
+                  >
+                    按键音 {keyTapSound ? '开' : '关'}
+                  </Text>
+                </Pressable>
+                <Pressable
+                  hitSlop={4}
+                  onPress={() => {
+                    const next = !hapticFeedback;
+                    setHapticFeedback(next);
+                    if (next) hapticKeyTap();
+                  }}
+                  style={{
+                    paddingHorizontal: 10,
+                    paddingVertical: 5,
+                    borderRadius: radius.pill,
+                    backgroundColor: hapticFeedback ? theme.mint : theme.sunken,
+                  }}
+                >
+                  <Text
+                    style={{
+                      color: hapticFeedback ? theme.onMint : theme.textSecondary,
+                      fontSize: 12,
+                      fontWeight: '700',
+                    }}
+                  >
+                    震动 {hapticFeedback ? '开' : '关'}
+                  </Text>
+                </Pressable>
+              </View>
+            </View>
+
+            <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
+              {KEY_TAP_STYLE_OPTIONS.map((opt) => {
+                const active = keyTapStyle === opt.key;
+                return (
+                  <Pressable
+                    key={opt.key}
+                    onPress={() => {
+                      if (hapticFeedback) hapticKeyTap();
+                      if (!keyTapSound) setKeyTapSound(true);
+                      setKeyTapStyle(opt.key);
+                      audioService.playKeyTapPreview(opt.key);
+                    }}
+                    style={{
+                      paddingHorizontal: 12,
+                      paddingVertical: 7,
+                      borderRadius: radius.pill,
+                      backgroundColor: active ? theme.mint : theme.sunken,
+                      borderWidth: StyleSheet.hairlineWidth,
+                      borderColor: active ? theme.accent : theme.cardBorder,
+                    }}
+                  >
+                    <Text
+                      style={{
+                        color: active ? theme.onMint : theme.textSecondary,
+                        fontSize: 12.5,
+                        fontWeight: active ? '700' : '600',
+                      }}
+                    >
+                      {opt.label}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+          </View>
+
           <View style={[styles.row, { borderBottomColor: theme.divider, flexDirection: 'column', alignItems: 'stretch', gap: 10 }]}>
             <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
               <View>
@@ -1084,6 +1208,40 @@ export default function ParroSettingsScreen() {
               ]}
             >
               <AiCoachSettingsSection mode="api_only" />
+            </View>
+          )}
+
+          {/* 外部 AI 测验助教（开放通用接入：任意 Webhook Bot / OpenAI 兼容直连） */}
+          <Pressable
+            style={[styles.row, { borderBottomColor: theme.divider }]}
+            onPress={() => {
+              hapticSelection();
+              setBotExpanded((v) => !v);
+            }}
+          >
+            <View style={{ flex: 1 }}>
+              <Text style={[styles.rowTitle, { color: theme.textPrimary }]}>
+                外部 AI 测验助教（通用接入）
+              </Text>
+              <Text style={{ color: theme.textTertiary, fontSize: 12, marginTop: 2 }}>
+                支持任意 Webhook Bot 或直连 LLM API · 测验深度报告与微动作诊断
+              </Text>
+            </View>
+            <LineIcon
+              name={botExpanded ? 'chevron-up' : 'chevron-down'}
+              size={18}
+              color={theme.accent}
+            />
+          </Pressable>
+
+          {botExpanded && (
+            <View
+              style={[
+                styles.expandedWrap,
+                { borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.divider },
+              ]}
+            >
+              <BotWebhookSettingsSection />
             </View>
           )}
 

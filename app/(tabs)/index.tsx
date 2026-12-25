@@ -105,6 +105,7 @@ import {
   ToastBanner,
   hapticSelection,
   hapticSuccess,
+  parroAlert,
   usePortal,
   useWordSheetStore,
   type CapsuleExpandOption,
@@ -1195,6 +1196,7 @@ export default function MainWordListScreen() {
     [roundDismissedMap, starredMap, words]
   );
   const roundRemainingCount = visibleWords.length;
+  const roundDismissedCount = Math.max(0, totalCount - roundRemainingCount);
 
   // ---------- 单词行交互 ----------
 
@@ -1416,11 +1418,34 @@ export default function MainWordListScreen() {
     closeActiveSwipe();
     hapticSelection();
     setRoundDismissedMap({});
-    await restoreAllInRoundScope(
+    const res = await restoreAllInRoundScope(
       scope,
       words.map((w) => w.id)
     );
-  }, [closeActiveSwipe, words]);
+    if (res.restoredCount > 0) {
+      showToast(`已全现 ${res.restoredCount} 个本轮移除单词`);
+    }
+  }, [closeActiveSwipe, showToast, words]);
+
+  /** 一键全现：弹出二次确认，确认后将当前 List 内全部「本轮移除」单词重新显现 */
+  const handleRequestRestoreAllRound = useCallback(() => {
+    if (!activeUnit || roundDismissedCount <= 0) return;
+    closeActiveSwipe();
+    hapticSelection();
+    parroAlert(
+      '是否一键全现本轮移除？',
+      `将恢复 ${activeUnit.shortLabel} 中全部 ${roundDismissedCount} 个「本轮移除」的单词，已标记「熟·移除」的单词不受影响。`,
+      [
+        { text: '取消', style: 'cancel' },
+        {
+          text: '确认全现',
+          onPress: () => {
+            void handleRestoreRound();
+          },
+        },
+      ]
+    );
+  }, [activeUnit, closeActiveSwipe, handleRestoreRound, roundDismissedCount]);
 
   /** 向左滑动点击「熟·移除」：落库为 mastered_green 并从当前列表移出重排（熟词回归中再划则记为本轮已确认） */
   const handleMasterAndDismiss = useCallback(
@@ -2266,6 +2291,27 @@ export default function MainWordListScreen() {
               </Text>
             </Text>
           </View>
+
+          {roundDismissedCount > 0 ? (
+            <Pressable
+              accessibilityLabel="一键全现"
+              hitSlop={6}
+              onPress={handleRequestRestoreAllRound}
+              style={({ pressed }) => [
+                styles.roundRestoreAllBtn,
+                {
+                  backgroundColor: theme.mint,
+                  borderColor: theme.accent,
+                  opacity: pressed ? 0.78 : 1,
+                },
+              ]}
+            >
+              <LineIcon name="eye" size={12.5} color={theme.onMint} />
+              <Text style={[styles.roundRestoreAllText, { color: theme.onMint }]} numberOfLines={1}>
+                一键全现
+              </Text>
+            </Pressable>
+          ) : null}
         </View>
       ) : null}
 
@@ -2896,6 +2942,8 @@ const styles = StyleSheet.create({
     paddingBottom: 6,
     flexDirection: 'row',
     alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
   },
   roundCountPill: {
     paddingHorizontal: 10,
@@ -2906,6 +2954,19 @@ const styles = StyleSheet.create({
   roundCountText: {
     fontSize: 12,
     fontWeight: '600',
+  },
+  roundRestoreAllBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    borderRadius: radius.pill,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  roundRestoreAllText: {
+    fontSize: 11.5,
+    fontWeight: '700',
   },
   roundEmptyWrap: {
     flex: 1,

@@ -457,11 +457,28 @@ function base64ToArrayBuffer(b64: string): ArrayBuffer {
   return new ArrayBuffer(0);
 }
 
+/**
+ * 将云端返回的明文 http:// 音频下载链接自动升级为 https://（阿里云百炼 DashScope 返回的
+ * OSS 签名链接默认为 http://dashscope-result-*.oss-*.aliyuncs.com/...，在 Android 9+ 会直接
+ * 触发 `java.net.UnknownServiceException: CLEARTEXT communication not permitted`）。
+ * 阿里云 OSS 预签名 URL 对 http/https 协议头通用，直接升级 https 即可安全下载。
+ */
+export function upgradeAudioDownloadUrlToHttps(url: string): string {
+  const trimmed = url.trim();
+  if (!/^http:\/\//i.test(trimmed)) return trimmed;
+  // 本地调试回环/局域网地址保持原样，其余公网音频链接统一走 HTTPS
+  if (/^http:\/\/(localhost|127\.0\.0\.1|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/i.test(trimmed)) {
+    return trimmed;
+  }
+  return trimmed.replace(/^http:\/\//i, 'https://');
+}
+
 async function fetchBinaryWithTimeout(url: string, timeoutMs: number, label: string): Promise<ArrayBuffer> {
+  const safeUrl = upgradeAudioDownloadUrlToHttps(url);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const resp = await fetch(url, { method: 'GET', signal: controller.signal });
+    const resp = await fetch(safeUrl, { method: 'GET', signal: controller.signal });
     if (!resp.ok) {
       throw new Error(`[${label}] 下载合成音频失败（HTTP ${resp.status}）`);
     }
@@ -577,7 +594,11 @@ async function synthesizeDashScopeTtsBuffer(
     if (audioBase64.length > 64) {
       buffer = base64ToArrayBuffer(audioBase64);
     } else if (audioUrl.length > 0) {
-      buffer = await fetchBinaryWithTimeout(audioUrl, TTS_TIMEOUT_MS, 'TTS');
+      buffer = await fetchBinaryWithTimeout(
+        upgradeAudioDownloadUrlToHttps(audioUrl),
+        TTS_TIMEOUT_MS,
+        'TTS'
+      );
     } else {
       throw new Error('[TTS] 阿里云百炼未返回音频数据或下载链接，请检查语音合成模型权限');
     }

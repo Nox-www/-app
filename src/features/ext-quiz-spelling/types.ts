@@ -113,7 +113,7 @@ export interface QuizChoiceOption {
 // 4. 会话装载结果
 // ==========================================================
 
-/** 本轮题目来源：指定 List / 今日任务 / 已学单词 / 熟知词 / 星标单词 / 本书已学 / 自定义词集 */
+/** 本轮题目来源：指定 List / 今日任务 / 已学单词 / 熟知词 / 星标单词 / 本书已学 / 不熟度排行 / 自定义词集 */
 export type QuizSourceKind =
   | 'list'
   | 'today'
@@ -121,6 +121,7 @@ export type QuizSourceKind =
   | 'mastered'
   | 'starred'
   | 'learned'
+  | 'unfamiliar_rank'
   | 'custom';
 
 export interface QuizRequest {

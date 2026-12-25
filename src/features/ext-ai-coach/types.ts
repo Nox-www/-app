@@ -216,6 +216,32 @@ export interface SkillListeningItem {
   cueCount: number;
 }
 
+export interface SkillRecentQuizItem {
+  id: string;
+  dateKey: string;
+  quizKind: 'normal' | 'diagnostic';
+  mode: 'spelling' | 'choice';
+  sourceLabel: string;
+  totalWords: number;
+  firstRoundWrong: number;
+  weightedErrorPct: number;
+  roundCount: number;
+  audioHintWordCount: number;
+  retypedAfterWrongCount: number;
+  skippedAfterWrongCount: number;
+  totalBackspaces: number;
+}
+
+export interface SkillQuizWordTraceItem {
+  spelling: string;
+  meaning: string;
+  dateKey: string;
+  wrongAttempts: string[];
+  usedAudioHint: boolean;
+  retypedCorrectly: boolean;
+  actions: string[];
+}
+
 export interface SkillLearningState extends ExternalSkillSnapshot {
   schemaVersion: number;
   extraAddedWords: Array<{ spelling: string; zh: string }>;
@@ -226,6 +252,12 @@ export interface SkillLearningState extends ExternalSkillSnapshot {
   learnerOverview?: SkillLearnerOverview;
   /** 全局历史最高不熟度 / 高频顽固词 Top 25 */
   topUnfamiliarWords?: SkillHardWordItem[];
+  /** 星标重点词 Top 30 */
+  starredWords?: Array<{ spelling: string; zh: string }>;
+  /** 最近测验成绩与行为汇总（最多 5 场） */
+  recentQuizzes?: SkillRecentQuizItem[];
+  /** 最近测验逐词小动作轨迹（错拼原样、听音提示、看答案重拼、删改等，最多 25 词） */
+  recentQuizMicroTraces?: SkillQuizWordTraceItem[];
   /** 最近在精听室学习过的文章 / 播客主题 */
   recentListeningEpisodes?: SkillListeningItem[];
 }

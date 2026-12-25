@@ -38,10 +38,21 @@ import {
   listWordBooks,
   tomorrowKey,
 } from '@core/database/repositories';
+import { loadStarredWordMap } from '@core/database/starredWords';
 import { CORE_PLUGIN_ID } from '@core/database/schema';
 import { archiveAndUploadSkill } from '@core/database/userCenterRepository';
 import { eventBus } from '@core/event-bus/EventBus';
 import { todayDateKey } from '@core/scheduler/EbbinghausScheduler';
+import {
+  formatWordActionTimeline,
+  summarizeQuizBehaviors,
+  type QuizSessionRecord,
+} from '@features/ext-quiz-center/quizAnalytics';
+import {
+  QUIZ_HISTORY_KEY,
+  QUIZ_HISTORY_PLUGIN_ID,
+  type QuizHistorySnapshot,
+} from '@features/ext-quiz-center/quizHistoryStore';
 
 import { AI_COACH_PLUGIN_ID, ensureAiCoachSettingsLoaded, loadAiCoachSettings } from './aiSettings';
 import { loadTodayLearningSnapshot, primaryMeaning } from './learningSnapshot';
@@ -54,6 +65,8 @@ import type {
   SkillLearnerOverview,
   SkillLearningState,
   SkillListeningItem,
+  SkillQuizWordTraceItem,
+  SkillRecentQuizItem,
   TodayLearningSnapshot,
 } from './types';
 
@@ -264,6 +277,9 @@ export function buildSkillLearningState(
   extras?: {
     learnerOverview?: SkillLearnerOverview;
     topUnfamiliarWords?: SkillHardWordItem[];
+    starredWords?: Array<{ spelling: string; zh: string }>;
+    recentQuizzes?: SkillRecentQuizItem[];
+    recentQuizMicroTraces?: SkillQuizWordTraceItem[];
     recentListeningEpisodes?: SkillListeningItem[];
   }
 ): SkillLearningState {
@@ -279,7 +295,7 @@ export function buildSkillLearningState(
   };
 
   return {
-    schemaVersion: 2,
+    schemaVersion: 3,
     generatedAtIso: new Date().toISOString(),
     profile: snapshot.profile,
     todayDate: snapshot.date,
@@ -296,6 +312,9 @@ export function buildSkillLearningState(
     counts,
     learnerOverview: extras?.learnerOverview,
     topUnfamiliarWords: extras?.topUnfamiliarWords,
+    starredWords: extras?.starredWords,
+    recentQuizzes: extras?.recentQuizzes,
+    recentQuizMicroTraces: extras?.recentQuizMicroTraces,
     recentListeningEpisodes: extras?.recentListeningEpisodes,
   };
 }
@@ -387,6 +406,101 @@ export async function buildRichSkillLearningState(): Promise<SkillLearningState>
     console.warn('[ext-ai-coach] 读取全局学习进度失败：', error);
   }
 
+  let starredWords: Array<{ spelling: string; zh: string }> = [];
+  try {
+    const starMap = await loadStarredWordMap(true);
+    const starIds = Object.keys(starMap)
+      .filter((id) => starMap[id] === true)
+      .slice(0, 30);
+    if (starIds.length > 0) {
+      const words = await getWordsByIds(starIds);
+      starredWords = words.map((w) => ({ spelling: w.spelling, zh: primaryMeaning(w) }));
+    }
+  } catch {
+    // 忽略星标词读取异常
+  }
+
+  let recentQuizzes: SkillRecentQuizItem[] = [];
+  let recentQuizMicroTraces: SkillQuizWordTraceItem[] = [];
+  try {
+    const quizSnap = await PluginKVStore.get<QuizHistorySnapshot>(
+      QUIZ_HISTORY_PLUGIN_ID,
+      QUIZ_HISTORY_KEY
+    );
+    const records: QuizSessionRecord[] = Array.isArray(quizSnap?.records)
+      ? quizSnap.records
+          .slice()
+          .sort((a, b) => (b.finishedAt || 0) - (a.finishedAt || 0))
+          .slice(0, 5)
+      : [];
+
+    recentQuizzes = records.map((rec) => {
+      const beh = summarizeQuizBehaviors(rec.wordOutcomes ?? []);
+      return {
+        id: rec.id,
+        dateKey: rec.dateKey,
+        quizKind: rec.quizKind === 'diagnostic' ? 'diagnostic' : 'normal',
+        mode: rec.mode === 'choice' ? 'choice' : 'spelling',
+        sourceLabel: rec.sourceLabel,
+        totalWords: rec.metrics?.totalWords ?? 0,
+        firstRoundWrong: rec.metrics?.firstRoundWrong ?? 0,
+        weightedErrorPct: rec.metrics?.weightedErrorPct ?? 0,
+        roundCount: rec.metrics?.roundCount ?? rec.rounds?.length ?? 0,
+        audioHintWordCount: beh.wordsUsingAudioHint,
+        retypedAfterWrongCount: beh.wordsRetypedAfterWrong,
+        skippedAfterWrongCount: beh.wordsSkippedAfterWrong,
+        totalBackspaces: beh.totalBackspaces,
+      };
+    });
+
+    const seenTrace = new Set<string>();
+    for (const rec of records.slice(0, 3)) {
+      const interesting = (rec.wordOutcomes ?? [])
+        .filter(
+          (o) =>
+            o.wrongRounds.length > 0 ||
+            o.audioPlayedBeforeSubmit ||
+            (o.audioPlayCount ?? 0) > 0 ||
+            (o.backspaceCount ?? 0) >= 2 ||
+            (o.inspectCount ?? 0) > 0
+        )
+        .sort((a, b) => {
+          const score = (x: typeof a) =>
+            x.wrongRounds.length * 10 +
+            (x.audioPlayedBeforeSubmit ? 4 : 0) +
+            (x.backspaceCount ?? 0);
+          return score(b) - score(a);
+        });
+      for (const o of interesting) {
+        const key = `${rec.dateKey}:${o.spelling.toLowerCase()}`;
+        if (seenTrace.has(key)) continue;
+        seenTrace.add(key);
+        const timeline = formatWordActionTimeline(o);
+        const attempts =
+          o.wrongAttempts && o.wrongAttempts.length > 0
+            ? o.wrongAttempts
+            : o.lastWrongInput !== undefined
+              ? [o.lastWrongInput]
+              : o.confusedWithSpelling
+                ? [o.confusedWithSpelling]
+                : [];
+        recentQuizMicroTraces.push({
+          spelling: o.spelling,
+          meaning: o.meaning,
+          dateKey: rec.dateKey,
+          wrongAttempts: attempts,
+          usedAudioHint: Boolean(o.audioPlayedBeforeSubmit || (o.audioPlayCount ?? 0) > 0),
+          retypedCorrectly: Boolean(o.retypedCorrectlyAfterWrong),
+          actions: timeline,
+        });
+        if (recentQuizMicroTraces.length >= 25) break;
+      }
+      if (recentQuizMicroTraces.length >= 25) break;
+    }
+  } catch {
+    // 忽略测验历史读取异常
+  }
+
   let recentListeningEpisodes: SkillListeningItem[] = [];
   try {
     const rawEpisodes = await PluginKVStore.get<
@@ -420,6 +534,9 @@ export async function buildRichSkillLearningState(): Promise<SkillLearningState>
       dailyNewListQuota,
     },
     topUnfamiliarWords,
+    starredWords,
+    recentQuizzes,
+    recentQuizMicroTraces,
     recentListeningEpisodes,
   });
 }
@@ -543,6 +660,44 @@ export function buildSkillMarkdown(state: SkillLearningState): string {
           .join('\n')
       : '- （精听室暂未导入文章或播客）';
 
+  const starredLines =
+    state.starredWords && state.starredWords.length > 0
+      ? state.starredWords
+          .map((item) => `- **${item.spelling}**${item.zh ? ` — ${item.zh}` : ''}`)
+          .join('\n')
+      : '- （暂无手动星标生词）';
+
+  const recentQuizLines =
+    state.recentQuizzes && state.recentQuizzes.length > 0
+      ? state.recentQuizzes
+          .map((q) => {
+            const kindText = q.quizKind === 'diagnostic' ? '综合诊断考' : q.mode === 'spelling' ? '拼写测验' : '选择测验';
+            const behParts: string[] = [];
+            if (q.audioHintWordCount > 0) behParts.push(`听音提示 ${q.audioHintWordCount} 词`);
+            if (q.retypedAfterWrongCount > 0) behParts.push(`看答案重拼对 ${q.retypedAfterWrongCount} 词`);
+            if (q.skippedAfterWrongCount > 0) behParts.push(`跳过未重拼 ${q.skippedAfterWrongCount} 词`);
+            if (q.totalBackspaces > 0) behParts.push(`中途删改 ${q.totalBackspaces} 次`);
+            return `- ${q.dateKey} [${kindText} · ${q.sourceLabel}] 共 ${q.totalWords} 词，首轮错 ${q.firstRoundWrong}，方案A综合错误率 **${q.weightedErrorPct}%**（${q.roundCount} 轮${behParts.length > 0 ? '；' + behParts.join('、') : ''}）`;
+          })
+          .join('\n')
+      : '- （暂无近期测验记录）';
+
+  const microTraceLines =
+    state.recentQuizMicroTraces && state.recentQuizMicroTraces.length > 0
+      ? state.recentQuizMicroTraces
+          .map((t) => {
+            const tags: string[] = [];
+            if (t.wrongAttempts.length > 0) {
+              tags.push(`错拼原样：${t.wrongAttempts.map((a) => (a ? `「${a}」` : '「空白」')).join(' → ')}`);
+            }
+            if (t.usedAudioHint) tags.push('借助听音提示');
+            if (t.retypedCorrectly) tags.push('看答案后重拼正确');
+            const steps = t.actions.length > 0 ? `\n  轨迹：${t.actions.join(' → ')}` : '';
+            return `- **${t.spelling}**${t.meaning ? `（${t.meaning}）` : ''}${tags.length > 0 ? ` [${tags.join(' | ')}]` : ''}${steps}`;
+          })
+          .join('\n')
+      : '- （暂无逐词微动作轨迹记录）';
+
   return `---
 name: parro-vocab-coach
 description: "Parro 背词 & 精听 App 自动同步的全景学习者画像与外置 AI 教练协议：供豆包、ChatGPT、Gemini、Claude、Antigravity 等顶级语音/对话 AI 直接接管口语陪练、薄弱词诊断，并通过 PARRO_TOMORROW 协议把推荐词汇一键回流进 Parro 明日背词计划。"
@@ -591,6 +746,19 @@ ${quizWords}
 
 > 这些是用户反复点击「不熟」或多次答错的长期痛点词，请在不同天的对话里反复、自然地复现它们：
 ${hardWordLines}
+
+## 五点一、手动星标重点词
+
+${starredLines}
+
+## 五点二、近期测验表现与逐词微动作轨迹（真实答题习惯还原）
+
+### 近期测验成绩趋势（最近 5 次）
+${recentQuizLines}
+
+### 逐词小动作明细（含错拼原样、听音提示、看答案重拼与删改过程）
+> 注意：即使某词最终拼对了，如果是「听音提示后才写出」或「反复删改/看答案重拼」，依然代表拼写记忆不牢，请针对性强化！
+${microTraceLines}
 
 ## 六、教练对话与教学准则（Strict Coaching Rules）
 
@@ -680,7 +848,7 @@ export function exportSkillNow(
 
     const synced = webDavUploaded || customUploaded;
     const syncStatus = (webDavUploaded
-      ? '已上传 WebDAV · vocab-memory-coach/'
+      ? '已上传 WebDAV · vocab-memory-coach/ & /VocabSync/profile/'
       : webDavFailed ? 'WebDAV 上传失败，请检查网盘设置后重试' : 'WebDAV 未启用')
       + (customUploaded ? ' · 已上传自定义云' : '');
     const meta: SkillExportMeta = {

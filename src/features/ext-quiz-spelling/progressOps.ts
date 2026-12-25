@@ -45,8 +45,9 @@ export async function recordSpellingError(
         ? existing
         : wordProgressRepository.createDefault(wordId, deviceId, Date.now());
 
+    const { unfamiliarCount: _skipUnfam, unfamiliarUpdatedAt: _skipUnfamTs, ...restBase } = base;
     const next: WordStudyProgress = {
-      ...base,
+      ...restBase,
       spellingWrongCount: base.spellingWrongCount + 1,
       deviceId,
       updatedAt: Date.now(),
@@ -78,7 +79,14 @@ async function commitReview(
       next.spellingWrongCount = base.spellingWrongCount;
     }
 
-    const saved = await wordProgressRepository.upsert(next);
+    // 非标熟场景不携带可能过期的 unfamiliarCount，让 upsertWordProgress 在事务内原子保留最新不熟度
+    let toPersist: WordStudyProgress = next;
+    if (next.colorTag !== 'mastered_green') {
+      const { unfamiliarCount: _skipUnfam, unfamiliarUpdatedAt: _skipUnfamTs, ...restNext } = next;
+      toPersist = restNext;
+    }
+
+    const saved = await wordProgressRepository.upsert(toPersist);
     await eventBus.emit('word:reviewed', {
       wordId,
       isCorrect: feedback === 'know' || feedback === 'mastered',

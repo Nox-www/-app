@@ -291,13 +291,14 @@ export class EbbinghausScheduler implements IScheduler {
       };
     }
 
+    if (current?.colorTag === 'mastered_green') {
+      return { ebbinghausStage: baseStage, nextReviewDate: null, colorTag: 'mastered_green' };
+    }
+
     const isFirstLearn =
       current === null || current.totalReviewCount === 0 || current.colorTag === 'unlearned';
-    const nextStage = isFirstLearn ? 0 : baseStage + 1;
-    const interval = this.getStageIntervalDays(nextStage);
-    if (interval === null) {
-      return { ebbinghausStage: nextStage, nextReviewDate: null, colorTag: 'mastered_green' };
-    }
+    const nextStage = isFirstLearn ? 0 : Math.min(maxStage, baseStage + 1);
+    const interval = this.getStageIntervalDays(nextStage) ?? this.intervalsDays[maxStage];
     return {
       ebbinghausStage: nextStage,
       nextReviewDate: addDaysToDateKey(today, interval),

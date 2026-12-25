@@ -33,10 +33,27 @@ import { addDaysToDateKey, todayDateKey } from '@core/scheduler/EbbinghausSchedu
 import { useAppStore, useAppTheme } from '@core/state/appStore';
 import { useUserContentStore } from '@core/state/userContentStore';
 import { getUnfamiliarStripColors, radius, spacing } from '@core/theme/theme';
-import { hapticSelection, parroAlert, useWordSheetStore } from '@core/ui';
+import {
+  hapticError,
+  hapticKeyAction,
+  hapticSelection,
+  hapticSuccess,
+  useWordSheetStore,
+} from '@core/ui';
 import { formatConciseMeaningLine } from '@core/utils/conciseMeaning';
+import {
+  QuizAnalysisReportView,
+  QuizSessionTelemetryTracker,
+  buildRecommendedQuizDeck,
+  createQuizSessionId,
+  upsertQuizHistoryRecord,
+  type QuizOriginKind,
+  type QuizRoundRecord,
+  type QuizSessionRecord,
+} from '@features/ext-quiz-center';
 
 import { buildAllChoiceOptions, loadQuizData, shuffleCopy } from './quizData';
+import { useQuizPrefsStore } from './quizPrefs';
 import { commitChoiceAnswer, finishQuizSession } from './progressOps';
 import type { ChoiceQuizKind, QuizChoiceOption, QuizWordItem } from './types';
 
@@ -49,11 +66,18 @@ export function ChoiceQuizScreen() {
     source?: string;
     wordIds?: string;
     includeMastered?: string;
+    quizKind?: string;
+    originKind?: string;
+    sourceLabel?: string;
+    limit?: string;
+    keepOrder?: string;
   }>();
   const settings = useAppStore((s) => s.settings);
   const planRevision = useAppStore((s) => s.planRevision);
   const openWordSheet = useWordSheetStore((s) => s.openWordSheet);
   const accent = settings.accent;
+  const hapticFeedback = useQuizPrefsStore((s) => s.hapticFeedback);
+  const hydratePrefs = useQuizPrefsStore((s) => s.hydrate);
 
   const initialKind: ChoiceQuizKind =
     params.direction === 'zh_to_en'
@@ -74,11 +98,27 @@ export function ChoiceQuizScreen() {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [inspectedOptionIds, setInspectedOptionIds] = useState<Record<string, boolean>>({});
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [reportState, setReportState] = useState<{
+    record: QuizSessionRecord;
+    pendingWrongItems: QuizWordItem[];
+  } | null>(null);
 
-  // 每轮错词集合 + 单轮同一词最多累计 1 次不熟度防抖
+  // 每轮错词集合 + 单轮同一词最多累计 1 次不熟度防抖 + 每题已答选项快照（供「上一题」回看）
   const penalizedInRoundRef = useRef<Set<string>>(new Set());
   const roundWrongItemsRef = useRef<QuizWordItem[]>([]);
+  const answeredChoiceByIndexRef = useRef<Record<number, string>>({});
   const advanceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // 整场测验会话遥测（支撑方案 A 多轮加权错误率、逐词全量小动作轨迹、历史报告、错误率趋势曲线）
+  const sessionIdRef = useRef<string>(createQuizSessionId());
+  const sessionStartedAtRef = useRef<number>(Date.now());
+  const roundStartedAtRef = useRef<number>(Date.now());
+  const initialWordIdsRef = useRef<string[]>([]);
+  const completedRoundsRef = useRef<QuizRoundRecord[]>([]);
+  const telemetryRef = useRef<QuizSessionTelemetryTracker>(new QuizSessionTelemetryTracker());
+  const resolvedSourceLabelRef = useRef<string>('选择测验');
+  const resolvedOriginKindRef = useRef<QuizOriginKind>('notebook');
+  const finishingRoundRef = useRef<boolean>(false);
 
   const clearAdvanceTimer = useCallback(() => {
     if (advanceTimerRef.current !== null) {
@@ -98,12 +138,22 @@ export function ChoiceQuizScreen() {
   }, [initialKind]);
 
   useEffect(() => {
+    void hydratePrefs();
     let alive = true;
     (async () => {
       setLoading(true);
       clearAdvanceTimer();
       penalizedInRoundRef.current.clear();
       roundWrongItemsRef.current = [];
+      answeredChoiceByIndexRef.current = {};
+      sessionIdRef.current = createQuizSessionId();
+      sessionStartedAtRef.current = Date.now();
+      roundStartedAtRef.current = Date.now();
+      initialWordIdsRef.current = [];
+      completedRoundsRef.current = [];
+      telemetryRef.current.reset();
+      finishingRoundRef.current = false;
+      setReportState(null);
       setRoundNumber(1);
       setIndex(0);
       setSelectedId(null);
@@ -116,38 +166,60 @@ export function ChoiceQuizScreen() {
                 .map((s) => s.trim())
                 .filter((s) => s.length > 0)
             : null;
+        const parsedLimit =
+          typeof params.limit === 'string' && params.limit.trim().length > 0
+            ? Number.parseInt(params.limit, 10)
+            : null;
+        const validLimit = parsedLimit !== null && Number.isFinite(parsedLimit) && parsedLimit > 0 ? parsedLimit : null;
         const resolvedSource =
           customIds && customIds.length > 0
             ? 'custom'
             : params.source === 'notebook' ||
                 params.source === 'mastered' ||
                 params.source === 'starred' ||
-                params.source === 'learned'
+                params.source === 'learned' ||
+                params.source === 'unfamiliar_rank'
               ? params.source
               : params.listId
                 ? 'list'
                 : 'today';
+        const shouldShuffle = !(resolvedSource === 'unfamiliar_rank' && params.keepOrder === '1');
         const res = await loadQuizData(
           {
             source: resolvedSource,
             listId: params.listId || null,
             wordIds: customIds,
             includeMastered: params.includeMastered === '1',
-            limit: null,
+            limit: validLimit,
           },
           {
             dateKey: todayDateKey(),
             bookId: settings.activeBookId,
             dailyNewListQuota: settings.dailyNewListQuota,
-            // 强制每次选择测验随机打乱顺序，同一单元每次均不一样
-            shuffle: true,
+            shuffle: shouldShuffle,
           }
         );
         if (!alive) return;
-        const shuffledItems = shuffleCopy(res.items);
-        const loadedWords = shuffledItems.map((item) => item.word);
-        setItems(shuffledItems);
+        const orderedItems = shouldShuffle ? shuffleCopy(res.items) : res.items.slice();
+        const loadedWords = orderedItems.map((item) => item.word);
+        initialWordIdsRef.current = loadedWords.map((w) => w.id);
+        resolvedSourceLabelRef.current =
+          typeof params.sourceLabel === 'string' && params.sourceLabel.trim().length > 0
+            ? params.sourceLabel.trim()
+            : params.quizKind === 'diagnostic'
+              ? '综合诊断考'
+              : res.title || '选择测验';
+        resolvedOriginKindRef.current =
+          (typeof params.originKind === 'string' && params.originKind.trim().length > 0
+            ? (params.originKind.trim() as QuizOriginKind)
+            : params.quizKind === 'diagnostic'
+              ? 'diagnostic'
+              : resolvedSource === 'learned'
+                ? 'notebook'
+                : (resolvedSource as QuizOriginKind));
+        setItems(orderedItems);
         setPool(res.distractorPool.length >= 4 ? res.distractorPool : loadedWords);
+        roundStartedAtRef.current = Date.now();
         const prog = await listProgressByWordIds(loadedWords.map((w) => w.id));
         if (alive) setProgressMap(prog);
       } finally {
@@ -161,8 +233,13 @@ export function ChoiceQuizScreen() {
   }, [
     clearAdvanceTimer,
     params.includeMastered,
+    params.keepOrder,
+    params.limit,
     params.listId,
+    params.originKind,
+    params.quizKind,
     params.source,
+    params.sourceLabel,
     params.wordIds,
     planRevision,
     settings.activeBookId,
@@ -215,6 +292,19 @@ export function ChoiceQuizScreen() {
         : 'wrong';
 
   useEffect(() => {
+    if (!currentWord || reportState !== null) return;
+    telemetryRef.current.beginWord(
+      {
+        id: currentWord.id,
+        spelling: currentWord.spelling,
+        meaning: formatConciseMeaningLine(currentWord.meanings),
+        unfamiliarSnapshot: progressMap[currentWord.id]?.unfamiliarCount ?? 0,
+      },
+      roundNumber
+    );
+  }, [currentWord?.id, index, reportState, roundNumber]);
+
+  useEffect(() => {
     if (currentWord && (kind === 'en_to_zh' || kind === 'audio_to_zh')) {
       void audioService.speakWord(currentWord.spelling, accent);
     }
@@ -231,6 +321,10 @@ export function ChoiceQuizScreen() {
       const nextDeck = shuffleCopy(wrongItems);
       penalizedInRoundRef.current.clear();
       roundWrongItemsRef.current = [];
+      answeredChoiceByIndexRef.current = {};
+      finishingRoundRef.current = false;
+      roundStartedAtRef.current = Date.now();
+      setReportState(null);
       setItems(nextDeck);
       setRoundNumber((r) => r + 1);
       setIndex(0);
@@ -240,44 +334,90 @@ export function ChoiceQuizScreen() {
     [clearAdvanceTimer]
   );
 
+  /** 返回上一题：恢复上一题的作答状态，支持回看干扰项、听发音或长按查词典 */
+  const handleGoPrevious = useCallback(() => {
+    if (index <= 0) return;
+    clearAdvanceTimer();
+    if (hapticFeedback) hapticKeyAction();
+    telemetryRef.current.recordGoPrevious();
+    const prevIdx = index - 1;
+    setIndex(prevIdx);
+    setSelectedId(answeredChoiceByIndexRef.current[prevIdx] ?? null);
+    setInspectedOptionIds({});
+  }, [clearAdvanceTimer, hapticFeedback, index]);
+
   const advanceNext = useCallback(() => {
     clearAdvanceTimer();
     if (index + 1 < items.length) {
-      setIndex((i) => i + 1);
-      setSelectedId(null);
+      const nextIdx = index + 1;
+      setIndex(nextIdx);
+      setSelectedId(answeredChoiceByIndexRef.current[nextIdx] ?? null);
       setInspectedOptionIds({});
     } else {
-      void finishQuizSession(items.length, todayDateKey());
+      if (finishingRoundRef.current) return;
+      finishingRoundRef.current = true;
+      const now = Date.now();
       const wrongList = roundWrongItemsRef.current.slice();
-      if (wrongList.length > 0) {
-        const rightCount = Math.max(0, items.length - wrongList.length);
-        parroAlert(
-          `第 ${roundNumber} 轮选择测验已完成`,
-          `本轮共 ${items.length} 题，答对 ${rightCount} 题，答错 ${wrongList.length} 题。是否开启下一轮，把刚刚的错词重新随机测试一遍？`,
-          [
-            { text: '退出', style: 'cancel', onPress: goExit },
-            {
-              text: '重测错词',
-              style: 'default',
-              onPress: () => startRetryWrongRound(wrongList),
-            },
-          ]
-        );
-      } else {
-        parroAlert('恭喜全部完成！', '本轮所有单词均已选择正确！', [
-          { text: '返回', style: 'default', onPress: goExit },
-        ]);
-      }
+      const roundTotal = Math.max(1, items.length);
+      const roundRec: QuizRoundRecord = {
+        roundNumber,
+        totalCount: roundTotal,
+        wrongCount: wrongList.length,
+        errorPct: Math.round((wrongList.length / roundTotal) * 1000) / 10,
+        durationMs: Math.max(1000, now - roundStartedAtRef.current),
+      };
+      const nextRounds = completedRoundsRef.current
+        .filter((r) => r.roundNumber !== roundNumber)
+        .concat(roundRec);
+      completedRoundsRef.current = nextRounds;
+
+      // 完整保留本场每一个词的小动作轨迹
+      const fullOutcomes = telemetryRef.current.exportOutcomes();
+
+      void finishQuizSession(items.length, todayDateKey());
+      void upsertQuizHistoryRecord({
+        id: sessionIdRef.current,
+        startedAt: sessionStartedAtRef.current,
+        finishedAt: now,
+        dateKey: todayDateKey(),
+        quizKind: params.quizKind === 'diagnostic' ? 'diagnostic' : 'normal',
+        mode: 'choice',
+        sourceKind: resolvedOriginKindRef.current,
+        sourceLabel: resolvedSourceLabelRef.current,
+        listId: params.listId || null,
+        initialWordIds: initialWordIdsRef.current.slice(),
+        rounds: nextRounds,
+        wordOutcomes: fullOutcomes,
+      }).then((savedRecord) => {
+        setReportState({
+          record: savedRecord,
+          pendingWrongItems: wrongList,
+        });
+      });
     }
-  }, [clearAdvanceTimer, goExit, index, items.length, roundNumber, startRetryWrongRound]);
+  }, [clearAdvanceTimer, index, items.length, params.listId, params.quizKind, roundNumber]);
 
   const recordRoundWrong = useCallback(
-    async (item: QuizWordItem) => {
+    async (
+      item: QuizWordItem,
+      modeKind: 'wrong_option' | 'reveal_answer',
+      confusedSpelling?: string,
+      optionLabel?: string
+    ) => {
       if (penalizedInRoundRef.current.has(item.word.id)) return;
       penalizedInRoundRef.current.add(item.word.id);
       roundWrongItemsRef.current.push(item);
       const updated = await adjustWordUnfamiliarCount(item.word.id, 1);
       setProgressMap((prev) => ({ ...prev, [item.word.id]: updated }));
+      if (modeKind === 'reveal_answer') {
+        telemetryRef.current.recordChoiceRevealAnswer(updated.unfamiliarCount);
+      } else {
+        telemetryRef.current.recordChoiceWrong(
+          confusedSpelling,
+          optionLabel,
+          updated.unfamiliarCount
+        );
+      }
     },
     []
   );
@@ -285,6 +425,7 @@ export function ChoiceQuizScreen() {
   const handleDecrementUnfamiliar = useCallback(() => {
     if (!currentWord) return;
     void adjustWordUnfamiliarCount(currentWord.id, -1).then((updated) => {
+      telemetryRef.current.recordDecrementUnfamiliar(updated.unfamiliarCount ?? 0);
       setProgressMap((prev) => ({ ...prev, [currentWord.id]: updated }));
     });
   }, [currentWord]);
@@ -293,6 +434,7 @@ export function ChoiceQuizScreen() {
     if (!currentWord) return;
     void getOrCreateWordProgress(currentWord.id).then(async (curr) => {
       const becomingMastered = curr.colorTag !== 'mastered_green';
+      telemetryRef.current.recordToggleMastered(becomingMastered);
       const next = await upsertWordProgress({
         ...curr,
         colorTag: becomingMastered ? 'mastered_green' : 'known_blue',
@@ -306,9 +448,11 @@ export function ChoiceQuizScreen() {
     if (!currentWord) return;
     hapticSelection();
     if (savedWordFav) {
+      telemetryRef.current.recordToggleBookmark(false);
       void removeFavorite(savedWordFav.id);
       return;
     }
+    telemetryRef.current.recordToggleBookmark(true);
     const concise = formatConciseMeaningLine(currentWord.meanings);
     void addFavorite({
       wordId: currentWord.id,
@@ -326,42 +470,95 @@ export function ChoiceQuizScreen() {
       // 用户主动点击其他选项查看对应词义时，取消自动跳题定时器，交给用户点「下一题」
       clearAdvanceTimer();
       setInspectedOptionIds((prev) => ({ ...prev, [opt.id]: !prev[opt.id] }));
+      telemetryRef.current.recordInspectOption(optWord?.spelling ?? opt.label);
       if (optWord) void audioService.speakWord(optWord.spelling, accent);
       return;
     }
 
-    hapticSelection();
+    if (hapticFeedback) hapticSelection();
     setSelectedId(opt.id);
+    answeredChoiceByIndexRef.current[index] = opt.id;
     // 答题判分时播报目标单词发音，强化听觉记忆
     void audioService.speakWord(currentWord.spelling, accent);
 
     if (opt.isCorrect) {
+      if (hapticFeedback) hapticSuccess();
       void audioService.playCorrect();
-      await commitChoiceAnswer(currentWord.id, true);
+      telemetryRef.current.recordChoiceCorrect();
+      const saved = await commitChoiceAnswer(currentWord.id, true);
+      if (saved) {
+        setProgressMap((prev) => ({ ...prev, [currentWord.id]: saved }));
+      }
       clearAdvanceTimer();
       advanceTimerRef.current = setTimeout(() => {
         advanceNext();
       }, 680);
     } else {
+      if (hapticFeedback) hapticError();
       void audioService.playWrong();
+      await recordRoundWrong(currentItem, 'wrong_option', optWord?.spelling, opt.label);
       await commitChoiceAnswer(currentWord.id, false);
-      await recordRoundWrong(currentItem);
     }
   };
 
   const handleRevealOrNext = async () => {
     if (!currentWord || !currentItem) return;
-    hapticSelection();
+    if (hapticFeedback) hapticKeyAction();
     if (!answered) {
       setSelectedId('__revealed__');
+      answeredChoiceByIndexRef.current[index] = '__revealed__';
       void audioService.speakWord(currentWord.spelling, accent);
+      if (hapticFeedback) hapticError();
       void audioService.playWrong();
+      await recordRoundWrong(currentItem, 'reveal_answer');
       await commitChoiceAnswer(currentWord.id, false);
-      await recordRoundWrong(currentItem);
       return;
     }
+    telemetryRef.current.recordManualNext('after_choice');
     advanceNext();
   };
+
+  const handleAiRecommendNextFromReport = useCallback(async () => {
+    const rec = reportState?.record ?? null;
+    const deck = await buildRecommendedQuizDeck({
+      purpose: 'next_after_report',
+      bookId: settings.activeBookId,
+      targetCount: Math.max(20, Math.min(50, rec?.metrics.totalWords || 30)),
+      latestRecord: rec,
+    });
+    if (deck.wordIds.length === 0) {
+      goExit();
+      return;
+    }
+    router.replace({
+      pathname: '/study/quiz',
+      params: {
+        tab: 'choice',
+        source: 'custom',
+        originKind: 'ai_recommend',
+        sourceLabel: 'AI 推荐下一测',
+        wordIds: deck.wordIds.join(','),
+        includeMastered: '1',
+      },
+    });
+  }, [goExit, reportState?.record, router, settings.activeBookId]);
+
+  if (reportState) {
+    return (
+      <QuizAnalysisReportView
+        record={reportState.record}
+        presentation="post_round"
+        lastRoundWrongCount={reportState.pendingWrongItems.length}
+        onRetryWrong={
+          reportState.pendingWrongItems.length > 0
+            ? () => startRetryWrongRound(reportState.pendingWrongItems)
+            : undefined
+        }
+        onAiRecommendNext={handleAiRecommendNextFromReport}
+        onExit={goExit}
+      />
+    );
+  }
 
   const phonetic =
     accent === 'uk'
@@ -449,10 +646,10 @@ export function ChoiceQuizScreen() {
               numberOfLines={1}
             >
               {choiceVerdict === 'correct'
-                ? '回答正确！'
+                ? '答对了 · 精准掌握'
                 : choiceVerdict === 'revealed'
-                  ? '已揭晓答案（已计入本轮错词，点选项可听音查词）'
-                  : '回答错误（已计入本轮错词，点其他选项可查看词义）'}
+                  ? '已显示答案 · 点选项可听音对比'
+                  : '再记一遍 · 点其他选项可对比词义'}
             </Text>
           </View>
         </View>
@@ -479,7 +676,10 @@ export function ChoiceQuizScreen() {
           {/* 题干区 */}
           <Pressable
             style={styles.stemBox}
-            onPress={() => void audioService.speakWord(currentWord.spelling, accent)}
+            onPress={() => {
+              telemetryRef.current.recordAudioPlay(answered ? 'after_answer' : 'before_submit');
+              void audioService.speakWord(currentWord.spelling, accent);
+            }}
           >
             {kind === 'en_to_zh' ? (
               <>
@@ -554,6 +754,7 @@ export function ChoiceQuizScreen() {
                   onLongPress={() => {
                     clearAdvanceTimer();
                     const targetObj = optWord ?? currentWord;
+                    telemetryRef.current.recordOpenDictionary(targetObj.spelling);
                     openWordSheet({
                       word: targetObj.spelling,
                       wordObj: targetObj,
@@ -608,17 +809,44 @@ export function ChoiceQuizScreen() {
         </View>
       )}
 
-      {/* 底栏：左 (不熟度 -) | 右 [看答案 / 下一题 ›] */}
+      {/* 底栏：左下 [‹ 上一题] + (不熟度 -) | 右 [看答案 / 下一题 ›] */}
       <View style={styles.bottomBar}>
-        <View style={[styles.unfamiliarPill, { backgroundColor: theme.card, borderColor: theme.cardBorder }]}>
-          <View style={[styles.unfamiliarCircle, { backgroundColor: stripColors.bg }]}>
-            <Text style={{ color: stripColors.text, fontSize: 12, fontWeight: '700' }}>
-              {unfamiliarCount}
-            </Text>
+        <View style={styles.bottomLeftGroup}>
+          {index > 0 ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="返回上一题"
+              hitSlop={6}
+              onPress={handleGoPrevious}
+              style={({ pressed }) => [
+                styles.prevWordPill,
+                {
+                  backgroundColor: theme.card,
+                  borderColor: theme.cardBorder,
+                  opacity: pressed ? 0.72 : 1,
+                },
+              ]}
+            >
+              <LineIcon name="chevron-left" size={14} color={theme.accent} />
+              <Text
+                numberOfLines={1}
+                style={{ color: theme.accent, fontSize: 13, fontWeight: '700' }}
+              >
+                上一题
+              </Text>
+            </Pressable>
+          ) : null}
+
+          <View style={[styles.unfamiliarPill, { backgroundColor: theme.card, borderColor: theme.cardBorder }]}>
+            <View style={[styles.unfamiliarCircle, { backgroundColor: stripColors.bg }]}>
+              <Text style={{ color: stripColors.text, fontSize: 12, fontWeight: '700' }}>
+                {unfamiliarCount}
+              </Text>
+            </View>
+            <Pressable style={styles.minusBtn} hitSlop={8} onPress={handleDecrementUnfamiliar}>
+              <LineIcon name="minus" size={16} color={theme.textPrimary} />
+            </Pressable>
           </View>
-          <Pressable style={styles.minusBtn} hitSlop={8} onPress={handleDecrementUnfamiliar}>
-            <LineIcon name="minus" size={16} color={theme.textPrimary} />
-          </Pressable>
         </View>
 
         <Pressable
@@ -772,11 +1000,17 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    paddingHorizontal: spacing.xl,
+    paddingHorizontal: spacing.lg,
     paddingBottom: 22,
     paddingTop: 10,
   },
+  bottomLeftGroup: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
   unfamiliarPill: {
+    height: 38,
     flexDirection: 'row',
     alignItems: 'center',
     borderRadius: radius.pill,
@@ -806,6 +1040,16 @@ const styles = StyleSheet.create({
     paddingHorizontal: 8,
     paddingVertical: 2.5,
     borderRadius: radius.pill,
+  },
+  prevWordPill: {
+    height: 38,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 2,
+    paddingHorizontal: 12,
+    borderRadius: radius.pill,
+    borderWidth: StyleSheet.hairlineWidth,
   },
   optionHeaderRow: {
     flexDirection: 'row',

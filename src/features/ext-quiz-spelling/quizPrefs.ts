@@ -12,6 +12,7 @@
 
 import { create } from 'zustand';
 
+import { audioService, type KeyTapStyle } from '@core/audio/AudioService';
 import { PluginKVStore } from '@core/database/PluginKVStore';
 
 import { QUIZ_SPELLING_PLUGIN_ID } from './types';
@@ -22,8 +23,12 @@ const PREFS_KV_KEY = 'quiz_spelling_prefs';
 export interface QuizSpellingPrefs {
   /** 炭炭式音节拆分提示档位 */
   syllableHintMode: SyllableHintMode;
-  /** 每敲一个字母播放 A-Z 按键音 */
+  /** 每敲一个字母播放机械「哒哒哒」按键音 */
   keyTapSound: boolean;
+  /** 机械按键音色风格（润轴麻将音 / 醇厚静音闷轴 / 清脆轻敲） */
+  keyTapStyle: KeyTapStyle;
+  /** 按键与测验判分时启用清脆震动反馈 */
+  hapticFeedback: boolean;
   /** 系统键盘 / 手写笔 与 内置字母键盘 的切换 */
   inputMode: SpellingInputMode;
   /** 进入一个新词时自动朗读发音 */
@@ -41,6 +46,8 @@ export interface QuizSpellingPrefs {
 const DEFAULT_PREFS: QuizSpellingPrefs = {
   syllableHintMode: 'first_letter',
   keyTapSound: true,
+  keyTapStyle: 'mahjong',
+  hapticFeedback: true,
   inputMode: 'system',
   autoSpeakWord: true,
   autoCheckOnFullLength: true,
@@ -48,6 +55,10 @@ const DEFAULT_PREFS: QuizSpellingPrefs = {
   autoAdvanceChoice: true,
   shuffleItems: true,
 };
+
+function isKeyTapStyle(value: unknown): value is KeyTapStyle {
+  return value === 'mahjong' || value === 'creamy' || value === 'crisp_ios';
+}
 
 function isSyllableHintMode(value: unknown): value is SyllableHintMode {
   return value === 'off' || value === 'first_letter' || value === 'first_syllable';
@@ -75,6 +86,8 @@ export function sanitizePrefs(raw: Partial<QuizSpellingPrefs> | null | undefined
       ? raw.syllableHintMode
       : DEFAULT_PREFS.syllableHintMode,
     keyTapSound: toBoolean(raw.keyTapSound, DEFAULT_PREFS.keyTapSound),
+    keyTapStyle: isKeyTapStyle(raw.keyTapStyle) ? raw.keyTapStyle : DEFAULT_PREFS.keyTapStyle,
+    hapticFeedback: toBoolean(raw.hapticFeedback, DEFAULT_PREFS.hapticFeedback),
     inputMode: isInputMode(raw.inputMode) ? raw.inputMode : DEFAULT_PREFS.inputMode,
     autoSpeakWord: toBoolean(raw.autoSpeakWord, DEFAULT_PREFS.autoSpeakWord),
     autoCheckOnFullLength: toBoolean(raw.autoCheckOnFullLength, DEFAULT_PREFS.autoCheckOnFullLength),
@@ -91,6 +104,8 @@ export interface QuizPrefsState extends QuizSpellingPrefs {
   hydrate: () => Promise<void>;
   setSyllableHintMode: (mode: SyllableHintMode) => void;
   setKeyTapSound: (enabled: boolean) => void;
+  setKeyTapStyle: (style: KeyTapStyle) => void;
+  setHapticFeedback: (enabled: boolean) => void;
   setInputMode: (mode: SpellingInputMode) => void;
   setAutoSpeakWord: (enabled: boolean) => void;
   setAutoCheckOnFullLength: (enabled: boolean) => void;
@@ -103,6 +118,8 @@ function pickPrefs(state: QuizPrefsState): QuizSpellingPrefs {
   return {
     syllableHintMode: state.syllableHintMode,
     keyTapSound: state.keyTapSound,
+    keyTapStyle: state.keyTapStyle,
+    hapticFeedback: state.hapticFeedback,
     inputMode: state.inputMode,
     autoSpeakWord: state.autoSpeakWord,
     autoCheckOnFullLength: state.autoCheckOnFullLength,
@@ -131,7 +148,9 @@ export const useQuizPrefsStore = create<QuizPrefsState>()((set, get) => ({
         QUIZ_SPELLING_PLUGIN_ID,
         PREFS_KV_KEY
       );
-      set({ ...sanitizePrefs(stored), hydrated: true });
+      const next = sanitizePrefs(stored);
+      audioService.setKeyTapStyle(next.keyTapStyle);
+      set({ ...next, hydrated: true });
     } catch (error: unknown) {
       console.warn('[ext-quiz-spelling] 偏好读取失败，使用默认值：', error);
       set({ hydrated: true });
@@ -145,6 +164,17 @@ export const useQuizPrefsStore = create<QuizPrefsState>()((set, get) => ({
 
   setKeyTapSound: (enabled) => {
     set({ keyTapSound: enabled });
+    persist(get());
+  },
+
+  setKeyTapStyle: (style) => {
+    audioService.setKeyTapStyle(style);
+    set({ keyTapStyle: style });
+    persist(get());
+  },
+
+  setHapticFeedback: (enabled) => {
+    set({ hapticFeedback: enabled });
     persist(get());
   },
 

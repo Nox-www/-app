@@ -61,6 +61,7 @@ const NOTEBOOK_UNIT_ID = '__notebook__';
 const MASTERED_UNIT_ID = '__mastered__';
 const STARRED_UNIT_ID = '__starred__';
 const BOOK_LEARNED_UNIT_ID = '__book_learned__';
+const UNFAMILIAR_RANK_UNIT_ID = '__unfamiliar_rank__';
 const CUSTOM_WORDS_UNIT_ID = '__custom_words__';
 
 function formatShortListLabel(list: StudyList, idx: number): string {
@@ -88,8 +89,14 @@ export default function StudySessionScreen() {
     source?: string;
     wordIds?: string;
     includeMastered?: string;
+    limit?: string;
   }>();
   const includeMastered = params.includeMastered === '1';
+  const parsedLimit = useMemo(() => {
+    if (typeof params.limit !== 'string' || !params.limit.trim()) return null;
+    const n = Number.parseInt(params.limit, 10);
+    return Number.isFinite(n) && n > 0 ? n : null;
+  }, [params.limit]);
   const settings = useAppStore((state) => state.settings);
   const planRevision = useAppStore((state) => state.planRevision);
   const hydratePrefs = useStudyPrefsStore((state) => state.hydrate);
@@ -109,17 +116,19 @@ export default function StudySessionScreen() {
   const initialUnitId =
     customWordIds.length > 0
       ? CUSTOM_WORDS_UNIT_ID
-      : params.source === 'notebook'
-        ? NOTEBOOK_UNIT_ID
-        : params.source === 'mastered'
-          ? MASTERED_UNIT_ID
-          : params.source === 'starred'
-            ? STARRED_UNIT_ID
-            : params.source === 'learned'
-              ? BOOK_LEARNED_UNIT_ID
-              : typeof params.listId === 'string' && params.listId.trim().length > 0
-                ? params.listId.trim()
-                : '';
+      : params.source === 'unfamiliar_rank'
+        ? UNFAMILIAR_RANK_UNIT_ID
+        : params.source === 'notebook'
+          ? NOTEBOOK_UNIT_ID
+          : params.source === 'mastered'
+            ? MASTERED_UNIT_ID
+            : params.source === 'starred'
+              ? STARRED_UNIT_ID
+              : params.source === 'learned'
+                ? BOOK_LEARNED_UNIT_ID
+                : typeof params.listId === 'string' && params.listId.trim().length > 0
+                  ? params.listId.trim()
+                  : '';
 
   const [bookLists, setBookLists] = useState<StudyList[]>([]);
   const [learnedListIds, setLearnedListIds] = useState<Set<string>>(() => new Set());
@@ -198,6 +207,7 @@ export default function StudySessionScreen() {
           prev === MASTERED_UNIT_ID ||
           prev === STARRED_UNIT_ID ||
           prev === BOOK_LEARNED_UNIT_ID ||
+          prev === UNFAMILIAR_RANK_UNIT_ID ||
           prev === CUSTOM_WORDS_UNIT_ID
         ) {
           return prev;
@@ -226,6 +236,20 @@ export default function StudySessionScreen() {
         source = 'extra_word';
         if (customWordIds.length > 0) {
           words = await getWordsByIds(customWordIds);
+        }
+      } else if (unitId === UNFAMILIAR_RANK_UNIT_ID) {
+        source = 'review_word';
+        const allProg = await listAllWordProgress();
+        const rankedIds = allProg
+          .filter((p) => p.colorTag !== 'mastered_green' && (p.unfamiliarCount ?? 0) > 0)
+          .slice()
+          .sort((a, b) => (b.unfamiliarCount ?? 0) - (a.unfamiliarCount ?? 0))
+          .map((p) => p.wordId);
+        const slicedIds = parsedLimit ? rankedIds.slice(0, parsedLimit) : rankedIds;
+        if (slicedIds.length > 0) {
+          const loaded = await getWordsByIds(slicedIds);
+          const byId = new Map(loaded.map((w) => [w.id, w]));
+          words = slicedIds.map((id) => byId.get(id)).filter((w): w is Word => w !== undefined);
         }
       } else if (unitId === STARRED_UNIT_ID) {
         source = 'review_word';
@@ -328,7 +352,9 @@ export default function StudySessionScreen() {
         }
       }
 
-      const items: SessionWordItem[] = fisherYatesShuffle(words).map((word) => ({
+      const orderedWords =
+        unitId === UNFAMILIAR_RANK_UNIT_ID ? words : fisherYatesShuffle(words);
+      const items: SessionWordItem[] = orderedWords.map((word) => ({
         key: `${source}_${word.id}`,
         word,
         source,
@@ -340,7 +366,7 @@ export default function StudySessionScreen() {
     } finally {
       setLoading(false);
     }
-  }, [customWordIds, includeMastered]);
+  }, [customWordIds, includeMastered, parsedLimit]);
 
   useEffect(() => {
     const isSpecialUnit =
@@ -349,6 +375,7 @@ export default function StudySessionScreen() {
       selectedUnitId === MASTERED_UNIT_ID ||
       selectedUnitId === STARRED_UNIT_ID ||
       selectedUnitId === BOOK_LEARNED_UNIT_ID ||
+      selectedUnitId === UNFAMILIAR_RANK_UNIT_ID ||
       selectedUnitId === CUSTOM_WORDS_UNIT_ID;
     if (selectedUnitId && (bookLists.length > 0 || isSpecialUnit)) {
       void loadSelectedDeck(selectedUnitId, bookLists);
@@ -362,6 +389,7 @@ export default function StudySessionScreen() {
 
   const selectedUnitLabel = useMemo(() => {
     if (selectedUnitId === CUSTOM_WORDS_UNIT_ID) return params.unitLabel || '加餐';
+    if (selectedUnitId === UNFAMILIAR_RANK_UNIT_ID) return '不熟度排行';
     if (selectedUnitId === BOOK_LEARNED_UNIT_ID) return '本书已学';
     if (selectedUnitId === NOTEBOOK_UNIT_ID) return '已学单词';
     if (selectedUnitId === MASTERED_UNIT_ID) return '熟知词';
@@ -472,8 +500,9 @@ export default function StudySessionScreen() {
               ? 'fuzzy'
               : 'unfamiliar';
       const patch = ebbinghausScheduler.calculateNextReview(curr, resultKind, todayDateKey());
+      const { unfamiliarCount: _skipUnfam, unfamiliarUpdatedAt: _skipUnfamTs, ...currRest } = curr;
       await upsertWordProgress({
-        ...curr,
+        ...(patch.colorTag === 'mastered_green' ? curr : currRest),
         ...patch,
         lastStudiedAt: Date.now(),
         lastPracticeMode: 'zh_to_en_flashcard',

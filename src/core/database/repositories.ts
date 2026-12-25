@@ -2280,38 +2280,68 @@ export async function listAllWordProgress(): Promise<WordStudyProgress[]> {
 }
 
 /**
- * 跨词书调整单词「不熟悉度」（+1 / -1），自动落库并写入 sync_oplog。
+ * 跨词书原子调整单词「不熟悉度」（+1 / -1），单事务内读-改-写并同步记入 sync_oplog，
+ * 杜绝并发写覆盖与任意人为封顶（支持 20+ 级无限累计）。
  */
 export async function adjustWordUnfamiliarCount(
   wordId: string,
   delta: number
 ): Promise<WordStudyProgress> {
-  const existing = await getWordProgress(wordId);
-  const now = nowMs();
-  const current = existing ?? createDefaultProgress(wordId, await getDeviceId(), now);
-  const prevCount = typeof current.unfamiliarCount === 'number' ? current.unfamiliarCount : 0;
-  const nextCount = Math.max(0, prevCount + delta);
-  const prevUnfamTs =
-    typeof current.unfamiliarUpdatedAt === 'number' && Number.isFinite(current.unfamiliarUpdatedAt)
-      ? current.unfamiliarUpdatedAt
-      : 0;
-  const nextUnfamTs =
-    nextCount !== prevCount
-      ? Math.max(now, prevUnfamTs + 1, current.updatedAt + 1)
+  const deviceId = await getDeviceId();
+  return withExclusiveTransaction<WordStudyProgress>(async (txn) => {
+    const existingRow = await txn.getFirstAsync<WordProgressRow>(
+      'SELECT * FROM word_progress WHERE word_id = ?;',
+      [wordId]
+    );
+    const now = nowMs();
+    const current =
+      existingRow !== null
+        ? wordProgressRowToProgress(existingRow)
+        : createDefaultProgress(wordId, deviceId, now);
+    const prevCount =
+      typeof current.unfamiliarCount === 'number'
+        ? Math.max(0, Math.floor(current.unfamiliarCount))
+        : 0;
+    const nextCount = Math.max(0, prevCount + delta);
+    const prevUnfamTs =
+      typeof current.unfamiliarUpdatedAt === 'number' && Number.isFinite(current.unfamiliarUpdatedAt)
+        ? Math.max(0, Math.floor(current.unfamiliarUpdatedAt))
+        : 0;
+    const prevUpdatedAt =
+      typeof current.updatedAt === 'number' && Number.isFinite(current.updatedAt)
+        ? Math.max(0, Math.floor(current.updatedAt))
+        : 0;
+    const stamp = Math.max(now, prevUpdatedAt + 1);
+    const unfamiliarChanged =
+      nextCount !== prevCount || (current.colorTag === 'mastered_green' && nextCount > 0);
+    const nextUnfamTs = unfamiliarChanged
+      ? Math.max(stamp, prevUnfamTs + 1)
       : prevUnfamTs;
-  const nextColor: MasteryColorTag =
-    delta > 0 && (current.colorTag === 'unlearned' || current.colorTag === 'mastered_green')
-      ? 'unfamiliar_red'
-      : current.colorTag;
-  const updated: WordStudyProgress = {
-    ...current,
-    unfamiliarCount: nextCount,
-    unfamiliarUpdatedAt: nextUnfamTs,
-    colorTag: nextColor,
-    wrongCount: delta > 0 ? current.wrongCount + 1 : current.wrongCount,
-    lastStudiedAt: now,
-  };
-  return upsertWordProgress(updated);
+    const nextColor: MasteryColorTag =
+      delta > 0 && (current.colorTag === 'unlearned' || current.colorTag === 'mastered_green')
+        ? 'unfamiliar_red'
+        : current.colorTag;
+    const record: WordStudyProgress = {
+      ...current,
+      unfamiliarCount: nextCount,
+      unfamiliarUpdatedAt: nextUnfamTs,
+      colorTag: nextColor,
+      wrongCount: delta > 0 ? current.wrongCount + 1 : current.wrongCount,
+      lastStudiedAt: now,
+      deviceId,
+      updatedAt: unfamiliarChanged ? Math.max(stamp, nextUnfamTs) : stamp,
+    };
+    await writeProgressRow(txn, record);
+    await appendSyncOp(txn, {
+      tableName: 'word_progress',
+      recordId: record.wordId,
+      payload: record,
+      isDeleted: false,
+      deviceId,
+      updatedAt: record.updatedAt,
+    });
+    return record;
+  });
 }
 
 // ==========================================================

@@ -46,6 +46,10 @@ import { useAppStore, useAppTheme } from '@core/state/appStore';
 import { hslToHex, radius } from '@core/theme/theme';
 import { Card, hapticSelection } from '@core/ui';
 import { useAppUpdateStore } from '@core/update/UpdateService';
+import {
+  listQuizHistoryRecords,
+  subscribeQuizHistory,
+} from '@features/ext-quiz-center';
 import { useSyncSettingsStore } from '@features/ext-sync-settings/syncStore';
 
 function formatRelativeSync(ts: number): string {
@@ -237,6 +241,8 @@ export default function ParroProfileScreen() {
   const [notebookCount, setNotebookCount] = useState(0);
   const [checkedInDaysCount, setCheckedInDaysCount] = useState(0);
   const [consecutiveStreakDays, setConsecutiveStreakDays] = useState(0);
+  const [quizHistoryCount, setQuizHistoryCount] = useState(0);
+  const [latestQuizErrPct, setLatestQuizErrPct] = useState<number | null>(null);
   const [bookMasteryDist, setBookMasteryDist] = useState({
     mastered: 0,
     known: 0,
@@ -248,9 +254,16 @@ export default function ParroProfileScreen() {
 
   useEffect(() => {
     void syncHydrate();
-    return eventBus.on('sync:completed', () => {
+    const unsubSync = eventBus.on('sync:completed', () => {
       setSyncRefreshTick((t) => t + 1);
     });
+    const unsubQuiz = subscribeQuizHistory(() => {
+      setSyncRefreshTick((t) => t + 1);
+    });
+    return () => {
+      unsubSync();
+      unsubQuiz();
+    };
   }, [syncHydrate]);
 
   useFocusEffect(
@@ -258,11 +271,12 @@ export default function ParroProfileScreen() {
       let alive = true;
       void (async () => {
         try {
-          const [allProgress, allBooks, reviewOffsets, starredMap] = await Promise.all([
+          const [allProgress, allBooks, reviewOffsets, starredMap, quizRecords] = await Promise.all([
             listAllWordProgress(),
             listWordBooks(),
             loadActiveReviewOffsets(),
             loadStarredWordMap(true),
+            listQuizHistoryRecords('desc', true).catch(() => []),
           ]);
 
           const activeBook =
@@ -369,6 +383,10 @@ export default function ParroProfileScreen() {
           setNotebookCount(nb);
           setCheckedInDaysCount(fullDayCheckInDates.length);
           setConsecutiveStreakDays(streak);
+          setQuizHistoryCount(quizRecords.length);
+          setLatestQuizErrPct(
+            quizRecords.length > 0 ? quizRecords[0].metrics.weightedErrorPct : null
+          );
           setBookMasteryDist({
             mastered: bMastered,
             known: bKnown,
@@ -579,7 +597,7 @@ export default function ParroProfileScreen() {
           </View>
         </Card>
 
-        {/* 2 个马卡龙入口格：[词书计划] / [词本] */}
+        {/* 2×2 四个等大功能卡片：[词书计划] [词本] / [测验] [设置] */}
         <View style={styles.twoGrid}>
           <Pressable
             style={({ pressed }) => [
@@ -599,7 +617,7 @@ export default function ParroProfileScreen() {
               <LineIcon name="book-open" size={20} color={theme.onMint} />
             </View>
             <Text style={[styles.entryTitle, { color: theme.textPrimary }]}>词书计划</Text>
-            <Text style={[styles.entrySub, { color: theme.textSecondary }]}>
+            <Text style={[styles.entrySub, { color: theme.textSecondary }]} numberOfLines={1}>
               切换词书 · 复习日程
             </Text>
           </Pressable>
@@ -622,56 +640,79 @@ export default function ParroProfileScreen() {
               <LineIcon name="bookmark" size={20} color={theme.semantic.lemon.fg} />
             </View>
             <Text style={[styles.entryTitle, { color: theme.textPrimary }]}>词本</Text>
-            <Text style={[styles.entrySub, { color: theme.textSecondary }]}>
+            <Text style={[styles.entrySub, { color: theme.textSecondary }]} numberOfLines={1}>
               {notebookCount} 已学 · {tomorrowExtraCount} 加餐
             </Text>
           </Pressable>
         </View>
 
-        {/* 单行「设置 ›」 */}
-        <Pressable
-          style={({ pressed }) => [
-            styles.settingsRow,
-            {
-              backgroundColor: theme.card,
-              borderColor: theme.cardBorder,
-              transform: [{ scale: pressed ? 0.985 : 1 }],
-            },
-          ]}
-          onPress={() => {
-            hapticSelection();
-            router.push('/settings');
-          }}
-        >
-          <View style={styles.settingsLeft}>
-            <View style={[styles.settingsIconBox, { backgroundColor: theme.sunken }]}>
-              <LineIcon name="sliders" size={18} color={theme.accent} />
+        <View style={styles.twoGrid}>
+          <Pressable
+            accessibilityLabel="测验"
+            style={({ pressed }) => [
+              styles.entryCard,
+              {
+                backgroundColor: theme.card,
+                borderColor: theme.cardBorder,
+                transform: [{ scale: pressed ? 0.97 : 1 }],
+              },
+            ]}
+            onPress={() => {
+              hapticSelection();
+              router.push('/quiz-center');
+            }}
+          >
+            <View style={[styles.entryIcon, { backgroundColor: theme.semantic.pink.bg }]}>
+              <LineIcon name="edit-3" size={20} color={theme.semantic.pink.fg} />
             </View>
-            <View>
-              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-                <Text style={[styles.settingsTitle, { color: theme.textPrimary }]}>设置</Text>
-                {hasAppUpdate ? (
-                  <View
-                    style={{
-                      paddingHorizontal: 6,
-                      paddingVertical: 1.5,
-                      borderRadius: 999,
-                      backgroundColor: theme.semantic.pink.bg,
-                    }}
-                  >
-                    <Text style={{ color: theme.semantic.pink.fg, fontSize: 10, fontWeight: '700' }}>
-                      新版 {latestTag ?? ''}
-                    </Text>
-                  </View>
-                ) : null}
+            <Text style={[styles.entryTitle, { color: theme.textPrimary }]}>测验</Text>
+            <Text style={[styles.entrySub, { color: theme.textSecondary }]} numberOfLines={1}>
+              {quizHistoryCount > 0
+                ? `${quizHistoryCount} 次记录${latestQuizErrPct !== null ? ` · 近错 ${latestQuizErrPct}%` : ''}`
+                : '专练 · 历史 · 诊断考'}
+            </Text>
+          </Pressable>
+
+          <Pressable
+            accessibilityLabel="设置"
+            style={({ pressed }) => [
+              styles.entryCard,
+              {
+                backgroundColor: theme.card,
+                borderColor: theme.cardBorder,
+                transform: [{ scale: pressed ? 0.97 : 1 }],
+              },
+            ]}
+            onPress={() => {
+              hapticSelection();
+              router.push('/settings');
+            }}
+          >
+            <View style={styles.entryTopRow}>
+              <View style={[styles.entryIcon, { backgroundColor: theme.sunken }]}>
+                <LineIcon name="sliders" size={20} color={theme.accent} />
               </View>
-              <Text style={{ color: theme.textSecondary, fontSize: 12, marginTop: 2 }}>
-                外观主题色 · 发音 · 大目标 · AI 与备份
-              </Text>
+              {hasAppUpdate ? (
+                <View
+                  style={{
+                    paddingHorizontal: 6,
+                    paddingVertical: 2,
+                    borderRadius: 999,
+                    backgroundColor: theme.semantic.pink.bg,
+                  }}
+                >
+                  <Text style={{ color: theme.semantic.pink.fg, fontSize: 10, fontWeight: '700' }}>
+                    新版 {latestTag ?? ''}
+                  </Text>
+                </View>
+              ) : null}
             </View>
-          </View>
-          <LineIcon name="chevron-right" size={18} color={theme.textTertiary} />
-        </Pressable>
+            <Text style={[styles.entryTitle, { color: theme.textPrimary }]}>设置</Text>
+            <Text style={[styles.entrySub, { color: theme.textSecondary }]} numberOfLines={1}>
+              主题 · 发音 · AI 与备份
+            </Text>
+          </Pressable>
+        </View>
 
         {/* 底部轻量同步状态行 */}
         <Pressable
@@ -809,6 +850,12 @@ const styles = StyleSheet.create({
     borderRadius: radius.lg,
     borderWidth: StyleSheet.hairlineWidth,
     padding: 16,
+    gap: 6,
+  },
+  entryTopRow: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    justifyContent: 'space-between',
     gap: 6,
   },
   entryIcon: {

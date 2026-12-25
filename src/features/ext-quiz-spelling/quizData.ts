@@ -35,8 +35,6 @@ const MAX_POOL_SIZE = 1200;
 const FALLBACK_POOL_SIZE = 600;
 /** 池子小于这个数就继续放宽来源，否则四选一凑不出干扰项 */
 const MIN_POOL_SIZE = 24;
-/** 指定 List 时单轮最大题量 */
-const MAX_LIST_ITEMS = 200;
 /** 今日任务模式默认题量 */
 const DEFAULT_TODAY_ITEMS = 50;
 /** 全库随机兜底时的题量 */
@@ -174,14 +172,16 @@ function toItem(word: Word): QuizWordItem {
 function applyLimit(
   words: readonly Word[],
   requestedLimit: number | null,
-  defaultLimit: number,
+  defaultLimit: number | null,
   shuffle: boolean
 ): Word[] {
   const prepared = shuffle ? shuffleCopy(words) : words.slice();
   const limit =
     requestedLimit !== null && requestedLimit > 0
       ? Math.min(requestedLimit, prepared.length)
-      : Math.min(defaultLimit, prepared.length);
+      : defaultLimit !== null && defaultLimit > 0
+        ? Math.min(defaultLimit, prepared.length)
+        : prepared.length;
   return prepared.slice(0, limit);
 }
 
@@ -251,7 +251,7 @@ async function loadFromList(
     ? allWords
     : await filterUnmasteredWithFallback(allWords);
   const bookPool = await loadBookPool(list.bookId);
-  const targets = applyLimit(activeWords, request.limit, MAX_LIST_ITEMS, options.shuffle);
+  const targets = applyLimit(activeWords, request.limit, null, options.shuffle);
 
   return {
     title: list.title,
@@ -355,7 +355,7 @@ async function loadFromToday(
 }
 
 async function loadFromCollection(
-  kind: 'notebook' | 'mastered' | 'starred' | 'learned',
+  kind: 'notebook' | 'mastered' | 'starred' | 'learned' | 'unfamiliar_rank',
   request: QuizRequest,
   options: QuizLoadOptions
 ): Promise<QuizLoadResult> {
@@ -365,7 +365,17 @@ async function loadFromCollection(
   ]);
   let ids: string[] = [];
 
-  if (kind === 'starred') {
+  if (kind === 'unfamiliar_rank') {
+    ids = allProg
+      .filter((p) => p.colorTag !== 'mastered_green' && (p.unfamiliarCount ?? 0) > 0)
+      .slice()
+      .sort((a, b) => {
+        const diff = (b.unfamiliarCount ?? 0) - (a.unfamiliarCount ?? 0);
+        if (diff !== 0) return diff;
+        return (b.unfamiliarUpdatedAt ?? b.updatedAt) - (a.unfamiliarUpdatedAt ?? a.updatedAt);
+      })
+      .map((p) => p.wordId);
+  } else if (kind === 'starred') {
     ids = starredIds;
   } else if (kind === 'learned' && options.bookId) {
     const bookLists = await listStudyListsByBook(options.bookId);
@@ -404,8 +414,15 @@ async function loadFromCollection(
     ids = Array.from(idSet);
   }
 
-  const words = ids.length > 0 ? await getWordsByIds(ids) : [];
-  const targets = applyLimit(words, request.limit, MAX_LIST_ITEMS, true);
+  const rawWords = ids.length > 0 ? await getWordsByIds(ids) : [];
+  const words = kind === 'unfamiliar_rank' ? orderWordsByIds(ids, rawWords) : rawWords;
+  const shouldShuffle = kind === 'unfamiliar_rank' ? options.shuffle : true;
+  // 按不熟度排行且选了 Top N 时，先取前 N 个最不熟的词再按需打乱
+  const preSliced =
+    kind === 'unfamiliar_rank' && request.limit !== null && request.limit > 0
+      ? words.slice(0, Math.min(request.limit, words.length))
+      : words;
+  const targets = applyLimit(preSliced, request.limit, null, shouldShuffle);
 
   let pool: Word[] = [];
   if (options.bookId) {
@@ -424,7 +441,9 @@ async function loadFromCollection(
         ? '星标单词'
         : kind === 'learned'
           ? '本书已学'
-          : '已学单词';
+          : kind === 'unfamiliar_rank'
+            ? '按不熟度排行'
+            : '已学单词';
   return {
     title: label,
     subtitle: `${label} ${words.length} 词 · 本轮 ${targets.length} 题`,
@@ -439,8 +458,10 @@ async function loadFromCustomWords(
   options: QuizLoadOptions
 ): Promise<QuizLoadResult> {
   const orderedAll = orderWordsByIds(wordIds, await getWordsByIds(wordIds));
-  const activeWords = await filterUnmasteredWithFallback(orderedAll);
-  const targets = applyLimit(activeWords, request.limit, MAX_LIST_ITEMS, options.shuffle);
+  const activeWords = request.includeMastered
+    ? orderedAll
+    : await filterUnmasteredWithFallback(orderedAll);
+  const targets = applyLimit(activeWords, request.limit, null, options.shuffle);
 
   let pool: Word[] = [];
   if (options.bookId) {
@@ -474,7 +495,8 @@ export async function loadQuizData(
     request.source === 'notebook' ||
     request.source === 'mastered' ||
     request.source === 'starred' ||
-    request.source === 'learned'
+    request.source === 'learned' ||
+    request.source === 'unfamiliar_rank'
   ) {
     return loadFromCollection(request.source, request, options);
   }
@@ -518,12 +540,15 @@ export function buildChoiceOptions(
   };
 
   const needCount = OPTION_COUNT - 1;
-  const shuffledPool = shuffleCopy(pool);
+  // 按随机起点遍历候选池（避免在 240+ 题测验里重复完整洗牌 1200 词池造成卡顿）
+  const poolLen = pool.length;
+  const startOffset = poolLen > 0 ? Math.floor(Math.random() * poolLen) : 0;
 
   // 第一轮：同词书 + 同词性
-  if (targetPos.length > 0) {
-    for (const word of shuffledPool) {
+  if (targetPos.length > 0 && poolLen > 0) {
+    for (let step = 0; step < poolLen; step += 1) {
       if (picked.length >= needCount) break;
+      const word = pool[(startOffset + step) % poolLen];
       if (word.id === target.word.id) continue;
       const meaning = findMeaningByPos(word, target.meaning.pos);
       if (meaning === null) continue;
@@ -532,9 +557,10 @@ export function buildChoiceOptions(
   }
 
   // 第二轮：同词书任意词性
-  if (picked.length < needCount) {
-    for (const word of shuffledPool) {
+  if (picked.length < needCount && poolLen > 0) {
+    for (let step = 0; step < poolLen; step += 1) {
       if (picked.length >= needCount) break;
+      const word = pool[(startOffset + step) % poolLen];
       if (word.id === target.word.id) continue;
       const meaning = pickMeaningForQuiz(word);
       if (meaning.zh.trim().length === 0) continue;

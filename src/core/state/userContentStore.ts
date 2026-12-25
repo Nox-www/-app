@@ -14,9 +14,12 @@ import { CORE_PLUGIN_ID } from '../database/schema';
 const CUSTOM_MEANINGS_KEY = 'custom_word_meanings';
 const FAVORITE_SNIPPETS_KEY = 'favorite_snippets';
 
-/** 单次学习会话内同词不熟悉度冷却规则（按用户确认项 A1） */
-export const UNFAMILIAR_SESSION_MAX_INC = 3;
-export const UNFAMILIAR_COOLDOWN_MS = 3000;
+/**
+ * 单次学习会话内同词不熟悉度防误触冷却：
+ * 仅拦截 450ms 内的无意识连点，不再设 3 次封顶（允许自由累加突破 ④、⑤、⑩ 等任意等级）。
+ */
+export const UNFAMILIAR_SESSION_MAX_INC = Number.MAX_SAFE_INTEGER;
+export const UNFAMILIAR_COOLDOWN_MS = 450;
 
 interface SessionWordCooldown {
   sessionIncCount: number;
