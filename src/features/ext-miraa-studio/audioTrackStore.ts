@@ -499,8 +499,45 @@ function estimateMp3DurationMs(buffer: ArrayBuffer | null, spanCount: number): n
 }
 
 /**
- * 纯 JS 解析 16-bit PCM WAV 的真实时长与 10ms RMS 声学发声岛（跨 Web / Android / iOS 零原生依赖！），
- * 专门用于阿里云百炼 Qwen3-TTS-Flash 返回的 WAV 音频，在安卓端也能做到 ±25ms 真实波形对齐。
+ * 校验已有词级时间轴是否与真实音频时长匹配（拦截旧版流式 WAV 误按 MP3 估算导致 3~4x 拖慢，
+ * 或文档累计绝对时间戳混入单句相对播放时间的异常）。
+ */
+export function isTimelineSaneForDuration(
+  timeline: readonly { startMs?: number; endMs?: number }[] | null | undefined,
+  expectedCount: number,
+  actualDurationMs: number
+): boolean {
+  if (!Array.isArray(timeline) || timeline.length === 0 || timeline.length !== expectedCount) {
+    return false;
+  }
+  if (!Number.isFinite(actualDurationMs) || actualDurationMs <= 120) {
+    return false;
+  }
+  const firstStart = timeline[0]?.startMs;
+  const lastEnd = timeline[timeline.length - 1]?.endMs;
+  if (typeof firstStart !== 'number' || typeof lastEnd !== 'number' || lastEnd <= firstStart) {
+    return false;
+  }
+  // 排除跨句累计绝对时间戳（首词起点不应超过真实句长的 45%）
+  if (firstStart < 0 || firstStart > actualDurationMs * 0.45) return false;
+  // 排除时长偏差过大的错位时间轴（允许 ±22% 尾静音容差）
+  if (lastEnd < actualDurationMs * 0.58 || lastEnd > actualDurationMs * 1.22) return false;
+  // 单调递增校验
+  for (let i = 1; i < timeline.length; i += 1) {
+    const prevEnd = timeline[i - 1]?.endMs ?? 0;
+    const currStart = timeline[i]?.startMs ?? 0;
+    const currEnd = timeline[i]?.endMs ?? 0;
+    if (currEnd < currStart || currStart + 40 < (timeline[i - 1]?.startMs ?? 0)) {
+      return false;
+    }
+    if (prevEnd > actualDurationMs * 1.25) return false;
+  }
+  return true;
+}
+
+/**
+ * 纯 JS 解析 PCM/Float WAV 的真实时长与 10ms RMS 声学发声岛（跨 Web / Android / iOS 零原生依赖！），
+ * 兼容阿里云百炼 Qwen3-TTS-Flash 及 Android 离线合成输出的流式 WAV 头（data chunk size 为 0 / 0xFFFFFFFF / 超出文件尾时自动按真实剩余字节截断）。
  */
 export function decodeWavPcmSpeechBounds(
   buffer: ArrayBuffer
@@ -522,24 +559,33 @@ export function decodeWavPcmSpeechBounds(
       String.fromCharCode(view.getUint8(offset + 2)) +
       String.fromCharCode(view.getUint8(offset + 3));
     const size = view.getUint32(offset + 4, true);
-    if (offset + 8 + size > buffer.byteLength) break;
+    const available = buffer.byteLength - (offset + 8);
+    if (id === 'data') {
+      dataOffset = offset + 8;
+      // 流式合成 WAV（如百炼 / Android TTS）常把 data.size 写成 0、0x7FFFFFFF 或 0xFFFFFFFF，绝不能因此放弃解析！
+      dataSize =
+        size === 0 || size >= 0x7ffff000 || size > available
+          ? available
+          : size;
+      break;
+    }
+    if (size > available) break;
     if (id === 'fmt ' && size >= 16) {
       audioFormat = view.getUint16(offset + 8, true);
       numChannels = view.getUint16(offset + 10, true);
       sampleRate = view.getUint32(offset + 12, true);
       bitsPerSample = view.getUint16(offset + 22, true);
-    } else if (id === 'data') {
-      dataOffset = offset + 8;
-      dataSize = size;
-      break;
     }
     offset += 8 + size + (size & 1);
   }
 
-  if (audioFormat !== 1 || bitsPerSample !== 16 || numChannels < 1 || numChannels > 2 || sampleRate <= 0 || dataOffset < 0) {
+  const isPcm16 = audioFormat === 1 && bitsPerSample === 16;
+  const isFloat32 = audioFormat === 3 && bitsPerSample === 32;
+  if ((!isPcm16 && !isFloat32) || numChannels < 1 || numChannels > 2 || sampleRate <= 0 || dataOffset < 0 || dataSize <= 0) {
     return null;
   }
-  const frameBytes = numChannels * 2;
+  const bytesPerSample = bitsPerSample / 8;
+  const frameBytes = numChannels * bytesPerSample;
   const totalFrames = Math.floor(dataSize / frameBytes);
   const durationMs = Math.round((totalFrames / sampleRate) * 1000);
   if (durationMs <= 120) return null;
@@ -553,7 +599,10 @@ export function decodeWavPcmSpeechBounds(
     let sumSq = 0;
     const baseFrame = f * frameSamples;
     for (let s = 0; s < frameSamples; s += 1) {
-      const sample = view.getInt16(dataOffset + (baseFrame + s) * frameBytes, true) / 32768;
+      const bytePos = dataOffset + (baseFrame + s) * frameBytes;
+      const sample = isFloat32
+        ? view.getFloat32(bytePos, true)
+        : view.getInt16(bytePos, true) / 32768;
       sumSq += sample * sample;
     }
     const rms = Math.sqrt(sumSq / frameSamples);
@@ -626,8 +675,14 @@ export async function calibrateWordTimingsForBuffer(
 
   const wavWave = buffer !== null ? decodeWavPcmSpeechBounds(buffer) : null;
   const wave = wavWave ?? (buffer !== null ? await decodeWaveformSpeechBounds(buffer) : null);
+  const isWav = buffer !== null && detectAudioFormat(buffer) === 'wav';
   const durationMs =
-    wave && wave.durationMs > 0 ? wave.durationMs : estimateMp3DurationMs(buffer, spans.length);
+    wave && wave.durationMs > 0
+      ? wave.durationMs
+      : isWav
+        // 若为非常规 WAV 且无法解出 PCM 帧，按词数保底估算而非按 96kbps MP3 字节误算 4 倍时长
+        ? Math.max(800, Math.min(45000, spans.length * 360))
+        : estimateMp3DurationMs(buffer, spans.length);
   const leadMs = Math.min(110, Math.round(durationMs * 0.04));
   const tailMs = Math.min(180, Math.round(durationMs * 0.06));
   const islands =

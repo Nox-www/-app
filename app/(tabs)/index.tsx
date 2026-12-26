@@ -2279,16 +2279,19 @@ export default function MainWordListScreen() {
               },
             ]}
           >
-            <Text style={[styles.roundCountText, { color: theme.textSecondary }]} numberOfLines={1}>
+            <Text style={[styles.roundCountText, { color: theme.textSecondary }]}>
               {activeUnit.shortLabel} ·{' '}
-              <Text
-                style={{
+            </Text>
+            <Text
+              style={[
+                styles.roundCountText,
+                {
                   color: roundRemainingCount < totalCount ? theme.accent : theme.textPrimary,
                   fontWeight: '700',
-                }}
-              >
-                {roundRemainingCount}/{totalCount}
-              </Text>
+                },
+              ]}
+            >
+              {roundRemainingCount}/{totalCount}
             </Text>
           </View>
 
@@ -2946,6 +2949,8 @@ const styles = StyleSheet.create({
     gap: 8,
   },
   roundCountPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
     paddingHorizontal: 10,
     paddingVertical: 3,
     borderRadius: radius.pill,

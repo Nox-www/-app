@@ -8,7 +8,7 @@
  *   - 全程复用全局 useAppTheme() 冰川奶蓝马卡龙动态主题与唯一合法导入预览 Sheet
  */
 
-import React, { useCallback, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -21,6 +21,15 @@ import {
   TextInput,
   View,
 } from 'react-native';
+import Animated, {
+  Easing,
+  cancelAnimation,
+  useAnimatedStyle,
+  useSharedValue,
+  withTiming,
+  type SharedValue,
+} from 'react-native-reanimated';
+import { scheduleOnRN } from 'react-native-worklets';
 import { useFocusEffect, useRouter } from 'expo-router';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
@@ -32,7 +41,10 @@ import {
   CapsuleExpand,
   EmptyState,
   ToastBanner,
+  computeFlipCardTransform,
   hapticSelection,
+  usePortal,
+  type CardRect,
   type CapsuleExpandOption,
 } from '@core/ui';
 
@@ -129,6 +141,114 @@ function coverIconFor(ep: EpisodeSummary): LineIconName {
   return 'file-text';
 }
 
+type CardVisual = { isContinue: boolean; coverBg: string; coverFg: string };
+
+interface EpisodeCardProps {
+  item: EpisodeSummary;
+  visual: CardVisual;
+  theme: AppTheme;
+}
+
+// 素材库和展开层复用同一份封面和标题，长标题的行数和起始位置也保持一致。
+function EpisodeCardBody({ item, visual, theme }: EpisodeCardProps) {
+  const meta = item.durationMs > 0 ? formatMs(item.durationMs) : `${item.cueCount} 句`;
+  if (visual.isContinue) {
+    return (
+      <>
+        <View style={styles.continueLeft}>
+          <Text style={[styles.continueLabel, { color: theme.accent }]}>继续收听</Text>
+          <Text style={[styles.continueTitle, { color: theme.textPrimary }]} numberOfLines={1}>
+            {item.title}
+          </Text>
+          <Text style={{ color: theme.textSecondary, fontSize: 12, marginTop: 4 }}>
+            {item.durationMs > 0 ? meta : `${meta}精听`}
+          </Text>
+        </View>
+        <View style={[styles.continuePlay, { backgroundColor: visual.coverBg }]}>
+          <LineIcon name="play" size={18} color={visual.coverFg} />
+        </View>
+      </>
+    );
+  }
+  return (
+    <>
+      <View style={[styles.coverBlock, { backgroundColor: visual.coverBg }]}>
+        <LineIcon name={coverIconFor(item)} size={22} color={visual.coverFg} />
+        <Text style={[styles.coverMeta, { color: visual.coverFg }]}>{meta}</Text>
+      </View>
+      <Text style={[styles.cardTitle, { color: theme.textPrimary }]} numberOfLines={2}>
+        {item.title}
+      </Text>
+    </>
+  );
+}
+
+interface ZoomProps extends EpisodeCardProps {
+  rect: CardRect;
+  hostWidth: number;
+  hostHeight: number;
+  progress: SharedValue<number>;
+  opacity: SharedValue<number>;
+  onReady: () => void;
+}
+
+/** 在根浮层上展开，底部导航栏的显隐不会改变动画的坐标系。 */
+function EpisodeCardZoom({
+  item, visual, theme, rect, hostWidth, hostHeight, progress, opacity, onReady,
+}: ZoomProps) {
+  const { startTx, startTy, startSx, startSy } = computeFlipCardTransform(
+    rect, { width: hostWidth, height: hostHeight }
+  );
+  const previewScale = Math.min(1.65, hostWidth / rect.width, hostHeight / rect.height);
+  const layer = useAnimatedStyle(() => ({ opacity: opacity.value }));
+  const dim = useAnimatedStyle(() => ({ opacity: progress.value * 0.24 }));
+  const surface = useAnimatedStyle(() => {
+    const remaining = 1 - progress.value;
+    return {
+      borderRadius: radius.lg * remaining,
+      transform: [
+        { translateX: startTx * remaining },
+        { translateY: startTy * remaining },
+        { scaleX: 1 - (1 - startSx) * remaining },
+        { scaleY: 1 - (1 - startSy) * remaining },
+      ],
+    };
+  });
+  // 纸面按宽高分别展开，封面和文字等比放大，避免文字被纵向拉长。
+  const preview = useAnimatedStyle(() => {
+    const remaining = 1 - progress.value;
+    return {
+      transform: [
+        { translateX: startTx * remaining },
+        { translateY: startTy * remaining },
+        { scale: 1 + (previewScale - 1) * progress.value },
+      ],
+    };
+  });
+
+  return (
+    <Animated.View style={[styles.zoomOverlay, layer]} onLayout={onReady}>
+      <Animated.View style={[StyleSheet.absoluteFill, styles.zoomDim, dim]} />
+      <Animated.View style={[StyleSheet.absoluteFill, { backgroundColor: theme.card }, surface]} />
+      <Animated.View
+        renderToHardwareTextureAndroid
+        style={[
+          visual.isContinue ? styles.continueCard : styles.gridCard,
+          { width: rect.width, height: rect.height, borderColor: 'transparent' },
+          preview,
+        ]}
+      >
+        <EpisodeCardBody item={item} visual={visual} theme={theme} />
+      </Animated.View>
+    </Animated.View>
+  );
+}
+
+interface ReaderZoom {
+  close: () => void;
+  reveal: () => void;
+}
+
 export function MiraaStudioScreen() {
   const theme = useAppTheme();
   const router = useRouter();
@@ -147,15 +267,164 @@ export function MiraaStudioScreen() {
   // 选择媒体/文档文件后弹出的「命名并选择导入模式」弹窗草稿
   const [importTitleDraft, setImportTitleDraft] = useState('');
 
-  const { episode, pendingImport } = studio;
+  const portal = usePortal();
+  const zoomKey = React.useId();
+  const cardViewRefs = useRef<Record<string, React.ComponentRef<typeof View> | null>>({});
+  const zoomRef = useRef<ReaderZoom | null>(null);
+  const libraryHeight = useRef<number | undefined>(undefined);
+  const [lockedHeight, setLockedHeight] = useState<number>();
+  const measurementRef = useRef(0);
+  const [readerContentMounted, setReaderContentMounted] = useState(true);
+  const progress = useSharedValue(0);
+  const opacity = useSharedValue(1);
+  const { episode, pendingImport, openEpisode, closeEpisode, showToast } = studio;
 
-  // Android 侧边返回统一兜底：优先关闭打开的弹窗或正在阅读的精听二级页，否则切回首页「背词」而非直接退出应用
+  useEffect(() => () => {
+    measurementRef.current++;
+    zoomRef.current = null;
+    cancelAnimation(progress);
+    cancelAnimation(opacity);
+    portal.unmount(zoomKey);
+  }, [opacity, portal, progress, zoomKey]);
+
+  const handleOpenEpisodeFromCard = useCallback(
+    (item: EpisodeSummary, cardKey: string, visual: CardVisual) => {
+      if (zoomRef.current) return;
+      hapticSelection();
+      const node = cardViewRefs.current[cardKey];
+      const request = ++measurementRef.current;
+      if (!node) {
+        void openEpisode(item.id).catch(() => showToast('打开素材失败，请重试'));
+        return;
+      }
+
+      portal.measureAnchor(node, ({ x, y, width, height, hostWidth, hostHeight }) => {
+        if (request !== measurementRef.current || zoomRef.current) return;
+        if (width <= 0 || height <= 0 || hostWidth <= 0 || hostHeight <= 0) {
+          void openEpisode(item.id).catch(() => showToast('打开素材失败，请重试'));
+          return;
+        }
+
+        let phase: 'measured' | 'opening' | 'expanded' | 'revealing' | 'reading' | 'closing' = 'measured';
+        const isCurrent = () => zoomRef.current === zoom;
+        const mountCover = (onReady: () => void) => {
+          portal.mount(zoomKey, (
+            <EpisodeCardZoom
+              item={item}
+              visual={visual}
+              theme={theme}
+              rect={{ x, y, width, height }}
+              hostWidth={hostWidth}
+              hostHeight={hostHeight}
+              progress={progress}
+              opacity={opacity}
+              onReady={onReady}
+            />
+          ));
+        };
+
+        const finishClose = () => {
+          if (!isCurrent()) return;
+          portal.unmount(zoomKey);
+          zoomRef.current = null;
+          setLockedHeight(undefined);
+          setReaderContentMounted(true);
+        };
+        const collapse = () => {
+          if (!isCurrent()) return;
+          // 先以不透明封面遮住阅读器，再恢复底栏并缩回素材卡片。
+          closeEpisode();
+          progress.value = withTiming(0, {
+            duration: 285,
+            easing: Easing.bezier(0.35, 0, 0.2, 1),
+          }, (finished) => {
+            if (finished) scheduleOnRN(finishClose);
+          });
+        };
+        const finishReveal = () => {
+          if (!isCurrent() || phase !== 'revealing') return;
+          phase = 'reading';
+          portal.unmount(zoomKey);
+        };
+        const zoom: ReaderZoom = {
+          close() {
+            if (!isCurrent() || phase === 'closing') return;
+            const needsCover = phase === 'reading';
+            const revealing = phase === 'revealing';
+            phase = 'closing';
+            let covering = false;
+            const coverReader = () => {
+              if (!isCurrent() || covering) return;
+              covering = true;
+              opacity.value = withTiming(1, { duration: 90 }, (finished) => {
+                if (finished) scheduleOnRN(collapse);
+              });
+            };
+            if (needsCover) mountCover(coverReader);
+            else if (revealing) coverReader();
+            else collapse();
+          },
+          reveal() {
+            if (!isCurrent() || phase !== 'expanded') return;
+            phase = 'revealing';
+            opacity.value = withTiming(0, { duration: 145, easing: Easing.out(Easing.quad) }, (finished) => {
+              if (finished) scheduleOnRN(finishReveal);
+            });
+          },
+        };
+
+        const finishExpand = () => {
+          if (!isCurrent() || phase !== 'opening') return;
+          phase = 'expanded';
+          setReaderContentMounted(true);
+        };
+        zoomRef.current = zoom;
+        // 阅读器隐藏底栏时，保留原列表高度，避免滚到底部的卡片在返回时错位。
+        setLockedHeight(libraryHeight.current);
+        progress.value = 0;
+        opacity.value = 1;
+        setReaderContentMounted(false);
+        mountCover(() => {
+          if (!isCurrent() || phase !== 'measured') return;
+          phase = 'opening';
+          progress.value = withTiming(1, {
+            duration: 365,
+            easing: Easing.bezier(0.28, 0.06, 0.18, 1),
+          }, (finished) => {
+            if (finished) scheduleOnRN(finishExpand);
+          });
+          // 封面首帧已经布局，再读缓存或 SQLite。正文等展开完成才会挂载。
+          requestAnimationFrame(() => {
+            if (!isCurrent() || phase === 'closing') return;
+            void openEpisode(item.id).then((opened) => {
+              if (!isCurrent() || phase === 'closing') return;
+              if (!opened) zoom.close();
+            }).catch(() => {
+              if (!isCurrent() || phase === 'closing') return;
+              showToast('打开素材失败，请重试');
+              zoom.close();
+            });
+          });
+        });
+      }, { includeScrollOffset: true });
+    },
+    [closeEpisode, opacity, openEpisode, portal, progress, showToast, theme, zoomKey]
+  );
+
+  const handleAnimatedCloseEpisode = useCallback(() => {
+    if (zoomRef.current) zoomRef.current.close();
+    else closeEpisode();
+  }, [closeEpisode]);
+
+  const revealReader = useCallback(() => zoomRef.current?.reveal(), []);
+
+  // Android 侧边返回统一兜底：优先关闭打开的弹窗或以缩回动画关闭精听二级页，否则切回首页「背词」而非直接退出应用
   const backStateRef = useRef({
     episode,
     pendingImport,
     pasteVisible,
     manageTarget,
-    closeEpisode: studio.closeEpisode,
+    closeEpisode: handleAnimatedCloseEpisode,
     cancelPendingImport: studio.cancelPendingImport,
   });
   backStateRef.current = {
@@ -163,7 +432,7 @@ export function MiraaStudioScreen() {
     pendingImport,
     pasteVisible,
     manageTarget,
-    closeEpisode: studio.closeEpisode,
+    closeEpisode: handleAnimatedCloseEpisode,
     cancelPendingImport: studio.cancelPendingImport,
   };
 
@@ -183,10 +452,11 @@ export function MiraaStudioScreen() {
           s.cancelPendingImport();
           return true;
         }
-        if (s.episode !== null) {
+        if (zoomRef.current || s.episode !== null) {
           s.closeEpisode();
           return true;
         }
+        measurementRef.current++;
         router.navigate('/(tabs)');
         return true;
       });
@@ -280,32 +550,97 @@ export function MiraaStudioScreen() {
     [theme]
   );
 
-  // ---------- 沉浸式精听播放器 ----------
-  if (episode !== null) {
-    return (
-      <View style={{ flex: 1, backgroundColor: theme.bg }}>
-        <MiraaReaderScreen
-          studio={studio}
-          onAttachText={() => openPaste('attach')}
-        />
-        <PasteSheet
-          visible={pasteVisible}
-          purpose={pastePurpose}
-          title={pasteTitle}
-          body={pasteBody}
-          onTitleChange={setPasteTitle}
-          onBodyChange={setPasteBody}
-          onSubmit={submitPaste}
-          onClose={() => setPasteVisible(false)}
-        />
-        <ImportOverlay message={studio.importing} />
-        <ToastBanner message={studio.toast} />
-      </View>
-    );
-  }
+  // 播放时钟和展开状态更新时，复用素材网格，避免重新渲染所有封面。
+  const libraryCards = useMemo(() => (
+    <>
+      {/* 继续收听卡片 */}
+      {recentEpisode && (
+        <View
+          ref={(node) => {
+            cardViewRefs.current['continue'] = node;
+          }}
+          collapsable={false}
+        >
+          <Pressable
+            style={({ pressed }) => [
+              styles.continueCard,
+              {
+                backgroundColor: theme.card,
+                borderColor: theme.cardBorder,
+                transform: [{ scale: pressed ? 0.98 : 1 }],
+              },
+            ]}
+            onPress={() =>
+              handleOpenEpisodeFromCard(recentEpisode, 'continue', {
+                isContinue: true,
+                coverBg: theme.mint,
+                coverFg: theme.onMint,
+              })
+            }
+            onLongPress={() => openManageModal(recentEpisode)}
+          >
+            <EpisodeCardBody
+              item={recentEpisode}
+              theme={theme}
+              visual={{ isContinue: true, coverBg: theme.mint, coverFg: theme.onMint }}
+            />
+          </Pressable>
+        </View>
+      )}
 
-  // ---------- 精听 · 素材库首页 ----------
+      {/* 两列马卡龙色块封面网格 */}
+      <View style={styles.grid}>
+        {filteredEpisodes.map((item, idx) => {
+          const tone = coverTones[idx % coverTones.length];
+          const cardKey = `grid_${item.id}`;
+          return (
+            <View
+              key={item.id}
+              ref={(node) => {
+                cardViewRefs.current[cardKey] = node;
+              }}
+              collapsable={false}
+              style={styles.gridCardWrap}
+            >
+              <Pressable
+                style={({ pressed }) => [
+                  styles.gridCard,
+                  {
+                    backgroundColor: theme.card,
+                    borderColor: theme.cardBorder,
+                    transform: [{ scale: pressed ? 0.96 : 1 }],
+                  },
+                ]}
+                onPress={() =>
+                  handleOpenEpisodeFromCard(item, cardKey, {
+                    isContinue: false,
+                    coverBg: tone.bg,
+                    coverFg: tone.fg,
+                  })
+                }
+                onLongPress={() => openManageModal(item)}
+              >
+                <EpisodeCardBody
+                  item={item}
+                  theme={theme}
+                  visual={{ isContinue: false, coverBg: tone.bg, coverFg: tone.fg }}
+                />
+              </Pressable>
+            </View>
+          );
+        })}
+      </View>
+    </>
+  ), [coverTones, filteredEpisodes, handleOpenEpisodeFromCard, openManageModal, recentEpisode, theme]);
+
   return (
+    <View style={[styles.safe, { backgroundColor: theme.bg }]}>
+    <View
+      pointerEvents={episode !== null ? 'none' : 'auto'}
+      style={lockedHeight ? { height: lockedHeight } : styles.safe}
+      onLayout={(event) => { libraryHeight.current = event.nativeEvent.layout.height; }}
+      importantForAccessibility={episode !== null ? 'no-hide-descendants' : 'auto'}
+    >
     <SafeAreaView style={[styles.safe, { backgroundColor: theme.bg }]} edges={['top']}>
       {/* 顶栏固定高 48px：精听 | [＋] 向左浮层弹出 (媒体) (文档) (粘贴) */}
       <View style={styles.topBar}>
@@ -392,89 +727,9 @@ export function MiraaStudioScreen() {
             />
           </View>
         ) : (
-          <>
-            {/* 继续收听卡片 */}
-            {recentEpisode && (
-              <Pressable
-                style={({ pressed }) => [
-                  styles.continueCard,
-                  {
-                    backgroundColor: theme.card,
-                    borderColor: theme.cardBorder,
-                    transform: [{ scale: pressed ? 0.985 : 1 }],
-                  },
-                ]}
-                onPress={() => void studio.openEpisode(recentEpisode.id)}
-                onLongPress={() => openManageModal(recentEpisode)}
-              >
-                <View style={styles.continueLeft}>
-                  <Text style={[styles.continueLabel, { color: theme.accent }]}>继续收听</Text>
-                  <Text
-                    style={[styles.continueTitle, { color: theme.textPrimary }]}
-                    numberOfLines={1}
-                  >
-                    {recentEpisode.title}
-                  </Text>
-                  <Text style={{ color: theme.textSecondary, fontSize: 12, marginTop: 4 }}>
-                    {recentEpisode.durationMs > 0
-                      ? formatMs(recentEpisode.durationMs)
-                      : `${recentEpisode.cueCount} 句精听`}
-                  </Text>
-                </View>
-                <View style={[styles.continuePlay, { backgroundColor: theme.mint }]}>
-                  <LineIcon name="play" size={18} color={theme.onMint} />
-                </View>
-              </Pressable>
-            )}
-
-            {/* 两列马卡龙色块封面网格 */}
-            <View style={styles.grid}>
-              {filteredEpisodes.map((item, idx) => {
-                const tone = coverTones[idx % coverTones.length];
-                const meta =
-                  item.durationMs > 0 ? formatMs(item.durationMs) : `${item.cueCount} 句`;
-                return (
-                  <Pressable
-                    key={item.id}
-                    style={({ pressed }) => [
-                      styles.gridCard,
-                      {
-                        backgroundColor: theme.card,
-                        borderColor: theme.cardBorder,
-                        transform: [{ scale: pressed ? 0.97 : 1 }],
-                      },
-                    ]}
-                    onPress={() => void studio.openEpisode(item.id)}
-                    onLongPress={() => openManageModal(item)}
-                  >
-                    <View style={[styles.coverBlock, { backgroundColor: tone.bg }]}>
-                      <LineIcon name={coverIconFor(item)} size={22} color={tone.fg} />
-                      <Text style={[styles.coverMeta, { color: tone.fg }]}>{meta}</Text>
-                    </View>
-                    <Text
-                      style={[styles.cardTitle, { color: theme.textPrimary }]}
-                      numberOfLines={2}
-                    >
-                      {item.title}
-                    </Text>
-                  </Pressable>
-                );
-              })}
-            </View>
-          </>
+          libraryCards
         )}
       </ScrollView>
-
-      <PasteSheet
-        visible={pasteVisible}
-        purpose={pastePurpose}
-        title={pasteTitle}
-        body={pasteBody}
-        onTitleChange={setPasteTitle}
-        onBodyChange={setPasteBody}
-        onSubmit={submitPaste}
-        onClose={() => setPasteVisible(false)}
-      />
 
       {/* 长按素材卡片弹出的马卡龙「修改名称 / 删除素材」弹窗 */}
       <Modal
@@ -757,10 +1012,35 @@ export function MiraaStudioScreen() {
           </Pressable>
         </Pressable>
       </Modal>
-
-      <ImportOverlay message={studio.importing} />
-      <ToastBanner message={studio.toast} />
     </SafeAreaView>
+    </View>
+
+    {readerContentMounted && episode !== null && (
+      <View
+        style={[styles.readerOverlay, { backgroundColor: theme.bg }]}
+        onLayout={revealReader}
+      >
+        <MiraaReaderScreen
+          studio={studio}
+          onAttachText={() => openPaste('attach')}
+          onRequestClose={handleAnimatedCloseEpisode}
+        />
+      </View>
+    )}
+
+    <PasteSheet
+      visible={pasteVisible}
+      purpose={pastePurpose}
+      title={pasteTitle}
+      body={pasteBody}
+      onTitleChange={setPasteTitle}
+      onBodyChange={setPasteBody}
+      onSubmit={submitPaste}
+      onClose={() => setPasteVisible(false)}
+    />
+    <ImportOverlay message={studio.importing} />
+    <ToastBanner message={studio.toast} />
+    </View>
   );
 }
 
@@ -939,16 +1219,36 @@ const styles = StyleSheet.create({
   },
   grid: {
     flexDirection: 'row',
+    alignItems: 'flex-start',
     flexWrap: 'wrap',
     justifyContent: 'space-between',
     gap: 12,
   },
-  gridCard: {
+  gridCardWrap: {
     width: '48%',
+  },
+  gridCard: {
+    width: '100%',
     borderRadius: radius.lg,
     borderWidth: StyleSheet.hairlineWidth,
     padding: 12,
   },
+  readerOverlay: {
+    position: 'absolute',
+    top: 0,
+    right: 0,
+    bottom: 0,
+    left: 0,
+    zIndex: 20,
+    overflow: 'hidden',
+  },
+  zoomOverlay: {
+    ...StyleSheet.absoluteFill,
+    alignItems: 'center',
+    justifyContent: 'center',
+    overflow: 'hidden',
+  },
+  zoomDim: { backgroundColor: '#0F1C28' },
   coverBlock: {
     height: 92,
     borderRadius: radius.md,

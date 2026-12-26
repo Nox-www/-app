@@ -37,7 +37,9 @@ import {
 } from './aiApi';
 import {
   calibrateWordTimingsForBuffer,
+  decodeWavPcmSpeechBounds,
   getPersistedAudioUri,
+  isTimelineSaneForDuration,
   persistAudioBuffer,
 } from './audioTrackStore';
 import {
@@ -518,7 +520,13 @@ export class MiraaStudioEngine {
     const session = ++this.sessionToken;
     this.emit({ activeCueIndex: cueIndex, activeTokenIndex: tokenIndex, status: 'playing', error: null });
     if (this.ttsDriver === 'remote') {
-      void this.runRemoteTts(session, cueIndex, tokenCharRatio(cue, tokenIndex));
+      const key = this.ttsCacheKey(cue.enText);
+      const tl = this.calibratedTimelines.get(key);
+      let startRatio = tokenCharRatio(cue, tokenIndex);
+      if (tl && tl.length > tokenIndex && tl[tl.length - 1].endMs > 0) {
+        startRatio = Math.max(0, Math.min(0.96, tl[tokenIndex].startMs / tl[tl.length - 1].endMs));
+      }
+      void this.runRemoteTts(session, cueIndex, startRatio);
     } else {
       void this.runSystemTts(session, cueIndex, tokenIndex);
     }
@@ -979,15 +987,33 @@ export class MiraaStudioEngine {
 
       let persisted = await getPersistedAudioUri(key, fallbackKey);
       let calibratedTokens = cue.wordTokens;
-      const alreadyAligned =
+      let alreadyAligned =
         persisted !== null &&
         Array.isArray(cue.wordTokens) &&
         cue.wordTokens.length === spans.length &&
         cue.wordTokens.some((t) => typeof t.endMs === 'number' && t.endMs > (t.startMs ?? 0));
 
+      // 对本地已存在的 WAV 音轨，二次校验已存词级时间戳是否与真实 WAV 时长吻合（自动修复旧版 4× 错位缓存）
+      let existingWavBuf: ArrayBuffer | null = null;
+      if (alreadyAligned && persisted !== null && Platform.OS !== 'web' && persisted.toLowerCase().endsWith('.wav')) {
+        try {
+          const f = new File(persisted);
+          if (f.exists) {
+            const u8 = await f.bytes();
+            existingWavBuf = u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength) as ArrayBuffer;
+            const wavBounds = decodeWavPcmSpeechBounds(existingWavBuf);
+            if (wavBounds && !isTimelineSaneForDuration(cue.wordTokens, spans.length, wavBounds.durationMs)) {
+              alreadyAligned = false;
+            }
+          }
+        } catch {
+          // ignore
+        }
+      }
+
       if (!alreadyAligned) {
         try {
-          let buf: ArrayBuffer | null = null;
+          let buf: ArrayBuffer | null = existingWavBuf;
           if (persisted === null) {
             if (useOfflineNative) {
               const wavUri = await synthesizeNativeOfflineWav(cue.enText, offlineLang, 1.0);
@@ -998,14 +1024,14 @@ export class MiraaStudioEngine {
               buf = await synthesizeSentenceAudioBuffer(cue.enText, this.prefs.ai);
             }
             persisted = await persistAudioBuffer(key, buf, fallbackKey);
-          } else if (Platform.OS === 'web') {
+          } else if (buf === null && Platform.OS === 'web') {
             try {
               const resp = await fetch(persisted);
               buf = await resp.arrayBuffer();
             } catch {
               buf = null;
             }
-          } else {
+          } else if (buf === null) {
             try {
               const f = new File(persisted);
               if (f.exists) {
@@ -1240,13 +1266,59 @@ export class MiraaStudioEngine {
         cueObj.wordTokens.some((t) => typeof t.endMs === 'number' && t.endMs > (t.startMs ?? 0))
           ? cueObj.wordTokens.map((t) => ({ startMs: t.startMs ?? 0, endMs: t.endMs ?? 0 }))
           : null;
-      const preCalibrated = this.calibratedTimelines.get(key) ?? persistedAligned;
+      let preCalibrated = this.calibratedTimelines.get(key) ?? persistedAligned;
+      let wavSelfHealed = false;
 
       let durationMs = 0;
-      let timeline: Array<{ startMs: number; endMs: number }> = preCalibrated ?? [];
+      let timeline: Array<{ startMs: number; endMs: number }> = [];
       let anchorAudioMs = 0;
       let anchorWallMs = Date.now();
       let lastEmittedToken = -1;
+
+      /**
+       * 根据播放器上报的真实 durationMs 校准时间轴：
+       *   - 若缓存/持久化时间轴与真实音频时长匹配，直接采用精确波形发声岛；
+       *   - 若发现旧版错位时间轴（如流式 WAV 被按 96kbps MP3 错估为 4 倍时长），立刻按真实 durationMs
+       *     重算高精度音节时间轴，并在后台异步从本地 WAV 波形校准发声岛，首播零延迟自愈！
+       */
+      const syncTimelineWithRealDuration = (realDurMs: number) => {
+        if (realDurMs <= 120) return;
+        durationMs = realDurMs;
+        if (preCalibrated && isTimelineSaneForDuration(preCalibrated, spans.length, realDurMs)) {
+          timeline = preCalibrated;
+          return;
+        }
+        timeline = this.buildWeightedWordTimeline(spans, realDurMs);
+        this.calibratedTimelines.set(key, timeline);
+        if (!wavSelfHealed && Platform.OS !== 'web' && audioUri.toLowerCase().endsWith('.wav')) {
+          wavSelfHealed = true;
+          void (async () => {
+            try {
+              const f = new File(audioUri);
+              if (!f.exists) return;
+              const u8 = await f.bytes();
+              const buf = u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength) as ArrayBuffer;
+              const cal = await calibrateWordTimingsForBuffer(buf, spans, this.prefs.ai);
+              if (
+                cal &&
+                isTimelineSaneForDuration(cal.wordTokens, spans.length, realDurMs)
+              ) {
+                const fixed = cal.wordTokens.map((t) => ({
+                  startMs: t.startMs ?? 0,
+                  endMs: t.endMs ?? 0,
+                }));
+                preCalibrated = fixed;
+                this.calibratedTimelines.set(key, fixed);
+                if (!settled && token === this.sessionToken) {
+                  timeline = fixed;
+                }
+              }
+            } catch {
+              // ignore self-heal read failure
+            }
+          })();
+        }
+      };
 
       const finish = (ok: boolean): void => {
         if (settled) return;
@@ -1273,8 +1345,9 @@ export class MiraaStudioEngine {
             break;
           }
         }
-        if (lastEmittedToken >= 0 && idx > lastEmittedToken + 1) {
-          idx = lastEmittedToken + 1;
+        // 仅平滑抑制极端跳变，避免短词连续快速读过时被卡慢
+        if (lastEmittedToken >= 0 && idx > lastEmittedToken + 2) {
+          idx = lastEmittedToken + 2;
         }
         if (idx !== lastEmittedToken || this.snapshot.activeCueIndex !== cueIndex) {
           lastEmittedToken = idx;
@@ -1320,10 +1393,7 @@ export class MiraaStudioEngine {
         audio.onloadedmetadata = () => {
           if (settled || token !== this.sessionToken) return;
           if (Number.isFinite(audio.duration) && audio.duration > 0) {
-            durationMs = audio.duration * 1000;
-            if (!preCalibrated) {
-              timeline = this.buildWeightedWordTimeline(spans, durationMs);
-            }
+            syncTimelineWithRealDuration(audio.duration * 1000);
             if (!seekDone) {
               seekDone = true;
               const targetSec = Math.min(Math.max(0, audio.duration - 0.08), startRatio * audio.duration);
@@ -1342,10 +1412,7 @@ export class MiraaStudioEngine {
           anchorAudioMs = audio.currentTime * 1000;
           anchorWallMs = Date.now();
           if (durationMs <= 0 && Number.isFinite(audio.duration) && audio.duration > 0) {
-            durationMs = audio.duration * 1000;
-            if (!preCalibrated) {
-              timeline = this.buildWeightedWordTimeline(spans, durationMs);
-            }
+            syncTimelineWithRealDuration(audio.duration * 1000);
           }
           if (durationMs > 0) {
             updateHighlightAt(anchorAudioMs);
@@ -1389,16 +1456,21 @@ export class MiraaStudioEngine {
       }
 
       try {
+        const reusedPlayer = this.ttsPlayer !== null;
         if (this.ttsPlayer === null) {
-          this.ttsPlayer = createAudioPlayer({ uri: audioUri });
+          this.ttsPlayer = createAudioPlayer({ uri: audioUri }, { updateInterval: 50 });
         } else {
           this.ttsPlayer.pause();
           this.ttsPlayer.replace({ uri: audioUri });
         }
         const player = this.ttsPlayer;
         player.setPlaybackRate(effectiveRate, 'high');
+        const replaceIssuedAt = Date.now();
+        // 复用播放器 replace 新音轨时，等待新音轨开始播放（currentTime 归零或加载完成），绝不误读上一句残余 duration/didJustFinish
+        let trackLoaded = !reusedPlayer;
+        let sawPlaybackStart = false;
 
-        // 35ms 高频插值定时器：不依赖慢速 playbackStatusUpdate，实时紧贴音频播放进度
+        // 35ms 高频插值定时器：紧贴 50ms 原生状态回调，实现毫秒级词级卡拉 OK 同步
         syncTicker = setInterval(() => {
           if (settled || token !== this.sessionToken) {
             if (syncTicker !== null) {
@@ -1407,12 +1479,13 @@ export class MiraaStudioEngine {
             }
             return;
           }
+          if (!trackLoaded && Date.now() - replaceIssuedAt > 260) {
+            trackLoaded = true;
+          }
+          if (!trackLoaded) return;
           const rawDur = typeof player.duration === 'number' && player.duration > 0 ? player.duration * 1000 : 0;
-          if (rawDur > 0 && rawDur !== durationMs) {
-            durationMs = rawDur;
-            if (!preCalibrated) {
-              timeline = this.buildWeightedWordTimeline(spans, durationMs);
-            }
+          if (rawDur > 0 && Math.abs(rawDur - durationMs) > 20) {
+            syncTimelineWithRealDuration(rawDur);
             if (!seekDone) {
               seekDone = true;
               const target = Math.min(Math.max(0, durationMs - 80), startRatio * durationMs);
@@ -1426,13 +1499,15 @@ export class MiraaStudioEngine {
             typeof player.currentTime === 'number' && Number.isFinite(player.currentTime)
               ? player.currentTime * 1000
               : 0;
-          if (Math.abs(liveMs - anchorAudioMs) > 25) {
+          if (Math.abs(liveMs - anchorAudioMs) > 15) {
             anchorAudioMs = liveMs;
             anchorWallMs = Date.now();
+            sawPlaybackStart = true;
           }
-          const interpolatedMs =
-            anchorAudioMs + Math.min(240, (Date.now() - anchorWallMs) * effectiveRate);
-          if (durationMs > 0) {
+          const interpolatedMs = sawPlaybackStart
+            ? anchorAudioMs + Math.min(500, (Date.now() - anchorWallMs) * effectiveRate)
+            : anchorAudioMs;
+          if (durationMs > 0 && timeline.length > 0) {
             updateHighlightAt(Math.min(durationMs, interpolatedMs));
           }
         }, 35);
@@ -1442,16 +1517,22 @@ export class MiraaStudioEngine {
             finish(false);
             return;
           }
+          if (status.isLoaded) {
+            trackLoaded = true;
+          }
           if (status.didJustFinish) {
+            if (reusedPlayer && Date.now() - replaceIssuedAt < 150) {
+              return;
+            }
+            if (timeline.length > 0) {
+              this.emit({ activeCueIndex: cueIndex, activeTokenIndex: timeline.length - 1 });
+            }
             finish(true);
             return;
           }
           const nextDur = status.duration > 0 ? status.duration * 1000 : 0;
-          if (nextDur > 0 && nextDur !== durationMs) {
-            durationMs = nextDur;
-            if (!preCalibrated) {
-              timeline = this.buildWeightedWordTimeline(spans, durationMs);
-            }
+          if (nextDur > 0 && Math.abs(nextDur - durationMs) > 20) {
+            syncTimelineWithRealDuration(nextDur);
           }
           if (!seekDone && durationMs > 0) {
             seekDone = true;
@@ -1461,9 +1542,13 @@ export class MiraaStudioEngine {
             void player.seekTo(target / 1000).catch(() => undefined);
             return;
           }
+          if (status.playing || status.currentTime > 0) {
+            trackLoaded = true;
+            sawPlaybackStart = true;
+          }
           anchorAudioMs = status.currentTime * 1000;
           anchorWallMs = Date.now();
-          if (durationMs > 0) {
+          if (durationMs > 0 && timeline.length > 0) {
             updateHighlightAt(anchorAudioMs);
           }
         });

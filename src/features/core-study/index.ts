@@ -53,8 +53,19 @@ export { ListMaskView, type ListMaskViewProps } from './ListMaskView';
 export {
   ZhToEnFlashcardView,
   type FlashcardFrontMode,
+  type FlashcardUndoRequest,
   type ZhToEnFlashcardViewProps,
 } from './ZhToEnFlashcardView';
+export {
+  FLIP_COMMIT_DEG,
+  UNFLIPPED_AUTO_FLIP_PAUSE_MS,
+  applyProgressiveResistance,
+  computeHoverTransform,
+  exitDirectionForFeedback,
+  resolveDragFlipDirection,
+  type CardExitDirection,
+  type HoverTransformSample,
+} from './flashcardPhysics';
 export { WordLongPressSheet, type WordLongPressSheetProps } from './WordLongPressSheet';
 export {
   StudyPrefsSettingsSection,

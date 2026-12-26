@@ -1,5 +1,14 @@
 export { CapsuleExpand, type CapsuleExpandOption, type CapsuleExpandProps, type ExpandDirection } from './CapsuleExpand';
 export {
+  CardExpandHost,
+  computeFlipCardTransform,
+  hasStoredCardOrigin,
+  useCardCollapseBack,
+  useCardExpandNav,
+  type CardRect,
+  type FlipCardTransform,
+} from './CardExpandTransition';
+export {
   hapticConfirm,
   hapticError,
   hapticImpactMedium,

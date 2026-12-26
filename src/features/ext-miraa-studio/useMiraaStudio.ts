@@ -90,56 +90,84 @@ import {
 
 const PLAYBACK_PROGRESS_KV_KEY = 'playback_progress_v1';
 
-interface SavedEpisodePlaybackPos {
+export type SavedCaptionMode = 'en' | 'bilingual' | 'blind';
+
+export interface SavedEpisodeUiState {
   activeCueIndex: number;
   positionMs: number;
+  /** 离开时字幕流最顶部可见句索引（再次进入直接还原当时画面） */
+  topVisibleCueIndex?: number;
+  /** 离开时字幕流精确滚动偏移 */
+  scrollOffsetY?: number;
+  /** 离开时视频画面是否折叠 */
+  videoCollapsed?: boolean;
+  /** 离开时字幕模式 */
+  captionMode?: SavedCaptionMode;
+  /** 离开时循环模式 */
+  loopMode?: StudioLoopMode;
   updatedAt: number;
 }
 
-async function loadSavedEpisodePosition(episodeId: string): Promise<SavedEpisodePlaybackPos | null> {
-  try {
-    const map = await PluginKVStore.get<Record<string, SavedEpisodePlaybackPos>>(
-      MIRAA_PLUGIN_ID,
-      PLAYBACK_PROGRESS_KV_KEY
-    );
-    const entry = map?.[episodeId];
-    if (!entry || typeof entry !== 'object') return null;
-    return entry;
-  } catch {
-    return null;
+/** 进程级内存缓存：消除反复点开大篇幅视频/文章时的 SQLite 二次读取与解析延迟 */
+let progressMapMemCache: Record<string, SavedEpisodeUiState> | null = null;
+const episodeMemCache = new Map<string, MediaEpisode>();
+
+function rememberEpisodeInCache(ep: MediaEpisode): void {
+  episodeMemCache.delete(ep.id);
+  episodeMemCache.set(ep.id, ep);
+  if (episodeMemCache.size > 8) {
+    const oldest = episodeMemCache.keys().next().value;
+    if (oldest !== undefined) episodeMemCache.delete(oldest);
   }
 }
 
-async function saveEpisodePosition(
-  episodeId: string,
-  activeCueIndex: number,
-  positionMs: number
-): Promise<void> {
+async function ensureProgressMapLoaded(): Promise<Record<string, SavedEpisodeUiState>> {
+  if (progressMapMemCache !== null) return progressMapMemCache;
   try {
-    const prev =
-      (await PluginKVStore.get<Record<string, SavedEpisodePlaybackPos>>(
-        MIRAA_PLUGIN_ID,
-        PLAYBACK_PROGRESS_KV_KEY
-      )) ?? {};
-    const next: Record<string, SavedEpisodePlaybackPos> = {
-      ...prev,
-      [episodeId]: {
-        activeCueIndex: Math.max(0, Math.trunc(activeCueIndex)),
-        positionMs: Math.max(0, Math.round(positionMs)),
-        updatedAt: Date.now(),
-      },
-    };
-    const keys = Object.keys(next);
-    if (keys.length > 40) {
-      keys
-        .sort((a, b) => (next[a]?.updatedAt ?? 0) - (next[b]?.updatedAt ?? 0))
-        .slice(0, keys.length - 40)
-        .forEach((k) => delete next[k]);
-    }
-    await PluginKVStore.set(MIRAA_PLUGIN_ID, PLAYBACK_PROGRESS_KV_KEY, next);
+    const map = await PluginKVStore.get<Record<string, SavedEpisodeUiState>>(
+      MIRAA_PLUGIN_ID,
+      PLAYBACK_PROGRESS_KV_KEY
+    );
+    progressMapMemCache = map && typeof map === 'object' ? { ...map } : {};
   } catch {
-    // ignore local playback position persist failure
+    progressMapMemCache = {};
   }
+  return progressMapMemCache;
+}
+
+async function loadSavedEpisodePosition(episodeId: string): Promise<SavedEpisodeUiState | null> {
+  const map = await ensureProgressMapLoaded();
+  const entry = map[episodeId];
+  if (!entry || typeof entry !== 'object') return null;
+  return entry;
+}
+
+function saveEpisodeUiState(
+  episodeId: string,
+  patch: Omit<SavedEpisodeUiState, 'updatedAt'>
+): void {
+  const prevMap = progressMapMemCache ?? {};
+  const existing = prevMap[episodeId];
+  const merged: SavedEpisodeUiState = {
+    ...(existing ?? { activeCueIndex: 0, positionMs: 0 }),
+    ...patch,
+    activeCueIndex: Math.max(0, Math.trunc(patch.activeCueIndex)),
+    positionMs: Math.max(0, Math.round(patch.positionMs)),
+    updatedAt: Date.now(),
+  };
+  const next: Record<string, SavedEpisodeUiState> = {
+    ...prevMap,
+    [episodeId]: merged,
+  };
+  const keys = Object.keys(next);
+  if (keys.length > 40) {
+    keys
+      .sort((a, b) => (next[a]?.updatedAt ?? 0) - (next[b]?.updatedAt ?? 0))
+      .slice(0, keys.length - 40)
+      .forEach((k) => delete next[k]);
+  }
+  progressMapMemCache = next;
+  void PluginKVStore.set(MIRAA_PLUGIN_ID, PLAYBACK_PROGRESS_KV_KEY, next).catch(() => undefined);
 }
 
 // ==========================================================
@@ -234,6 +262,7 @@ export function useMiraaStudio() {
   const [toast, setToast] = useState<string | null>(null);
   const [wordSheet, setWordSheet] = useState<WordSheetState | null>(null);
   const [videoPlayer, setVideoPlayer] = useState<VideoPlayer | null>(null);
+  const [restoredUiState, setRestoredUiState] = useState<SavedEpisodeUiState | null>(null);
 
   const engineRef = useRef<MiraaStudioEngine | null>(null);
   if (engineRef.current === null) engineRef.current = new MiraaStudioEngine();
@@ -241,9 +270,14 @@ export function useMiraaStudio() {
 
   const audioPlayerRef = useRef<AudioPlayer | null>(null);
   const videoPlayerRef = useRef<VideoPlayer | null>(null);
+  const openSeqRef = useRef(0);
+  const deferredMediaTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const readerUiSnapshotGetterRef = useRef<(() => Partial<SavedEpisodeUiState>) | null>(null);
   const prefsRef = useRef<StudioPrefs>(prefs);
   const prefsLoadedRef = useRef(false);
   const episodeRef = useRef<MediaEpisode | null>(null);
+  const episodesRef = useRef<EpisodeSummary[]>([]);
+  episodesRef.current = episodes;
   const [localTrackReady, setLocalTrackReady] = useState(false);
   useEffect(() => {
     let current = true;
@@ -272,6 +306,10 @@ export function useMiraaStudio() {
   }, []);
 
   const releasePlayers = useCallback(() => {
+    if (deferredMediaTimerRef.current !== null) {
+      clearTimeout(deferredMediaTimerRef.current);
+      deferredMediaTimerRef.current = null;
+    }
     engine.detachMediaClock();
     const audio = audioPlayerRef.current;
     audioPlayerRef.current = null;
@@ -296,7 +334,14 @@ export function useMiraaStudio() {
     setVideoPlayer(null);
   }, [engine]);
 
-  const offerRelink = useCallback((ep: MediaEpisode, reopen: () => Promise<void>) => {
+  const registerReaderUiSnapshotGetter = useCallback(
+    (getter: (() => Partial<SavedEpisodeUiState>) | null) => {
+      readerUiSnapshotGetterRef.current = getter;
+    },
+    []
+  );
+
+  const offerRelink = useCallback((ep: MediaEpisode, reopen: () => Promise<boolean>) => {
     parroAlert('本机缺少音视频文件',
       '字幕已保存。可选择本机的同一份原文件，或在两端开启「同步精听音视频」，先从原设备同步，再在本机同步。',
       [
@@ -327,47 +372,82 @@ export function useMiraaStudio() {
   }, [showToast]);
 
   const openEpisode = useCallback(
-    async function open(id: string): Promise<void> {
-      const ep = await loadEpisode(id);
+    async function open(id: string): Promise<boolean> {
+      const seq = ++openSeqRef.current;
+      const summary = episodesRef.current.find((item) => item.id === id);
+      const cachedEp = episodeMemCache.get(id);
+      let ep: MediaEpisode | null = null;
+      if (cachedEp && (!summary || cachedEp.updatedAt === summary.updatedAt)) {
+        ep = cachedEp;
+      } else {
+        ep = await loadEpisode(id);
+        if (ep) rememberEpisodeInCache(ep);
+      }
+      if (seq !== openSeqRef.current) return false;
       if (ep === null) {
         showToast('文章数据不存在或已损坏');
         await refreshEpisodes();
-        return;
+        return false;
       }
       releasePlayers();
       const restoredPos = await loadSavedEpisodePosition(ep.id);
+      if (seq !== openSeqRef.current) return false;
+
       engine.loadEpisode(ep, prefsRef.current, restoredPos ?? undefined);
+      engine.setLoopMode(restoredPos?.loopMode ?? 'off');
       episodeRef.current = ep;
+      setRestoredUiState(restoredPos);
       setEpisode(ep);
       setEcho(INITIAL_ECHO_STATE);
       setWordSheet(null);
-      setAllEchoRecords(await loadEchoRecords(ep.id));
+
+      // 延迟读取跟读历史，避免阻塞进场首帧与卡片放大动画
+      void loadEchoRecords(ep.id)
+        .then((recs) => {
+          if (seq === openSeqRef.current && episodeRef.current?.id === ep.id) {
+            setAllEchoRecords(recs);
+          }
+        })
+        .catch(() => undefined);
 
       if (ep.localUriOrUrl.length > 0) {
         if (isMissingStudioMedia(ep.localUriOrUrl)) {
           offerRelink(ep, () => open(ep.id));
-          return;
+          return true;
         }
-        if (ep.mediaType === 'video') {
-          const player = createVideoPlayer(ep.localUriOrUrl);
-          player.loop = false;
-          videoPlayerRef.current = player;
-          setVideoPlayer(player);
-          const clock = videoClockOf(player);
-          engine.attachMediaClock(clock);
-          if (restoredPos && restoredPos.positionMs > 0) {
-            clock.seek(restoredPos.positionMs);
+        // 延后约 1 帧再初始化原生视频/音频播放器，让卡片放大过渡与虚拟化首屏零卡顿先出画面
+        const attachMedia = () => {
+          if (seq !== openSeqRef.current || episodeRef.current?.id !== ep.id) return;
+          if (ep.mediaType === 'video') {
+            const player = createVideoPlayer(ep.localUriOrUrl);
+            player.loop = false;
+            videoPlayerRef.current = player;
+            setVideoPlayer(player);
+            const clock = videoClockOf(player);
+            engine.attachMediaClock(clock);
+            if (restoredPos && restoredPos.positionMs > 0) {
+              clock.seek(restoredPos.positionMs);
+            }
+          } else {
+            const player = createAudioPlayer({ uri: ep.localUriOrUrl }, { updateInterval: 60 });
+            audioPlayerRef.current = player;
+            const clock = audioClockOf(player);
+            engine.attachMediaClock(clock);
+            if (restoredPos && restoredPos.positionMs > 0) {
+              clock.seek(restoredPos.positionMs);
+            }
           }
-        } else {
-          const player = createAudioPlayer({ uri: ep.localUriOrUrl }, { updateInterval: 100 });
-          audioPlayerRef.current = player;
-          const clock = audioClockOf(player);
-          engine.attachMediaClock(clock);
-          if (restoredPos && restoredPos.positionMs > 0) {
-            clock.seek(restoredPos.positionMs);
+        };
+        deferredMediaTimerRef.current = setTimeout(() => {
+          deferredMediaTimerRef.current = null;
+          if (typeof requestAnimationFrame === 'function') {
+            requestAnimationFrame(attachMedia);
+          } else {
+            attachMedia();
           }
-        }
+        }, 70);
       }
+      return true;
     },
     [engine, refreshEpisodes, releasePlayers, showToast, offerRelink]
   );
@@ -376,18 +456,26 @@ export function useMiraaStudio() {
     const ep = episodeRef.current;
     if (!ep) return;
     const snap = engine.getSnapshot();
-    if (snap.status === 'finished') {
-      void saveEpisodePosition(ep.id, 0, 0);
-    } else if (snap.activeCueIndex > 0 || snap.positionMs > 0) {
-      void saveEpisodePosition(ep.id, snap.activeCueIndex, snap.positionMs);
-    }
+    const uiExtra = readerUiSnapshotGetterRef.current?.() ?? {};
+    const isFinished = snap.status === 'finished';
+    saveEpisodeUiState(ep.id, {
+      ...uiExtra,
+      activeCueIndex: isFinished ? 0 : snap.activeCueIndex,
+      positionMs: isFinished ? 0 : snap.positionMs,
+      topVisibleCueIndex: isFinished ? 0 : uiExtra.topVisibleCueIndex,
+      scrollOffsetY: isFinished ? 0 : uiExtra.scrollOffsetY,
+    });
   }, [engine]);
 
   const closeEpisode = useCallback(() => {
+    openSeqRef.current += 1;
+    // 加载中途返回时只取消本次读取，不刷新列表或重置正在显示的封面。
+    if (!episodeRef.current) return;
     persistCurrentEpisodePosition();
     engine.stopAllSound();
     releasePlayers();
     episodeRef.current = null;
+    setRestoredUiState(null);
     setEpisode(null);
     setEcho(INITIAL_ECHO_STATE);
     setWordSheet(null);
@@ -404,11 +492,15 @@ export function useMiraaStudio() {
       if (snap.status === 'paused' || snap.status === 'finished') {
         const ep = episodeRef.current;
         if (ep) {
-          void saveEpisodePosition(
-            ep.id,
-            snap.status === 'finished' ? 0 : snap.activeCueIndex,
-            snap.status === 'finished' ? 0 : snap.positionMs
-          );
+          const uiExtra = readerUiSnapshotGetterRef.current?.() ?? {};
+          const isFinished = snap.status === 'finished';
+          saveEpisodeUiState(ep.id, {
+            ...uiExtra,
+            activeCueIndex: isFinished ? 0 : snap.activeCueIndex,
+            positionMs: isFinished ? 0 : snap.positionMs,
+            topVisibleCueIndex: isFinished ? 0 : uiExtra.topVisibleCueIndex,
+            scrollOffsetY: isFinished ? 0 : uiExtra.scrollOffsetY,
+          });
         }
       }
     });
@@ -419,6 +511,7 @@ export function useMiraaStudio() {
       const [stored, globalAi] = await Promise.all([
         loadStudioPrefs(),
         loadAiCoachSettings(),
+        ensureProgressMapLoaded(),
       ]);
       const merged: StudioPrefs = {
         ...stored,
@@ -439,6 +532,7 @@ export function useMiraaStudio() {
       await refreshEpisodes();
     })();
     return () => {
+      openSeqRef.current += 1;
       persistCurrentEpisodePosition();
       unsubscribe();
       unsubBg();
@@ -690,6 +784,7 @@ export function useMiraaStudio() {
       }
       const updated = await renameEpisodeData(id, trimmed);
       if (updated) {
+        rememberEpisodeInCache(updated);
         await refreshEpisodes();
         if (episodeRef.current?.id === id) {
           episodeRef.current = updated;
@@ -722,6 +817,7 @@ export function useMiraaStudio() {
           return;
         }
         const updated = await attachTextToEpisode(ep, rawText);
+        rememberEpisodeInCache(updated);
         episodeRef.current = updated;
         setEpisode(updated);
         engine.updateEpisode(updated);
@@ -738,6 +834,7 @@ export function useMiraaStudio() {
       const ep = episodeRef.current;
       if (ep === null) return;
       const updated = await saveEpisode({ ...ep, cues: nextCues });
+      rememberEpisodeInCache(updated);
       episodeRef.current = updated;
       setEpisode(updated);
       engine.updateEpisode(updated);
@@ -844,6 +941,7 @@ export function useMiraaStudio() {
             latest.cues.some((c,i) => c.id !== ep.cues[i].id)) return;
         const updated = await saveEpisode({ ...latest, cues: latest.cues.map((c,i) =>
           ({ ...c, wordTokens: res.cues[i].wordTokens })) });
+        rememberEpisodeInCache(updated);
         if (episodeRef.current?.id !== ep.id) return;
         episodeRef.current = updated;
         setEpisode(updated);
@@ -927,6 +1025,7 @@ export function useMiraaStudio() {
                 setTask(null);
               }
               if (episodeRef.current?.id === id) closeEpisode();
+              episodeMemCache.delete(id);
               await deleteEpisodeData(id);
               await refreshEpisodes();
               showToast('已删除');
@@ -1187,6 +1286,9 @@ export function useMiraaStudio() {
     toast,
     wordSheet,
     videoPlayer,
+    restoredUiState,
+    registerReaderUiSnapshotGetter,
+    persistCurrentEpisodePosition,
     recorderState,
     // 偏好
     setMode,

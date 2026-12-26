@@ -16,13 +16,16 @@ import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSta
 import {
   ActivityIndicator,
   BackHandler,
+  FlatList,
   PanResponder,
+  Platform,
   Pressable,
   ScrollView,
   StyleSheet,
   Text,
   View,
-  type ScrollViewInstance,
+  type NativeScrollEvent,
+  type NativeSyntheticEvent,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { useFocusEffect, useNavigation } from 'expo-router';
@@ -34,7 +37,7 @@ import { listAllWordProgress, getWordsByIds, normalizeSpellingKey } from '@core/
 import { eventBus } from '@core/event-bus/EventBus';
 import { useAppTheme } from '@core/state/appStore';
 import { useUserContentStore } from '@core/state/userContentStore';
-import { floatingShadow, radius } from '@core/theme/theme';
+import { floatingShadow, radius, type AppTheme } from '@core/theme/theme';
 import {
   Button,
   CapsuleExpand,
@@ -119,7 +122,254 @@ function parseRubyParts(text: string): RubyPart[] | null {
 export interface MiraaReaderScreenProps {
   studio: MiraaStudioController;
   onAttachText: () => void;
+  /** 可选自定义返回回调（用于触发卡片缩放收起动画后再关闭） */
+  onRequestClose?: () => void;
 }
+
+// ==========================================================
+// 单句记忆化渲染组件（搭配 FlatList 虚拟化，彻底消除 18 分钟长视频首屏卡顿与每词重绘）
+// ==========================================================
+
+interface MiraaCueItemProps {
+  cue: SubtitleCue;
+  cueIndex: number;
+  isActiveCue: boolean;
+  isPastCue: boolean;
+  activeTokenIndex: number;
+  captionMode: CaptionMode;
+  isBlindHidden: boolean;
+  showActionBar: boolean;
+  note: string | undefined;
+  isExplaining: boolean;
+  unfamiliarWordIds: Set<string>;
+  theme: AppTheme;
+  onPressCue: (cue: SubtitleCue, cueIndex: number, isActiveCue: boolean) => void;
+  onLongPressCue: (cueId: string) => void;
+  onTapWord: (cue: SubtitleCue, cueIndex: number, tokenIndex: number) => void;
+  onLongPressWord: (cue: SubtitleCue, cueIndex: number, token: WordTimingToken) => void;
+  onEchoCue: (cueIndex: number) => void;
+  onExplainCue: (cue: SubtitleCue) => void;
+  onFavoriteCue: (cue: SubtitleCue) => void;
+}
+
+const MiraaCueItem = React.memo(function MiraaCueItem({
+  cue,
+  cueIndex,
+  isActiveCue,
+  isPastCue,
+  activeTokenIndex,
+  captionMode,
+  isBlindHidden,
+  showActionBar,
+  note,
+  isExplaining,
+  unfamiliarWordIds,
+  theme,
+  onPressCue,
+  onLongPressCue,
+  onTapWord,
+  onLongPressWord,
+  onEchoCue,
+  onExplainCue,
+  onFavoriteCue,
+}: MiraaCueItemProps) {
+  const tokens = useMemo(
+    () => cue.wordTokens ?? tokenizeWithSpans(cue.enText).map((s) => s.token),
+    [cue.enText, cue.wordTokens]
+  );
+
+  return (
+    <View style={styles.cueItemWrap}>
+      {showActionBar && (
+        <View style={styles.cueActionRow}>
+          <Pressable
+            hitSlop={4}
+            style={[
+              styles.cueActionPill,
+              floatingShadow(theme),
+              { backgroundColor: theme.mint, borderColor: theme.accent },
+            ]}
+            onPress={() => onEchoCue(cueIndex)}
+          >
+            <LineIcon name="mic" size={14} color={theme.onMint} />
+            <Text style={[styles.cueActionText, { color: theme.onMint }]}>跟读</Text>
+          </Pressable>
+
+          <Pressable
+            hitSlop={4}
+            style={[
+              styles.cueActionPill,
+              floatingShadow(theme),
+              { backgroundColor: theme.card, borderColor: theme.cardBorder },
+            ]}
+            onPress={() => onExplainCue(cue)}
+          >
+            <LineIcon name="message-circle" size={14} color={theme.accent} />
+            <Text style={[styles.cueActionText, { color: theme.textPrimary }]}>问 AI</Text>
+          </Pressable>
+
+          <Pressable
+            hitSlop={4}
+            style={[
+              styles.cueActionPill,
+              floatingShadow(theme),
+              { backgroundColor: theme.card, borderColor: theme.cardBorder },
+            ]}
+            onPress={() => onFavoriteCue(cue)}
+          >
+            <LineIcon name="star" size={14} color={theme.semantic.lemon.fg} />
+            <Text style={[styles.cueActionText, { color: theme.textPrimary }]}>收藏</Text>
+          </Pressable>
+        </View>
+      )}
+
+      <Pressable
+        onPress={() => onPressCue(cue, cueIndex, isActiveCue)}
+        onLongPress={() => onLongPressCue(cue.id)}
+        delayLongPress={260}
+        style={[
+          styles.cueCard,
+          isActiveCue && {
+            backgroundColor: theme.accentSoft,
+          },
+        ]}
+      >
+        {isActiveCue && (
+          <View style={[styles.activeCueBar, { backgroundColor: theme.accent }]} />
+        )}
+
+        <View style={styles.cueInner}>
+          {isBlindHidden ? (
+            <View style={[styles.blindBar, { backgroundColor: theme.sunken }]}>
+              <LineIcon name="headphones" size={14} color={theme.textTertiary} />
+              <Text style={{ color: theme.textTertiary, fontSize: 13 }}>
+                盲听中 · 轻点偷看本句
+              </Text>
+            </View>
+          ) : (
+            <View style={styles.wordsFlow}>
+              {tokens.map((token, tokenIndex) => {
+                const norm = token.normalizedWord;
+                const isActWord = isActiveCue && activeTokenIndex === tokenIndex;
+                const isKeyWord =
+                  norm !== undefined && unfamiliarWordIds.has(normalizeSpellingKey(norm));
+                const rubyParts = parseRubyParts(token.text);
+
+                let bg = 'transparent';
+                let fg = isActiveCue
+                  ? theme.textPrimary
+                  : isPastCue
+                    ? theme.textTertiary
+                    : theme.textSecondary;
+
+                if (isActWord) {
+                  bg = theme.mint;
+                  fg = theme.onMint;
+                } else if (isKeyWord) {
+                  bg = theme.semantic.lemon.bg;
+                  fg = theme.semantic.lemon.fg;
+                }
+
+                return (
+                  <Pressable
+                    key={String(tokenIndex)}
+                    hitSlop={2}
+                    onPress={() => onTapWord(cue, cueIndex, tokenIndex)}
+                    onLongPress={() => onLongPressWord(cue, cueIndex, token)}
+                    delayLongPress={260}
+                    style={[
+                      styles.tokenPill,
+                      { backgroundColor: bg },
+                    ]}
+                  >
+                    {rubyParts ? (
+                      <View style={styles.rubyRow}>
+                        {rubyParts.map((part, pIdx) =>
+                          part.reading ? (
+                            <View key={pIdx} style={styles.rubyCol}>
+                              <Text style={[styles.furigana, { color: theme.accent }]}>
+                                {part.reading}
+                              </Text>
+                              <Text
+                                style={[
+                                  styles.wordText,
+                                  isActiveCue && styles.wordTextActive,
+                                  { color: fg },
+                                ]}
+                              >
+                                {part.base}
+                              </Text>
+                            </View>
+                          ) : (
+                            <Text
+                              key={pIdx}
+                              style={[
+                                styles.wordText,
+                                isActiveCue && styles.wordTextActive,
+                                { color: fg },
+                              ]}
+                            >
+                              {part.base}
+                            </Text>
+                          )
+                        )}
+                      </View>
+                    ) : (
+                      <Text
+                        style={[
+                          styles.wordText,
+                          isActiveCue && styles.wordTextActive,
+                          { color: fg },
+                        ]}
+                      >
+                        {token.text}
+                      </Text>
+                    )}
+                  </Pressable>
+                );
+              })}
+            </View>
+          )}
+
+          {captionMode === 'bilingual' && cue.zhText ? (
+            <Text
+              style={[
+                styles.zhText,
+                { color: isPastCue ? theme.textTertiary : theme.textSecondary },
+              ]}
+            >
+              {cue.zhText}
+            </Text>
+          ) : null}
+
+          {note || isExplaining ? (
+            <Pressable
+              hitSlop={4}
+              style={[
+                styles.aiNoteChip,
+                {
+                  backgroundColor: theme.semantic.lilac.bg,
+                  borderColor: theme.cardBorder,
+                },
+              ]}
+              onPress={() => onExplainCue(cue)}
+            >
+              {isExplaining ? (
+                <ActivityIndicator size="small" color={theme.semantic.lilac.fg} />
+              ) : (
+                <LineIcon name="message-circle" size={12} color={theme.semantic.lilac.fg} />
+              )}
+              <Text style={[styles.aiNoteChipText, { color: theme.semantic.lilac.fg }]}>
+                {isExplaining ? '正在生成 AI 精讲…' : '查看 AI 精讲'}
+              </Text>
+              <LineIcon name="chevron-right" size={12} color={theme.semantic.lilac.fg} />
+            </Pressable>
+          ) : null}
+        </View>
+      </Pressable>
+    </View>
+  );
+});
 
 // ==========================================================
 // 进度拖动条
@@ -215,29 +465,56 @@ function PlayerScrubBar({
 // 主播放器
 // ==========================================================
 
-export function MiraaReaderScreen({ studio, onAttachText }: MiraaReaderScreenProps) {
+export function MiraaReaderScreen({ studio, onAttachText, onRequestClose }: MiraaReaderScreenProps) {
   const theme = useAppTheme();
   const aiSettings = useAiCoachSettingsStore((s) => s.settings);
   const openWordSheet = useWordSheetStore((s) => s.openWordSheet);
   const addFavorite = useUserContentStore((s) => s.addFavorite);
 
-  const { episode, prefs, snapshot, videoPlayer, syncVideoPlayer } = studio;
+  const { episode, prefs, snapshot, videoPlayer, syncVideoPlayer, restoredUiState } = studio;
+  const {
+    registerReaderUiSnapshotGetter, setMode, seekToCue, seekToWord, togglePlay,
+    updateEpisodeCues, openEcho, showToast,
+  } = studio;
   const navigation = useNavigation();
   useLayoutEffect(() => {
     navigation.setOptions({ tabBarStyle: { display: 'none' } });
     return () => navigation.setOptions({ tabBarStyle: undefined });
   }, [navigation]);
 
-  // Keep the time display in sync with native video controls and fullscreen seeks.
+  const pendingVideoSeekMsRef = useRef<number>(restoredUiState?.positionMs ?? 0);
+  useEffect(() => {
+    pendingVideoSeekMsRef.current = restoredUiState?.positionMs ?? 0;
+  }, [episode?.id, restoredUiState?.positionMs]);
+
+  // Keep the time display in sync with native video controls and fullscreen seeks,
+  // and re-apply saved playback position on sourceLoad so ExoPlayer never resets to 0:00.
   useLayoutEffect(() => {
     if (!videoPlayer) return;
     const originalInterval = videoPlayer.timeUpdateEventInterval;
+    const applyPendingSeek = () => {
+      const targetMs = pendingVideoSeekMsRef.current;
+      if (targetMs > 0) {
+        pendingVideoSeekMsRef.current = 0;
+        try {
+          videoPlayer.currentTime = targetMs / 1000;
+        } catch {
+          // ignore
+        }
+      }
+    };
     const onPlaying = videoPlayer.addListener('playingChange', ({ isPlaying }) => syncVideoPlayer(isPlaying));
-    const onLoad = videoPlayer.addListener('sourceLoad', () => syncVideoPlayer(videoPlayer.playing));
+    const onLoad = videoPlayer.addListener('sourceLoad', () => {
+      applyPendingSeek();
+      syncVideoPlayer(videoPlayer.playing);
+    });
     const onTime = videoPlayer.addListener('timeUpdate', () => {
       if (!videoPlayer.playing) syncVideoPlayer(false);
     });
     videoPlayer.timeUpdateEventInterval = 0.5;
+    if (videoPlayer.status === 'readyToPlay') {
+      applyPendingSeek();
+    }
     syncVideoPlayer(videoPlayer.playing);
     return () => {
       try {
@@ -252,9 +529,9 @@ export function MiraaReaderScreen({ studio, onAttachText }: MiraaReaderScreenPro
   }, [videoPlayer, syncVideoPlayer]);
 
   const [captionMode, setCaptionMode] = useState<CaptionMode>(() =>
-    prefs.showTranslation ? 'bilingual' : 'en'
+    restoredUiState?.captionMode ?? (prefs.showTranslation ? 'bilingual' : 'en')
   );
-  const [loopMode, setLoopMode] = useState<LoopMode>('off');
+  const [loopMode, setLoopMode] = useState<LoopMode>(() => restoredUiState?.loopMode ?? 'off');
   const [translating, setTranslating] = useState(false);
   const [blindPeekCueId, setBlindPeekCueId] = useState<string | null>(null);
   const [actionCueId, setActionCueId] = useState<string | null>(null);
@@ -263,10 +540,45 @@ export function MiraaReaderScreen({ studio, onAttachText }: MiraaReaderScreenPro
   /** 当前在底部卡片式弹窗中查看的「AI 句子精讲」（关闭即可彻底隐藏，不长期占用字幕流） */
   const [explainSheetCue, setExplainSheetCue] = useState<SubtitleCue | null>(null);
   const [unfamiliarWordIds, setUnfamiliarWordIds] = useState<Set<string>>(() => new Set());
-  const [videoCollapsed, setVideoCollapsed] = useState(false);
+  const [videoCollapsed, setVideoCollapsed] = useState<boolean>(() => Boolean(restoredUiState?.videoCollapsed));
 
-  const scrollRef = useRef<ScrollViewInstance | null>(null);
-  const cueOffsetsRef = useRef<Map<number, number>>(new Map());
+  // 当切换文章时同步还原该篇上次退出时的 UI 状态
+  useEffect(() => {
+    setCaptionMode(restoredUiState?.captionMode ?? (prefs.showTranslation ? 'bilingual' : 'en'));
+    setLoopMode(restoredUiState?.loopMode ?? 'off');
+    setVideoCollapsed(Boolean(restoredUiState?.videoCollapsed));
+    setActionCueId(null);
+    setBlindPeekCueId(null);
+  }, [episode?.id, prefs.showTranslation, restoredUiState?.captionMode, restoredUiState?.loopMode, restoredUiState?.videoCollapsed]);
+
+  const listRef = useRef<FlatList<SubtitleCue> | null>(null);
+  const liveScrollOffsetYRef = useRef<number>(restoredUiState?.scrollOffsetY ?? 0);
+  const topVisibleCueIndexRef = useRef<number>(
+    restoredUiState?.topVisibleCueIndex ??
+      (restoredUiState && restoredUiState.activeCueIndex > 0
+        ? Math.max(0, restoredUiState.activeCueIndex - 1)
+        : 0)
+  );
+  const viewableCueSetRef = useRef<Set<number>>(new Set());
+  const initialScrollRestoredForEpRef = useRef<string | null>(null);
+  const prevPlayedCueIdxRef = useRef<number>(snapshot.activeCueIndex);
+  const wasPlayingRef = useRef<boolean>(false);
+
+  // 向总控注册实时界面状态采集器：返回上一级或切后台时，1:1 完整保留离开时的阅读画面
+  const uiStateRefs = useRef({ captionMode, loopMode, videoCollapsed });
+  uiStateRefs.current = { captionMode, loopMode, videoCollapsed };
+  useEffect(() => {
+    registerReaderUiSnapshotGetter(() => ({
+      topVisibleCueIndex: topVisibleCueIndexRef.current,
+      scrollOffsetY: Math.max(0, Math.round(liveScrollOffsetYRef.current)),
+      videoCollapsed: uiStateRefs.current.videoCollapsed,
+      captionMode: uiStateRefs.current.captionMode,
+      loopMode: uiStateRefs.current.loopMode,
+    }));
+    return () => {
+      registerReaderUiSnapshotGetter(null);
+    };
+  }, [registerReaderUiSnapshotGetter]);
 
   const isPlaying = snapshot.status === 'playing';
   const totalCues = episode?.cues.length ?? 0;
@@ -274,13 +586,83 @@ export function MiraaReaderScreen({ studio, onAttachText }: MiraaReaderScreenPro
   // 暂停状态下点击句子中的单词时同样保持高亮显示
   const activeTokenIndex = snapshot.activeTokenIndex;
 
-  // 精听二级页（播放器）返回素材库：稳定引用避免播放刷帧反复解绑 BackHandler，并同步拦截 navigation beforeRemove
-  const closeEpisodeRef = useRef(studio.closeEpisode);
-  closeEpisodeRef.current = studio.closeEpisode;
+  // 精听二级页（播放器）返回素材库：优先走卡片收起动画回调，否则直接关闭
+  const handleBackClose = useCallback(() => {
+    if (onRequestClose) onRequestClose();
+    else studio.closeEpisode();
+  }, [onRequestClose, studio]);
+
+  const closeEpisodeRef = useRef(handleBackClose);
+  closeEpisodeRef.current = handleBackClose;
   const actionCueIdRef = useRef(actionCueId);
   actionCueIdRef.current = actionCueId;
   const explainSheetCueRef = useRef(explainSheetCue);
   explainSheetCueRef.current = explainSheetCue;
+
+  const viewabilityConfigRef = useRef({ itemVisiblePercentThreshold: 25 });
+  const handleViewableItemsChanged = useRef(
+    ({ viewableItems }: { viewableItems: Array<{ index?: number | null }> }) => {
+      const nextSet = new Set<number>();
+      let minIdx = Number.POSITIVE_INFINITY;
+      for (const item of viewableItems) {
+        if (typeof item.index === 'number') {
+          nextSet.add(item.index);
+          if (item.index < minIdx) minIdx = item.index;
+        }
+      }
+      viewableCueSetRef.current = nextSet;
+      if (Number.isFinite(minIdx)) {
+        topVisibleCueIndexRef.current = minIdx;
+      }
+    }
+  ).current;
+
+  const handleTranscriptScroll = useCallback((e: NativeSyntheticEvent<NativeScrollEvent>) => {
+    liveScrollOffsetYRef.current = Math.max(0, e.nativeEvent.contentOffset.y);
+  }, []);
+
+  /**
+   * 进入篇目时立刻将虚拟化 FlatList 定位到上次退出时的准确位置（0ms 无跳转动画），
+   * 彻底告别「进度已在 3 分钟、打开却停在第 1 段，点开始后又猛滚到底部」的割裂感。
+   */
+  const attemptRestoreInitialScroll = useCallback(() => {
+    if (!episode || episode.cues.length === 0) return;
+    if (initialScrollRestoredForEpRef.current === episode.id) return;
+    const savedTop =
+      typeof restoredUiState?.topVisibleCueIndex === 'number'
+        ? Math.max(0, Math.min(restoredUiState.topVisibleCueIndex, episode.cues.length - 1))
+        : restoredUiState && restoredUiState.activeCueIndex > 0
+          ? Math.max(0, Math.min(restoredUiState.activeCueIndex - 1, episode.cues.length - 1))
+          : 0;
+    const savedOffsetY =
+      typeof restoredUiState?.scrollOffsetY === 'number' && restoredUiState.scrollOffsetY > 0
+        ? restoredUiState.scrollOffsetY
+        : 0;
+
+    initialScrollRestoredForEpRef.current = episode.id;
+    topVisibleCueIndexRef.current = savedTop;
+    liveScrollOffsetYRef.current = savedOffsetY;
+
+    if (savedTop === 0 && savedOffsetY <= 4) return;
+    requestAnimationFrame(() => {
+      const list = listRef.current;
+      if (!list) return;
+      if (savedOffsetY > 4) {
+        list.scrollToOffset({ offset: savedOffsetY, animated: false });
+      }
+      if (savedTop > 0) {
+        try {
+          list.scrollToIndex({ index: savedTop, viewPosition: 0.04, animated: false });
+        } catch {
+          // onScrollToIndexFailed 会自动接力定位
+        }
+      }
+    });
+  }, [episode, restoredUiState]);
+
+  useEffect(() => {
+    initialScrollRestoredForEpRef.current = null;
+  }, [episode?.id]);
 
   useFocusEffect(
     useCallback(() => {
@@ -335,14 +717,11 @@ export function MiraaReaderScreen({ studio, onAttachText }: MiraaReaderScreenPro
       .catch(() => undefined);
   }, []);
 
-  useEffect(() => {
-    reloadUnfamiliarHighlights();
-  }, [episode?.id, reloadUnfamiliarHighlights]);
-
+  // 聚焦会覆盖首次挂载，避免同时查询两遍生词库。
   useFocusEffect(
     useCallback(() => {
       reloadUnfamiliarHighlights();
-    }, [reloadUnfamiliarHighlights])
+    }, [episode?.id, reloadUnfamiliarHighlights])
   );
 
   useEffect(() => {
@@ -354,14 +733,33 @@ export function MiraaReaderScreen({ studio, onAttachText }: MiraaReaderScreenPro
     };
   }, [reloadUnfamiliarHighlights]);
 
-  // 自动滚屏到当前句
+  // 播放自动跟屏：仅在播放过程中切换到新句、或当前播报句不在屏幕可视区时平滑居中，
+  // 避免刚进入就已在目标句附近时点播放被强行大幅度拉动
   useEffect(() => {
-    if (!prefs.autoScroll || !isPlaying) return;
-    const y = cueOffsetsRef.current.get(snapshot.activeCueIndex);
-    if (y !== undefined) {
-      scrollRef.current?.scrollTo({ y: Math.max(0, y - 90), animated: true });
+    const justStartedPlaying = isPlaying && !wasPlayingRef.current;
+    wasPlayingRef.current = isPlaying;
+    if (!prefs.autoScroll || !isPlaying || totalCues === 0) return;
+
+    const targetIdx = Math.max(0, Math.min(snapshot.activeCueIndex, totalCues - 1));
+    const cueChanged = targetIdx !== prevPlayedCueIdxRef.current;
+    prevPlayedCueIdxRef.current = targetIdx;
+
+    if (justStartedPlaying && viewableCueSetRef.current.has(targetIdx)) {
+      return;
     }
-  }, [isPlaying, prefs.autoScroll, snapshot.activeCueIndex]);
+    if (!cueChanged && viewableCueSetRef.current.has(targetIdx)) {
+      return;
+    }
+    try {
+      listRef.current?.scrollToIndex({
+        index: targetIdx,
+        viewPosition: 0.28,
+        animated: true,
+      });
+    } catch {
+      // 由 onScrollToIndexFailed 兜底
+    }
+  }, [isPlaying, prefs.autoScroll, snapshot.activeCueIndex, totalCues]);
 
   // 切换字幕模式：(英) / (英+中) / (盲听)
   const handleSelectCaptionMode = useCallback(
@@ -457,14 +855,14 @@ export function MiraaReaderScreen({ studio, onAttachText }: MiraaReaderScreenPro
         setBlindPeekCueId((curr) => (curr === cue.id ? null : cue.id));
       }
       if (cueIndex !== activeCueIdx) {
-        studio.setMode('listen');
-        studio.seekToCue(cueIndex);
+        setMode('listen');
+        seekToCue(cueIndex);
         return;
       }
-      studio.setMode('listen');
-      studio.seekToWord(cueIndex, tokenIndex, isPlaying);
+      setMode('listen');
+      seekToWord(cueIndex, tokenIndex, isPlaying);
     },
-    [activeCueIdx, captionMode, isPlaying, studio]
+    [activeCueIdx, captionMode, isPlaying, seekToCue, seekToWord, setMode]
   );
 
   // 长按单词：弹出全 App 唯一「统一查词卡 Sheet」（释义卡片）
@@ -472,7 +870,7 @@ export function MiraaReaderScreen({ studio, onAttachText }: MiraaReaderScreenPro
     (cue: SubtitleCue, cueIndex: number, token: WordTimingToken) => {
       const word = token.normalizedWord ?? normalizeTokenWord(token.text);
       if (!word) return;
-      if (isPlaying) studio.togglePlay();
+      if (isPlaying) togglePlay();
       hapticSelection();
       openWordSheet({
         word,
@@ -481,19 +879,19 @@ export function MiraaReaderScreen({ studio, onAttachText }: MiraaReaderScreenPro
         source: 'miraa_subtitle',
         occurrenceCount: countWordOccurrences(word),
         onJumpToContext: () => {
-          studio.setMode('listen');
-          studio.seekToCue(cueIndex);
+          setMode('listen');
+          seekToCue(cueIndex);
         },
       });
     },
-    [countWordOccurrences, isPlaying, openWordSheet, studio]
+    [countWordOccurrences, isPlaying, openWordSheet, seekToCue, setMode, togglePlay]
   );
 
   // 长按句子后的「问 AI」解析：以查词卡片式可收起底部 Sheet 弹出展示，并落库到 cue.aiGrammarNote 方便随时再次打开
   const handleExplainCue = useCallback(
     async (cue: SubtitleCue, forceRegenerate = false) => {
       setActionCueId(null);
-      if (isPlaying) studio.togglePlay();
+      if (isPlaying) togglePlay();
       setExplainSheetCue(cue);
 
       const existing = aiNotes[cue.id] ?? cue.aiGrammarNote;
@@ -522,15 +920,15 @@ export function MiraaReaderScreen({ studio, onAttachText }: MiraaReaderScreenPro
           const nextCues = episode.cues.map((c) =>
             c.id === cue.id ? { ...c, aiGrammarNote: note } : c
           );
-          void studio.updateEpisodeCues(nextCues);
+          void updateEpisodeCues(nextCues);
         }
       } catch (err: unknown) {
-        studio.showToast(describeAiError(err));
+        showToast(describeAiError(err));
       } finally {
         setExplainingCueId(null);
       }
     },
-    [aiNotes, episode, explainingCueId, isPlaying, studio]
+    [aiNotes, episode, explainingCueId, isPlaying, showToast, togglePlay, updateEpisodeCues]
   );
 
   const handleFavoriteCue = useCallback(
@@ -545,9 +943,9 @@ export function MiraaReaderScreen({ studio, onAttachText }: MiraaReaderScreenPro
         content: cue.enText,
         translation: cue.zhText,
       });
-      studio.showToast('已收藏到「我的 → 词本 → 收藏句」');
+      showToast('已收藏到「我的 → 词本 → 收藏句」');
     },
-    [addFavorite, episode?.title, studio]
+    [addFavorite, episode?.title, showToast]
   );
 
   // 胶囊选项：顶栏字幕模式
@@ -617,6 +1015,84 @@ export function MiraaReaderScreen({ studio, onAttachText }: MiraaReaderScreenPro
     [prefs.rate, studio]
   );
 
+  const handlePressCueCard = useCallback(
+    (cue: SubtitleCue, cueIndex: number, isActiveCue: boolean) => {
+      setActionCueId(null);
+      if (captionMode === 'blind') {
+        setBlindPeekCueId((curr) => (curr === cue.id ? null : cue.id));
+      }
+      if (!isActiveCue) {
+        setMode('listen');
+        seekToCue(cueIndex);
+      }
+    },
+    [captionMode, seekToCue, setMode]
+  );
+
+  const handleLongPressCueCard = useCallback((cueId: string) => {
+    hapticSelection();
+    setActionCueId((curr) => (curr === cueId ? null : cueId));
+  }, []);
+
+  const handleEchoCueCard = useCallback(
+    (cueIndex: number) => {
+      setActionCueId(null);
+      void openEcho(cueIndex);
+    },
+    [openEcho]
+  );
+
+  const renderCueItem = useCallback(
+    ({ item: cue, index: cueIndex }: { item: SubtitleCue; index: number }) => {
+      const isActiveCue = cueIndex === activeCueIdx;
+      const isPastCue = cueIndex < activeCueIdx;
+      const isBlindHidden = captionMode === 'blind' && blindPeekCueId !== cue.id;
+      const showActionBar = actionCueId === cue.id;
+      const note = aiNotes[cue.id] ?? cue.aiGrammarNote;
+      return (
+        <MiraaCueItem
+          cue={cue}
+          cueIndex={cueIndex}
+          isActiveCue={isActiveCue}
+          isPastCue={isPastCue}
+          activeTokenIndex={isActiveCue ? activeTokenIndex : -1}
+          captionMode={captionMode}
+          isBlindHidden={isBlindHidden}
+          showActionBar={showActionBar}
+          note={note}
+          isExplaining={explainingCueId === cue.id}
+          unfamiliarWordIds={unfamiliarWordIds}
+          theme={theme}
+          onPressCue={handlePressCueCard}
+          onLongPressCue={handleLongPressCueCard}
+          onTapWord={handleTapWord}
+          onLongPressWord={handleLongPressWord}
+          onEchoCue={handleEchoCueCard}
+          onExplainCue={handleExplainCue}
+          onFavoriteCue={handleFavoriteCue}
+        />
+      );
+    },
+    [
+      actionCueId,
+      activeCueIdx,
+      activeTokenIndex,
+      aiNotes,
+      blindPeekCueId,
+      captionMode,
+      explainingCueId,
+      handleEchoCueCard,
+      handleExplainCue,
+      handleFavoriteCue,
+      handleLongPressCueCard,
+      handleLongPressWord,
+      handlePressCueCard,
+      handleTapWord,
+      theme,
+      unfamiliarWordIds,
+    ]
+  );
+
   if (episode === null) return null;
 
   const hasMediaDuration = snapshot.sourceKind === 'media' && snapshot.durationMs > 0;
@@ -641,7 +1117,7 @@ export function MiraaReaderScreen({ studio, onAttachText }: MiraaReaderScreenPro
     >
       {/* ================= 顶栏固定高 48px：← | 标题 | [英+中 ⌄] ================= */}
       <View style={styles.topBar}>
-        <Pressable hitSlop={8} style={styles.topBackBtn} onPress={studio.closeEpisode}>
+        <Pressable hitSlop={8} style={styles.topBackBtn} onPress={handleBackClose}>
           <LineIcon name="arrow-left" size={20} color={theme.textPrimary} />
         </Pressable>
 
@@ -691,17 +1167,23 @@ export function MiraaReaderScreen({ studio, onAttachText }: MiraaReaderScreenPro
         />
       </View>
 
-      {/* 可折叠视频画面（仅视频素材） */}
-      {episode.mediaType === 'video' && studio.videoPlayer !== null && (
+      {/* 可折叠视频画面（进入首帧即固定占位，避免视频延迟挂载把正文往下顶跳） */}
+      {episode.mediaType === 'video' && episode.localUriOrUrl.length > 0 && (
         <View style={styles.videoSection}>
           {!videoCollapsed && (
             <View style={styles.videoWrap}>
-              <VideoView
-                player={studio.videoPlayer}
-                style={styles.videoView}
-                contentFit="contain"
-                nativeControls
-              />
+              {studio.videoPlayer !== null ? (
+                <VideoView
+                  player={studio.videoPlayer}
+                  style={styles.videoView}
+                  contentFit="contain"
+                  nativeControls
+                />
+              ) : (
+                <View style={[styles.videoView, styles.videoPlaceholder]}>
+                  <ActivityIndicator size="small" color="#FFFFFF" />
+                </View>
+              )}
             </View>
           )}
           <Pressable
@@ -720,7 +1202,7 @@ export function MiraaReaderScreen({ studio, onAttachText }: MiraaReaderScreenPro
         </View>
       )}
 
-      {/* ================= 字幕流（点句跳播 / 点词查词 / 长按浮出跟读问AI收藏） ================= */}
+      {/* ================= 虚拟化字幕流（零卡顿首屏 + 1:1 离开位置还原） ================= */}
       {totalCues === 0 ? (
         <ScrollView contentContainerStyle={styles.emptyBox}>
           <Text style={{ color: theme.textSecondary, fontSize: 14, textAlign: 'center', lineHeight: 22 }}>
@@ -747,237 +1229,42 @@ export function MiraaReaderScreen({ studio, onAttachText }: MiraaReaderScreenPro
           />
         </ScrollView>
       ) : (
-        <ScrollView
-          ref={scrollRef}
+        <FlatList
+          key={episode.id}
+          ref={listRef}
+          data={episode.cues}
+          keyExtractor={(item) => item.id}
+          renderItem={renderCueItem}
           contentContainerStyle={styles.transcriptScroll}
           showsVerticalScrollIndicator={false}
+          initialNumToRender={8}
+          maxToRenderPerBatch={5}
+          updateCellsBatchingPeriod={40}
+          windowSize={7}
+          removeClippedSubviews={Platform.OS === 'android'}
+          scrollEventThrottle={64}
+          onScroll={handleTranscriptScroll}
           onScrollBeginDrag={() => setActionCueId(null)}
-        >
-          {episode.cues.map((cue, cueIndex) => {
-            const isActiveCue = cueIndex === activeCueIdx;
-            const isPastCue = cueIndex < activeCueIdx;
-            const isBlindHidden = captionMode === 'blind' && blindPeekCueId !== cue.id;
-            const showActionBar = actionCueId === cue.id;
-            const tokens = cue.wordTokens ?? tokenizeWithSpans(cue.enText).map((s) => s.token);
-            const note = aiNotes[cue.id] ?? cue.aiGrammarNote;
-
-            return (
-              <View
-                key={cue.id}
-                onLayout={(e) => cueOffsetsRef.current.set(cueIndex, e.nativeEvent.layout.y)}
-              >
-                {/* 长按该句时在上方浮出 3 颗等高独立胶囊：(跟读) (问 AI) (收藏) */}
-                {showActionBar && (
-                  <View style={styles.cueActionRow}>
-                    <Pressable
-                      hitSlop={4}
-                      style={[
-                        styles.cueActionPill,
-                        floatingShadow(theme),
-                        { backgroundColor: theme.mint, borderColor: theme.accent },
-                      ]}
-                      onPress={() => {
-                        setActionCueId(null);
-                        void studio.openEcho(cueIndex);
-                      }}
-                    >
-                      <LineIcon name="mic" size={14} color={theme.onMint} />
-                      <Text style={[styles.cueActionText, { color: theme.onMint }]}>跟读</Text>
-                    </Pressable>
-
-                    <Pressable
-                      hitSlop={4}
-                      style={[
-                        styles.cueActionPill,
-                        floatingShadow(theme),
-                        { backgroundColor: theme.card, borderColor: theme.cardBorder },
-                      ]}
-                      onPress={() => void handleExplainCue(cue)}
-                    >
-                      <LineIcon name="message-circle" size={14} color={theme.accent} />
-                      <Text style={[styles.cueActionText, { color: theme.textPrimary }]}>问 AI</Text>
-                    </Pressable>
-
-                    <Pressable
-                      hitSlop={4}
-                      style={[
-                        styles.cueActionPill,
-                        floatingShadow(theme),
-                        { backgroundColor: theme.card, borderColor: theme.cardBorder },
-                      ]}
-                      onPress={() => void handleFavoriteCue(cue)}
-                    >
-                      <LineIcon name="star" size={14} color={theme.semantic.lemon.fg} />
-                      <Text style={[styles.cueActionText, { color: theme.textPrimary }]}>收藏</Text>
-                    </Pressable>
-                  </View>
-                )}
-
-                <Pressable
-                  onPress={() => {
-                    setActionCueId(null);
-                    if (captionMode === 'blind') {
-                      setBlindPeekCueId((curr) => (curr === cue.id ? null : cue.id));
-                    }
-                    if (!isActiveCue) {
-                      studio.setMode('listen');
-                      studio.seekToCue(cueIndex);
-                    }
-                  }}
-                  onLongPress={() => {
-                    hapticSelection();
-                    setActionCueId((curr) => (curr === cue.id ? null : cue.id));
-                  }}
-                  delayLongPress={260}
-                  style={[
-                    styles.cueCard,
-                    isActiveCue && {
-                      backgroundColor: theme.accentSoft,
-                    },
-                  ]}
-                >
-                  {isActiveCue && (
-                    <View style={[styles.activeCueBar, { backgroundColor: theme.accent }]} />
-                  )}
-
-                  <View style={styles.cueInner}>
-                    {isBlindHidden ? (
-                      <View style={[styles.blindBar, { backgroundColor: theme.sunken }]}>
-                        <LineIcon name="headphones" size={14} color={theme.textTertiary} />
-                        <Text style={{ color: theme.textTertiary, fontSize: 13 }}>
-                          盲听中 · 轻点偷看本句
-                        </Text>
-                      </View>
-                    ) : (
-                      <View style={styles.wordsFlow}>
-                        {tokens.map((token, tokenIndex) => {
-                          const norm = token.normalizedWord;
-                          const isActWord = isActiveCue && activeTokenIndex === tokenIndex;
-                          // 仅对用户标记过「不熟悉度 > 0」的单词做高亮
-                          const isKeyWord =
-                            norm !== undefined && unfamiliarWordIds.has(normalizeSpellingKey(norm));
-                          const rubyParts = parseRubyParts(token.text);
-
-                          let bg = 'transparent';
-                          let fg = isActiveCue
-                            ? theme.textPrimary
-                            : isPastCue
-                              ? theme.textTertiary
-                              : theme.textSecondary;
-
-                          if (isActWord) {
-                            bg = theme.mint;
-                            fg = theme.onMint;
-                          } else if (isKeyWord) {
-                            bg = theme.semantic.lemon.bg;
-                            fg = theme.semantic.lemon.fg;
-                          }
-
-                          return (
-                            <Pressable
-                              key={String(tokenIndex)}
-                              hitSlop={2}
-                              onPress={() => handleTapWord(cue, cueIndex, tokenIndex)}
-                              onLongPress={() => handleLongPressWord(cue, cueIndex, token)}
-                              delayLongPress={260}
-                              style={[
-                                styles.tokenPill,
-                                { backgroundColor: bg },
-                              ]}
-                            >
-                              {rubyParts ? (
-                                <View style={styles.rubyRow}>
-                                  {rubyParts.map((part, pIdx) =>
-                                    part.reading ? (
-                                      <View key={pIdx} style={styles.rubyCol}>
-                                        <Text style={[styles.furigana, { color: theme.accent }]}>
-                                          {part.reading}
-                                        </Text>
-                                        <Text
-                                          style={[
-                                            styles.wordText,
-                                            isActiveCue && styles.wordTextActive,
-                                            { color: fg },
-                                          ]}
-                                        >
-                                          {part.base}
-                                        </Text>
-                                      </View>
-                                    ) : (
-                                      <Text
-                                        key={pIdx}
-                                        style={[
-                                          styles.wordText,
-                                          isActiveCue && styles.wordTextActive,
-                                          { color: fg },
-                                        ]}
-                                      >
-                                        {part.base}
-                                      </Text>
-                                    )
-                                  )}
-                                </View>
-                              ) : (
-                                <Text
-                                  style={[
-                                    styles.wordText,
-                                    isActiveCue && styles.wordTextActive,
-                                    { color: fg },
-                                  ]}
-                                >
-                                  {token.text}
-                                </Text>
-                              )}
-                            </Pressable>
-                          );
-                        })}
-                      </View>
-                    )}
-
-                    {captionMode === 'bilingual' && cue.zhText ? (
-                      <Text
-                        style={[
-                          styles.zhText,
-                          { color: isPastCue ? theme.textTertiary : theme.textSecondary },
-                        ]}
-                      >
-                        {cue.zhText}
-                      </Text>
-                    ) : null}
-
-                    {/* 已生成 AI 精讲时仅展示轻量入口胶囊，点击即以查词卡片式弹窗展开/随时收起，绝不永久占用阅读正文 */}
-                    {note || explainingCueId === cue.id ? (
-                      <Pressable
-                        hitSlop={4}
-                        style={[
-                          styles.aiNoteChip,
-                          {
-                            backgroundColor: theme.semantic.lilac.bg,
-                            borderColor: theme.cardBorder,
-                          },
-                        ]}
-                        onPress={() => {
-                          hapticSelection();
-                          void handleExplainCue(cue, false);
-                        }}
-                      >
-                        {explainingCueId === cue.id ? (
-                          <ActivityIndicator size="small" color={theme.semantic.lilac.fg} />
-                        ) : (
-                          <LineIcon name="message-circle" size={12} color={theme.semantic.lilac.fg} />
-                        )}
-                        <Text style={[styles.aiNoteChipText, { color: theme.semantic.lilac.fg }]}>
-                          {explainingCueId === cue.id ? '正在生成 AI 精讲…' : '查看 AI 精讲'}
-                        </Text>
-                        <LineIcon name="chevron-right" size={12} color={theme.semantic.lilac.fg} />
-                      </Pressable>
-                    ) : null}
-                  </View>
-                </Pressable>
-              </View>
-            );
-          })}
-        </ScrollView>
+          onLayout={attemptRestoreInitialScroll}
+          onContentSizeChange={attemptRestoreInitialScroll}
+          viewabilityConfig={viewabilityConfigRef.current}
+          onViewableItemsChanged={handleViewableItemsChanged}
+          onScrollToIndexFailed={(info) => {
+            const approxOffset = Math.max(0, info.averageItemLength * info.index);
+            listRef.current?.scrollToOffset({ offset: approxOffset, animated: false });
+            setTimeout(() => {
+              try {
+                listRef.current?.scrollToIndex({
+                  index: Math.min(info.index, Math.max(0, episode.cues.length - 1)),
+                  viewPosition: 0.08,
+                  animated: false,
+                });
+              } catch {
+                // ignore
+              }
+            }, 60);
+          }}
+        />
       )}
 
       {/* ================= 跟读状态浮层胶囊（播放坞正上方，等高轻盈，不弹大窗 — §5.5） ================= */}
@@ -1254,6 +1541,11 @@ const styles = StyleSheet.create({
     width: '100%',
     height: 184,
   },
+  videoPlaceholder: {
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: '#111822',
+  },
   collapseChip: {
     height: 26,
     paddingHorizontal: 12,
@@ -1272,7 +1564,9 @@ const styles = StyleSheet.create({
     paddingHorizontal: 20,
     paddingTop: 8,
     paddingBottom: 20,
-    gap: 12,
+  },
+  cueItemWrap: {
+    marginBottom: 12,
   },
   cueActionRow: {
     flexDirection: 'row',

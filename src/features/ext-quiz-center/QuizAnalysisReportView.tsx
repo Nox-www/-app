@@ -2,11 +2,12 @@
  * src/features/ext-quiz-center/QuizAnalysisReportView.tsx
  * --------------------------------------------------------
  * 单次测验分析报告共用组件（实时测验结束后 + 历史测验点开查看 100% 共用）：
- *   1. 整体错误率卡片（方案 A 综合加权错误率 + 首轮冷测错误率 + 轮次收敛轨迹 + 4 格统计）
- *   2. 自动触发 AI 诊断总结框（当前接入可插拔外部 AI 预留框架，0ms 展示压缩数据包状态，接外部接口后自动流式呈现）
- *   3. 重点关注单词（顽固错词排行、错轮标签、典型错拼/误选对照、发音/查词、一键全加星标、重点词闪卡、加入明日加餐）
- *   4. 错因画像（拼写错误类型分布 / 选择题易混词对）+ 答题节奏与「隐性卡壳词」
- *   5. 底部操作栏：主按钮 + 次按钮（有错词时主按钮「重测本轮错词」+ 次按钮「AI 推荐下一测」）
+ *   - 顶部紧凑成绩与微动作总览卡（方案 A 综合加权错误率 + 4 项关键指标 + 微动作速览）
+ *   - 3 栏分 tab 轻量布局（AI 诊断 / 重点词 / 串联短文），彻底告别 5 屏超长文字堆砌：
+ *       1) AI 诊断：自动清洗技术字段名、默认精简摘要（可展开全文）、编号折叠手风琴薄弱模式、分条行动建议与错因分布
+ *       2) 重点词：支持 全部 / 错词 / 听音辅助 / 卡壳删改 筛选，单行紧凑展示，按需展开 AI 助记/辨析/例句与完整小动作轨迹
+ *       3) 串联短文：错词高亮可点读/长按查词，译文默认收起按需展开
+ *   - 底部固定操作栏：主按钮「重测本场/本轮错词」+ 次按钮「AI 推荐下一测」
  */
 
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
@@ -72,6 +73,71 @@ export interface QuizAnalysisReportViewProps {
   onExit?: () => void;
 }
 
+type ReportTabKey = 'diagnosis' | 'words' | 'story';
+type WordFilterKey = 'all' | 'wrong' | 'audio_hint' | 'slow';
+
+/** 展示层文本润色：将外部 Bot 偶发带出的协议字段名转为易读中文，并剔除无用技术说明句（绝不改写原始存储） */
+export function cleanAiProseForDisplay(raw: string): string {
+  if (!raw) return '';
+  let text = raw
+    .replace(/batch_lookup_words\s*为空[。；;，,\s]*/gi, '')
+    .replace(/本次请求的\s*options\.generate_audio[^。]*review_mix_audio_path[^。]*[。]?/gi, '')
+    .replace(/本次不生成复习音频[。]?/g, '')
+    .replace(/\(quiz_kind\s*=\s*normal[,，\s]*/gi, '（')
+    .replace(/\(quiz_kind\s*=\s*diagnostic[,，\s]*/gi, '（综合诊断，')
+    .replace(/quiz_kind\s*=\s*normal/gi, '普通测验')
+    .replace(/quiz_kind\s*=\s*diagnostic/gi, '综合诊断考')
+    .replace(/\bword_traces\b/gi, '答题轨迹')
+    .replace(/\bwrong_words\b/gi, '错词列表')
+    .replace(/\baudio_hint_correct\b/gi, '听音后拼对')
+    .replace(/\bclean_correct\b/gi, '独立拼对')
+    .replace(/\bslow_words\b/gi, '卡壳词')
+    .replace(/\baudio_hint_words\b/gi, '听音提示词')
+    .replace(/\bhistory_wrong_count\b/gi, '历史错次')
+    .replace(/\breview_mix_audio_path\b/gi, '复习音频')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+  // 清理残余空括号
+  text = text.replace(/[（(]\s*[）)]/g, '').trim();
+  return text;
+}
+
+/** 将长段薄弱模式拆为「1 行精炼标题 + 可折叠详情」，避免大段灰块刷屏 */
+export function splitWeakPatternItem(raw: string): { title: string; detail: string } {
+  const cleaned = cleanAiProseForDisplay(raw);
+  if (!cleaned) return { title: '', detail: '' };
+  const periodIdx = cleaned.search(/[。！？；]/);
+  if (periodIdx > 0 && periodIdx <= 34) {
+    const title = cleaned.slice(0, periodIdx).trim();
+    const detail = cleaned.slice(periodIdx + 1).trim();
+    return { title, detail };
+  }
+  const colonIdx = cleaned.search(/[：:]/);
+  if (colonIdx > 0 && colonIdx <= 28) {
+    const title = cleaned.slice(0, colonIdx).trim();
+    const detail = cleaned.slice(colonIdx + 1).trim();
+    return { title, detail };
+  }
+  if (cleaned.length <= 34) {
+    return { title: cleaned, detail: '' };
+  }
+  return {
+    title: cleaned.slice(0, 30).trim() + '…',
+    detail: cleaned,
+  };
+}
+
+/** 将长段下步计划切分为简洁可读的行动条目 */
+export function splitPlanBullets(raw: string): string[] {
+  const cleaned = cleanAiProseForDisplay(raw);
+  if (!cleaned) return [];
+  const pieces = cleaned
+    .split(/(?<=[。！？；])\s*|\n+/)
+    .map((s) => s.replace(/^[\d一二三四五六七八九十]+[.、)\s]+/, '').trim())
+    .filter((s) => s.length >= 4);
+  return pieces.length > 0 ? pieces : [cleaned];
+}
+
 export function QuizAnalysisReportView({
   record,
   presentation,
@@ -98,8 +164,16 @@ export function QuizAnalysisReportView({
     mode: 'unconfigured',
     displayName: '外部 AI 助教',
   });
-  const [showStoryZh, setShowStoryZh] = useState(true);
-  const [expandedTraceIds, setExpandedTraceIds] = useState<Record<string, boolean>>({});
+
+  // 紧凑分栏与折叠状态
+  const [activeTab, setActiveTab] = useState<ReportTabKey>('diagnosis');
+  const [wordFilter, setWordFilter] = useState<WordFilterKey>('all');
+  const [roundsExpanded, setRoundsExpanded] = useState(record.rounds.length > 1);
+  const [summaryExpanded, setSummaryExpanded] = useState(false);
+  const [planExpanded, setPlanExpanded] = useState(false);
+  const [expandedWeakIdx, setExpandedWeakIdx] = useState<Record<number, boolean>>({});
+  const [expandedWordIds, setExpandedWordIds] = useState<Record<string, boolean>>({});
+  const [showStoryZh, setShowStoryZh] = useState(false);
   const [aiBusyNext, setAiBusyNext] = useState(false);
   const [compactPayload, setCompactPayload] = useState<CompactAiReportPayload>(() =>
     buildCompactAiReportPayload(record)
@@ -125,7 +199,7 @@ export function QuizAnalysisReportView({
     };
   }, [record.id, record.updatedAt]);
 
-  // 自动触发 AI 总结框架（0ms 本地数据先出；已配置 Grok Bot Webhook 则按 v1.1 协议异步提交并 10/18/30/48/70s 轮询）
+  // 自动触发 AI 总结框架
   useEffect(() => {
     let alive = true;
     const ctrl = new AbortController();
@@ -275,28 +349,47 @@ export function QuizAnalysisReportView({
     () => summarizeQuizBehaviors(record.wordOutcomes),
     [record.wordOutcomes]
   );
-  const microNoteworthyCorrectWords = useMemo(() => {
-    const seen = new Set<string>();
-    const list: QuizWordOutcome[] = [];
-    for (const item of behaviorSummary.audioHintCorrectWords) {
-      if (!seen.has(item.wordId)) {
-        seen.add(item.wordId);
-        list.push(item);
-      }
-    }
-    for (const item of behaviorSummary.hesitantRevisedWords) {
-      if (!seen.has(item.wordId)) {
-        seen.add(item.wordId);
-        list.push(item);
-      }
-    }
-    return list.slice(0, 20);
-  }, [behaviorSummary]);
 
-  const toggleWordTrace = useCallback((wordId: string) => {
-    hapticSelection();
-    setExpandedTraceIds((prev) => ({ ...prev, [wordId]: !prev[wordId] }));
-  }, []);
+  // 全部需要关注的词（错词 + 听音提示答对词 + 犹豫删改/卡壳词），统一在「重点词」Tab 分类筛选
+  const unifiedWatchWords = useMemo(() => {
+    const map = new Map<string, QuizWordOutcome>();
+    for (const w of focusWords) map.set(w.wordId, w);
+    for (const w of behaviorSummary.audioHintCorrectWords) {
+      if (!map.has(w.wordId)) map.set(w.wordId, w);
+    }
+    for (const w of behaviorSummary.hesitantRevisedWords) {
+      if (!map.has(w.wordId)) map.set(w.wordId, w);
+    }
+    for (const w of slowWords) {
+      if (!map.has(w.wordId)) map.set(w.wordId, w);
+    }
+    return Array.from(map.values());
+  }, [behaviorSummary.audioHintCorrectWords, behaviorSummary.hesitantRevisedWords, focusWords, slowWords]);
+
+  const audioHintWatchWords = useMemo(
+    () =>
+      unifiedWatchWords.filter(
+        (w) => w.audioPlayedBeforeSubmit || (w.audioPlayCount ?? 0) > 0
+      ),
+    [unifiedWatchWords]
+  );
+
+  const slowOrHesitantWatchWords = useMemo(() => {
+    const slowIdSet = new Set(slowWords.map((w) => w.wordId));
+    return unifiedWatchWords.filter(
+      (w) =>
+        slowIdSet.has(w.wordId) ||
+        (w.backspaceCount ?? 0) >= 2 ||
+        (w.thinkBeforeTypeMs ?? 0) >= 4000
+    );
+  }, [slowWords, unifiedWatchWords]);
+
+  const displayedWords = useMemo(() => {
+    if (wordFilter === 'wrong') return focusWords;
+    if (wordFilter === 'audio_hint') return audioHintWatchWords;
+    if (wordFilter === 'slow') return slowOrHesitantWatchWords;
+    return unifiedWatchWords;
+  }, [audioHintWatchWords, focusWords, slowOrHesitantWatchWords, unifiedWatchWords, wordFilter]);
 
   const errorBreakdown = useMemo(
     () => (record.mode === 'spelling' ? summarizeErrorBreakdown(record.wordOutcomes) : []),
@@ -329,16 +422,75 @@ export function QuizAnalysisReportView({
   }, [aiResult]);
 
   const extraAiWordDetails = useMemo(() => {
-    const focusSpellings = new Set(focusWords.map((w) => w.spelling.trim().toLowerCase()));
+    const watchSpellings = new Set(unifiedWatchWords.map((w) => w.spelling.trim().toLowerCase()));
     return (aiResult?.wordDetails ?? []).filter(
-      (d) => d.word && !focusSpellings.has(d.word.trim().toLowerCase())
+      (d) => d.word && !watchSpellings.has(d.word.trim().toLowerCase())
     );
+  }, [aiResult?.wordDetails, unifiedWatchWords]);
+
+  const cleanedSummary = useMemo(
+    () => cleanAiProseForDisplay(aiResult?.summary ?? ''),
+    [aiResult?.summary]
+  );
+
+  const parsedWeakItems = useMemo(
+    () => (aiResult?.weaknessPatterns ?? []).map(splitWeakPatternItem).filter((w) => w.title.length > 0),
+    [aiResult?.weaknessPatterns]
+  );
+
+  const parsedPlanBullets = useMemo(
+    () => splitPlanBullets(aiResult?.nextActionTip ?? ''),
+    [aiResult?.nextActionTip]
+  );
+
+  const hasStory = Boolean(aiResult?.status === 'ready' && aiResult.shortStory?.contentEn);
+  const highlightWordSet = useMemo(() => {
+    const set = new Set<string>();
+    for (const w of focusWords) set.add(w.spelling.trim().toLowerCase());
+    for (const d of aiResult?.wordDetails ?? []) {
+      if (d.word) set.add(d.word.trim().toLowerCase());
+    }
+    return set;
   }, [aiResult?.wordDetails, focusWords]);
+
+  // 若切换记录后没有短文且当前停在 story，自动切回 diagnosis
+  useEffect(() => {
+    if (activeTab === 'story' && !hasStory) {
+      setActiveTab('diagnosis');
+    }
+  }, [activeTab, hasStory]);
 
   const hasNewerRoundsForAi =
     aiResult?.status === 'ready' &&
     typeof aiResult.submittedRoundCount === 'number' &&
     record.rounds.length > aiResult.submittedRoundCount;
+
+  const toggleWordExpand = useCallback((wordId: string) => {
+    hapticSelection();
+    setExpandedWordIds((prev) => ({ ...prev, [wordId]: !prev[wordId] }));
+  }, []);
+
+  const toggleWeakExpand = useCallback((idx: number) => {
+    hapticSelection();
+    setExpandedWeakIdx((prev) => ({ ...prev, [idx]: !prev[idx] }));
+  }, []);
+
+  const allWeakExpanded =
+    parsedWeakItems.length > 0 &&
+    parsedWeakItems.every((item, idx) => !item.detail || Boolean(expandedWeakIdx[idx]));
+
+  const handleToggleAllWeak = () => {
+    hapticSelection();
+    if (allWeakExpanded) {
+      setExpandedWeakIdx({});
+    } else {
+      const next: Record<number, boolean> = {};
+      parsedWeakItems.forEach((item, idx) => {
+        if (item.detail) next[idx] = true;
+      });
+      setExpandedWeakIdx(next);
+    }
+  };
 
   const handleToggleStar = async (wordId: string) => {
     hapticSelection();
@@ -358,7 +510,7 @@ export function QuizAnalysisReportView({
       for (const item of targets) next[item.wordId] = true;
       return next;
     });
-    showToast(`已将 ${targets.length} 个重点词加入星标`);
+    showToast(`已将 ${targets.length} 个错词加入星标`);
   };
 
   const handleAddTomorrowExtra = async (wordId: string, spelling: string) => {
@@ -393,86 +545,161 @@ export function QuizAnalysisReportView({
   };
 
   const errPct = record.metrics.weightedErrorPct;
+  const accuracyPct = Math.max(0, Math.round((100 - errPct) * 10) / 10);
   const errColor =
     errPct <= 15 ? theme.success : errPct <= 40 ? theme.warning : theme.danger;
 
   const isAllCleared =
     presentation === 'post_round' && lastRoundWrongCount === 0 && record.metrics.finalRoundWrong === 0;
 
-  return (
-    <View style={[styles.wrap, { backgroundColor: theme.bg }]}>
-      <ScrollView contentContainerStyle={styles.scrollBody} showsVerticalScrollIndicator={false}>
-        {/* 顶栏场次摘要 */}
-        <View style={styles.titleBlock}>
-          <View style={styles.badgeRow}>
-            <View
+  const cleanCorrectCount = Math.max(
+    0,
+    record.metrics.totalWords -
+      record.metrics.firstRoundWrong -
+      behaviorSummary.audioHintCorrectWords.length
+  );
+
+  // 渲染英文串联短文：把本场错词高亮为可点击跟读 / 长按查词的柔和胶囊
+  const renderInteractiveStory = (enText: string) => {
+    const tokens = enText.split(/(\s+)/);
+    return (
+      <View style={styles.storyFlow}>
+        {tokens.map((part, idx) => {
+          if (/^\s+$/.test(part) || part.length === 0) return null;
+          const clean = part.replace(/^[^A-Za-z]+|[^A-Za-z'-]+$/g, '').toLowerCase();
+          const isTarget = clean.length >= 2 && highlightWordSet.has(clean);
+          return (
+            <Pressable
+              key={idx}
+              hitSlop={2}
+              onPress={() => {
+                if (!clean) return;
+                hapticSelection();
+                void audioService.speakWord(clean, accent);
+              }}
+              onLongPress={() => {
+                if (!clean) return;
+                hapticSelection();
+                openWordSheet({ word: clean, source: 'manual' });
+              }}
               style={[
-                styles.kindBadge,
-                {
-                  backgroundColor:
-                    record.quizKind === 'diagnostic'
-                      ? theme.semantic.lemon.bg
-                      : theme.mint,
+                styles.storyToken,
+                isTarget && {
+                  backgroundColor: theme.semantic.lemon.bg,
+                  paddingHorizontal: 5,
+                  borderRadius: 6,
                 },
               ]}
             >
               <Text
                 style={{
-                  color:
-                    record.quizKind === 'diagnostic'
-                      ? theme.semantic.lemon.fg
-                      : theme.onMint,
-                  fontSize: 11,
-                  fontWeight: '700',
+                  color: isTarget ? theme.semantic.lemon.fg : theme.textPrimary,
+                  fontSize: 14.5,
+                  lineHeight: 24,
+                  fontWeight: isTarget ? '700' : '400',
                 }}
               >
-                {record.quizKind === 'diagnostic' ? '综合诊断考' : record.mode === 'spelling' ? '拼写测验' : '选择测验'}
+                {part}
+              </Text>
+            </Pressable>
+          );
+        })}
+      </View>
+    );
+  };
+
+  return (
+    <View style={[styles.wrap, { backgroundColor: theme.bg }]}>
+      <ScrollView contentContainerStyle={styles.scrollBody} showsVerticalScrollIndicator={false}>
+        {/* 1. 紧凑成绩总览主卡（首屏一图读懂：错率 + 4 KPI + 微动作速览） */}
+        <View style={[styles.heroCard, { backgroundColor: theme.card, borderColor: theme.cardBorder }]}>
+          <View style={styles.heroHeaderRow}>
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flex: 1 }}>
+              <View
+                style={[
+                  styles.kindBadge,
+                  {
+                    backgroundColor:
+                      record.quizKind === 'diagnostic'
+                        ? theme.semantic.lemon.bg
+                        : theme.mint,
+                  },
+                ]}
+              >
+                <Text
+                  style={{
+                    color:
+                      record.quizKind === 'diagnostic'
+                        ? theme.semantic.lemon.fg
+                        : theme.onMint,
+                    fontSize: 10.5,
+                    fontWeight: '700',
+                  }}
+                >
+                  {record.quizKind === 'diagnostic' ? '综合诊断考' : record.mode === 'spelling' ? '拼写' : '选择'}
+                </Text>
+              </View>
+              <Text
+                style={{ color: theme.textPrimary, fontSize: 14, fontWeight: '800', flex: 1 }}
+                numberOfLines={1}
+              >
+                {formatQuizSessionTitle(record)}
               </Text>
             </View>
-            <Text style={{ color: theme.textSecondary, fontSize: 12.5, fontWeight: '600' }}>
+            <Text style={{ color: theme.textTertiary, fontSize: 11.5, fontWeight: '600' }} numberOfLines={1}>
               {record.sourceLabel}
             </Text>
           </View>
-          <Text style={[styles.sessionHeadline, { color: theme.textPrimary }]}>
-            {formatQuizSessionTitle(record)}
-          </Text>
-        </View>
 
-        {isAllCleared ? (
-          <View
-            style={[
-              styles.clearedBanner,
-              {
-                backgroundColor: theme.semantic.mintGreen.bg,
-                borderColor: theme.semantic.mintGreen.border,
-              },
-            ]}
-          >
-            <LineIcon name="check-circle" size={18} color={theme.semantic.mintGreen.fg} />
-            <Text style={{ color: theme.semantic.mintGreen.fg, fontSize: 13.5, fontWeight: '700', flex: 1 }}>
-              恭喜全部完成！本轮所有单词已全部答对。
-            </Text>
-          </View>
-        ) : null}
-
-        {/* 1. 整体错误率主卡片（方案 A 综合加权错误率 + 轮次收敛轨迹） */}
-        <View style={[styles.card, { backgroundColor: theme.card, borderColor: theme.cardBorder }]}>
-          <View style={styles.heroErrRow}>
-            <View>
-              <Text style={{ color: theme.textSecondary, fontSize: 12, fontWeight: '600' }}>
-                整体综合错误率（方案 A 加权）
+          {isAllCleared ? (
+            <View
+              style={[
+                styles.clearedBanner,
+                {
+                  backgroundColor: theme.semantic.mintGreen.bg,
+                  borderColor: theme.semantic.mintGreen.border,
+                },
+              ]}
+            >
+              <LineIcon name="check-circle" size={16} color={theme.semantic.mintGreen.fg} />
+              <Text style={{ color: theme.semantic.mintGreen.fg, fontSize: 12.5, fontWeight: '700', flex: 1 }}>
+                恭喜全部完成！本轮单词已全部掌握。
               </Text>
-              <View style={{ flexDirection: 'row', alignItems: 'baseline', gap: 8, marginTop: 4 }}>
+            </View>
+          ) : null}
+
+          <View style={styles.heroMetricRow}>
+            <View style={{ gap: 2 }}>
+              <Text style={{ color: theme.textSecondary, fontSize: 11, fontWeight: '600' }}>
+                综合错误率（方案 A）
+              </Text>
+              <View style={{ flexDirection: 'row', alignItems: 'baseline', gap: 6 }}>
                 <Text style={[styles.bigPct, { color: errColor }]}>{errPct}%</Text>
-                <Text style={{ color: theme.textTertiary, fontSize: 12 }}>
-                  首轮冷测 {record.metrics.firstRoundErrorPct}%
+                <Text style={{ color: theme.textTertiary, fontSize: 11.5 }}>
+                  正确 {accuracyPct}%
                 </Text>
               </View>
             </View>
-            <View style={[styles.accuracyPill, { backgroundColor: theme.sunken }]}>
-              <Text style={{ color: theme.textSecondary, fontSize: 11, fontWeight: '600' }}>
-                正确率 {Math.max(0, Math.round((100 - errPct) * 10) / 10)}%
-              </Text>
+
+            <View style={styles.compactKpiGrid}>
+              <View style={[styles.compactKpi, { backgroundColor: theme.sunken }]}>
+                <Text style={[styles.compactKpiVal, { color: theme.textPrimary }]}>
+                  {record.metrics.totalWords}
+                </Text>
+                <Text style={[styles.compactKpiLbl, { color: theme.textTertiary }]}>总词</Text>
+              </View>
+              <View style={[styles.compactKpi, { backgroundColor: theme.semantic.pink.bg }]}>
+                <Text style={[styles.compactKpiVal, { color: theme.semantic.pink.fg }]}>
+                  {record.metrics.firstRoundWrong}
+                </Text>
+                <Text style={[styles.compactKpiLbl, { color: theme.semantic.pink.fg }]}>错词</Text>
+              </View>
+              <View style={[styles.compactKpi, { backgroundColor: theme.sunken }]}>
+                <Text style={[styles.compactKpiVal, { color: theme.textPrimary }]}>
+                  {formatDurationShort(record.metrics.totalDurationMs)}
+                </Text>
+                <Text style={[styles.compactKpiLbl, { color: theme.textTertiary }]}>用时</Text>
+              </View>
             </View>
           </View>
 
@@ -485,587 +712,827 @@ export function QuizAnalysisReportView({
             />
           </View>
 
-          <View style={styles.kpiRow}>
-            <View style={[styles.kpiBox, { backgroundColor: theme.sunken }]}>
-              <Text style={[styles.kpiVal, { color: theme.textPrimary }]}>
-                {record.metrics.totalWords}
+          {/* 精炼微动作速览行（一行胶囊替代旧版大块） */}
+          <View style={styles.heroChipRow}>
+            <View style={[styles.heroMiniChip, { backgroundColor: theme.semantic.mintGreen.bg }]}>
+              <Text style={{ color: theme.semantic.mintGreen.fg, fontSize: 11, fontWeight: '700' }}>
+                独立对 {cleanCorrectCount}
               </Text>
-              <Text style={[styles.kpiLbl, { color: theme.textSecondary }]}>总词数</Text>
             </View>
-            <View style={[styles.kpiBox, { backgroundColor: theme.semantic.pink.bg }]}>
-              <Text style={[styles.kpiVal, { color: theme.semantic.pink.fg }]}>
-                {record.metrics.firstRoundWrong}
+            {behaviorSummary.wordsUsingAudioHint > 0 ? (
+              <View style={[styles.heroMiniChip, { backgroundColor: theme.accentSoft }]}>
+                <Text style={{ color: theme.accent, fontSize: 11, fontWeight: '700' }}>
+                  听音 {behaviorSummary.wordsUsingAudioHint} 词({behaviorSummary.totalAudioClicks}次)
+                </Text>
+              </View>
+            ) : null}
+            {behaviorSummary.wordsRetypedAfterWrong > 0 ? (
+              <View style={[styles.heroMiniChip, { backgroundColor: theme.sunken }]}>
+                <Text style={{ color: theme.textSecondary, fontSize: 11, fontWeight: '600' }}>
+                  重拼对 {behaviorSummary.wordsRetypedAfterWrong}
+                </Text>
+              </View>
+            ) : null}
+            {behaviorSummary.totalBackspaces > 0 ? (
+              <View style={[styles.heroMiniChip, { backgroundColor: theme.sunken }]}>
+                <Text style={{ color: theme.textSecondary, fontSize: 11, fontWeight: '600' }}>
+                  删改 {behaviorSummary.totalBackspaces}
+                </Text>
+              </View>
+            ) : null}
+            <View style={[styles.heroMiniChip, { backgroundColor: theme.sunken }]}>
+              <Text style={{ color: theme.textSecondary, fontSize: 11, fontWeight: '600' }}>
+                均 {(record.metrics.avgMsPerWord / 1000).toFixed(1)}s/词
               </Text>
-              <Text style={[styles.kpiLbl, { color: theme.semantic.pink.fg }]}>首轮错词</Text>
-            </View>
-            <View style={[styles.kpiBox, { backgroundColor: theme.sunken }]}>
-              <Text style={[styles.kpiVal, { color: theme.textPrimary }]}>
-                {record.metrics.roundCount} 轮
-              </Text>
-              <Text style={[styles.kpiLbl, { color: theme.textSecondary }]}>完成轮次</Text>
-            </View>
-            <View style={[styles.kpiBox, { backgroundColor: theme.sunken }]}>
-              <Text style={[styles.kpiVal, { color: theme.textPrimary }]}>
-                {formatDurationShort(record.metrics.totalDurationMs)}
-              </Text>
-              <Text style={[styles.kpiLbl, { color: theme.textSecondary }]}>总耗时</Text>
             </View>
           </View>
 
-          {/* 轮次收敛明细 */}
+          {/* 多轮收敛轨迹（单轮时折叠，多轮时默认展开） */}
           {record.rounds.length > 0 ? (
-            <View style={[styles.roundsBox, { borderTopColor: theme.divider }]}>
-              <Text style={[styles.subSectionLabel, { color: theme.textSecondary }]}>
-                轮次收敛轨迹（权重衰减 r = 0.4）
-              </Text>
-              {record.rounds.map((r, idx) => {
-                const effW = Math.round((record.metrics.effectiveRoundWeights[idx] ?? 0) * 100);
-                return (
-                  <View key={r.roundNumber} style={styles.roundRow}>
-                    <Text style={[styles.roundName, { color: theme.textPrimary }]}>
-                      第 {r.roundNumber} 轮
-                    </Text>
-                    <View style={[styles.roundBarTrack, { backgroundColor: theme.sunken }]}>
-                      <View
-                        style={[
-                          styles.roundBarFill,
-                          {
-                            backgroundColor:
-                              r.wrongCount === 0 ? theme.success : theme.danger,
-                            width: `${Math.min(100, Math.max(r.wrongCount > 0 ? 4 : 0, r.errorPct))}%`,
-                          },
-                        ]}
-                      />
-                    </View>
-                    <Text style={[styles.roundStat, { color: theme.textSecondary }]}>
-                      错 {r.wrongCount}/{r.totalCount} ({r.errorPct}%) · 权{effW}%
-                    </Text>
-                  </View>
-                );
-              })}
+            <View style={[styles.roundsWrap, { borderTopColor: theme.divider }]}>
+              <Pressable
+                hitSlop={4}
+                onPress={() => {
+                  hapticSelection();
+                  setRoundsExpanded((v) => !v);
+                }}
+                style={styles.roundsToggleRow}
+              >
+                <Text style={{ color: theme.textSecondary, fontSize: 11.5, fontWeight: '700' }}>
+                  轮次收敛（共 {record.rounds.length} 轮 · 首轮错 {record.metrics.firstRoundErrorPct}%）
+                </Text>
+                <LineIcon
+                  name={roundsExpanded ? 'chevron-up' : 'chevron-down'}
+                  size={14}
+                  color={theme.textTertiary}
+                />
+              </Pressable>
+              {roundsExpanded ? (
+                <View style={{ gap: 6, marginTop: 6 }}>
+                  {record.rounds.map((r, idx) => {
+                    const effW = Math.round((record.metrics.effectiveRoundWeights[idx] ?? 0) * 100);
+                    return (
+                      <View key={r.roundNumber} style={styles.roundRow}>
+                        <Text style={[styles.roundName, { color: theme.textPrimary }]}>
+                          第 {r.roundNumber} 轮
+                        </Text>
+                        <View style={[styles.roundBarTrack, { backgroundColor: theme.sunken }]}>
+                          <View
+                            style={[
+                              styles.roundBarFill,
+                              {
+                                backgroundColor: r.wrongCount === 0 ? theme.success : theme.danger,
+                                width: `${Math.min(100, Math.max(r.wrongCount > 0 ? 4 : 0, r.errorPct))}%`,
+                              },
+                            ]}
+                          />
+                        </View>
+                        <Text style={[styles.roundStat, { color: theme.textSecondary }]}>
+                          错 {r.wrongCount}/{r.totalCount} · 权{effW}%
+                        </Text>
+                      </View>
+                    );
+                  })}
+                </View>
+              ) : null}
             </View>
           ) : null}
         </View>
 
-        {/* 2. AI 诊断总结框（自动触发 · Grok Bot × 坚果云 v1.1 协议 / 自定义接口预留框架） */}
-        <View
-          style={[
-            styles.card,
-            {
-              backgroundColor: theme.card,
-              borderColor:
-                aiResult?.status === 'ready'
-                  ? theme.accent
-                  : aiResult?.status === 'failed' || aiResult?.status === 'error'
-                    ? theme.danger
-                    : theme.cardBorder,
-              borderStyle: aiResult?.status === 'awaiting_adapter' ? 'dashed' : 'solid',
-            },
-          ]}
-        >
-          <View style={styles.sectionHeaderRow}>
-            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-              <LineIcon name="cpu" size={16} color={theme.accent} />
-              <Text style={[styles.sectionTitle, { color: theme.textPrimary }]}>
-                AI 总结与薄弱诊断
-              </Text>
-            </View>
-            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-              {hasNewerRoundsForAi ? (
-                <Pressable
-                  disabled={aiLoading}
-                  onPress={() => void handleResendWebhook()}
-                  style={[styles.miniPill, { backgroundColor: theme.sunken }]}
-                >
-                  <Text style={{ color: theme.accent, fontSize: 10.5, fontWeight: '700' }}>
-                    用最新 {record.rounds.length} 轮重算
-                  </Text>
-                </Pressable>
-              ) : null}
-              <View
+        {/* 2. 分栏导航胶囊（一屏直达：AI 诊断 / 重点词 / 串联短文） */}
+        <View style={[styles.segmentBar, { backgroundColor: theme.sunken, borderColor: theme.cardBorder }]}>
+          {(
+            [
+              { key: 'diagnosis' as const, label: 'AI 诊断' },
+              { key: 'words' as const, label: `重点词 (${unifiedWatchWords.length})` },
+              ...(hasStory ? [{ key: 'story' as const, label: '串联短文' }] : []),
+            ] as const
+          ).map((tab) => {
+            const active = activeTab === tab.key;
+            return (
+              <Pressable
+                key={tab.key}
+                onPress={() => {
+                  hapticSelection();
+                  setActiveTab(tab.key);
+                }}
                 style={[
-                  styles.statusChip,
-                  {
-                    backgroundColor:
-                      aiResult?.status === 'ready'
-                        ? theme.mint
-                        : aiResult?.status === 'pending'
-                          ? theme.semantic.lemon.bg
-                          : aiResult?.status === 'failed' || aiResult?.status === 'error'
-                            ? theme.semantic.pink.bg
-                            : theme.sunken,
+                  styles.segmentTab,
+                  active && {
+                    backgroundColor: theme.card,
+                    borderColor: theme.cardBorder,
                   },
                 ]}
               >
                 <Text
                   style={{
-                    color:
-                      aiResult?.status === 'ready'
-                        ? theme.onMint
-                        : aiResult?.status === 'pending'
-                          ? theme.semantic.lemon.fg
-                          : aiResult?.status === 'failed' || aiResult?.status === 'error'
-                            ? theme.semantic.pink.fg
-                            : theme.textSecondary,
-                    fontSize: 10.5,
-                    fontWeight: '700',
+                    color: active ? theme.accent : theme.textSecondary,
+                    fontSize: 13,
+                    fontWeight: active ? '800' : '600',
                   }}
                 >
-                  {aiResult?.status === 'ready'
-                    ? aiResult.providerName
-                    : aiResult?.status === 'pending'
-                      ? aiResult.pollExhausted
-                        ? '等待手动刷新'
-                        : '后台生成中'
-                      : aiResult?.status === 'failed' || aiResult?.status === 'error'
-                        ? '生成失败'
-                        : aiLoading
-                          ? '分析中…'
-                          : '未接入 AI'}
+                  {tab.label}
                 </Text>
-              </View>
-            </View>
-          </View>
+              </Pressable>
+            );
+          })}
+        </View>
 
-          {aiResult?.status === 'pending' ? (
-            <View style={[styles.placeholderBox, { backgroundColor: theme.sunken }]}>
-              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-                {!aiResult.pollExhausted || aiRefreshing ? (
+        {/* ================= TAB 1：AI 诊断（精简结论 + 折叠手风琴薄弱点 + 分条计划） ================= */}
+        {activeTab === 'diagnosis' ? (
+          <View style={{ gap: 10 }}>
+            {/* AI 结论与状态卡 */}
+            <View
+              style={[
+                styles.card,
+                {
+                  backgroundColor: theme.card,
+                  borderColor:
+                    aiResult?.status === 'failed' || aiResult?.status === 'error'
+                      ? theme.danger
+                      : theme.cardBorder,
+                },
+              ]}
+            >
+              <View style={styles.sectionHeaderRow}>
+                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                  <LineIcon name="cpu" size={15} color={theme.accent} />
+                  <Text style={[styles.sectionTitle, { color: theme.textPrimary }]}>
+                    核心结论
+                  </Text>
+                </View>
+                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                  {hasNewerRoundsForAi ? (
+                    <Pressable
+                      disabled={aiLoading}
+                      onPress={() => void handleResendWebhook()}
+                      style={[styles.miniPill, { backgroundColor: theme.sunken }]}
+                    >
+                      <Text style={{ color: theme.accent, fontSize: 10.5, fontWeight: '700' }}>
+                        用最新 {record.rounds.length} 轮重算
+                      </Text>
+                    </Pressable>
+                  ) : null}
+                  <View
+                    style={[
+                      styles.statusChip,
+                      {
+                        backgroundColor:
+                          aiResult?.status === 'ready'
+                            ? theme.mint
+                            : aiResult?.status === 'pending'
+                              ? theme.semantic.lemon.bg
+                              : aiResult?.status === 'failed' || aiResult?.status === 'error'
+                                ? theme.semantic.pink.bg
+                                : theme.sunken,
+                      },
+                    ]}
+                  >
+                    <Text
+                      style={{
+                        color:
+                          aiResult?.status === 'ready'
+                            ? theme.onMint
+                            : aiResult?.status === 'pending'
+                              ? theme.semantic.lemon.fg
+                              : aiResult?.status === 'failed' || aiResult?.status === 'error'
+                                ? theme.semantic.pink.fg
+                                : theme.textSecondary,
+                        fontSize: 10.5,
+                        fontWeight: '700',
+                      }}
+                    >
+                      {aiResult?.status === 'ready'
+                        ? aiResult.providerName
+                        : aiResult?.status === 'pending'
+                          ? aiResult.pollExhausted
+                            ? '待刷新'
+                            : '生成中'
+                          : aiResult?.status === 'failed' || aiResult?.status === 'error'
+                            ? '失败'
+                            : aiLoading
+                              ? '分析中…'
+                              : '未接入'}
+                    </Text>
+                  </View>
+                </View>
+              </View>
+
+              {aiResult?.status === 'pending' ? (
+                <View style={[styles.placeholderBox, { backgroundColor: theme.sunken }]}>
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                    {!aiResult.pollExhausted || aiRefreshing ? (
+                      <ActivityIndicator size="small" color={theme.accent} />
+                    ) : (
+                      <LineIcon name="clock" size={15} color={theme.accent} />
+                    )}
+                    <Text style={{ color: theme.textPrimary, fontSize: 13, fontWeight: '700', flex: 1 }}>
+                      {aiResult.pollExhausted
+                        ? `自动轮询已结束（70s），${aiResult.providerName} 可能仍在处理`
+                        : `${aiResult.providerName} 已接单，正在后台生成深度报告…`}
+                    </Text>
+                  </View>
+                  <Text style={{ color: theme.textSecondary, fontSize: 12, lineHeight: 18 }}>
+                    {pollHint
+                      ? pollHint
+                      : aiResult.pollExhausted
+                        ? '点下方「立即刷新」获取报告，期间可先切到「重点词」复习错词。'
+                        : `系统将按 ${GROK_POLL_CHECKPOINTS_SEC.join('s / ')}s 自动拉取，期间可先看「重点词」。`}
+                  </Text>
+                  <View style={{ flexDirection: 'row', gap: 8, marginTop: 4 }}>
+                    <Pressable
+                      disabled={aiRefreshing}
+                      onPress={() => void handleManualRefreshReport()}
+                      style={[
+                        styles.miniActionBtn,
+                        { backgroundColor: theme.mint, opacity: aiRefreshing ? 0.7 : 1 },
+                      ]}
+                    >
+                      <LineIcon name="refresh-cw" size={12.5} color={theme.onMint} />
+                      <Text style={{ color: theme.onMint, fontSize: 12, fontWeight: '700' }}>
+                        {aiRefreshing ? '拉取中…' : '立即刷新'}
+                      </Text>
+                    </Pressable>
+                    <Pressable
+                      disabled={aiLoading || aiRefreshing}
+                      onPress={() => void handleResendWebhook()}
+                      style={[styles.miniActionBtn, { backgroundColor: theme.card }]}
+                    >
+                      <Text style={{ color: theme.textSecondary, fontSize: 12, fontWeight: '600' }}>
+                        重新发送
+                      </Text>
+                    </Pressable>
+                  </View>
+                </View>
+              ) : aiLoading && !cleanedSummary ? (
+                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, paddingVertical: 6 }}>
                   <ActivityIndicator size="small" color={theme.accent} />
-                ) : (
-                  <LineIcon name="clock" size={15} color={theme.accent} />
-                )}
-                <Text style={{ color: theme.textPrimary, fontSize: 13, fontWeight: '700', flex: 1 }}>
-                  {aiResult.pollExhausted
-                    ? `自动轮询已结束（70s），${aiResult.providerName} 可能仍在处理`
-                    : `${aiResult.providerName} 已接单，正在后台生成深度报告与串讲音频…`}
-                </Text>
-              </View>
-              <Text style={{ color: theme.textSecondary, fontSize: 12, lineHeight: 18 }}>
-                {pollHint
-                  ? pollHint
-                  : aiResult.pollExhausted
-                    ? '你可以随时点下方「立即刷新报告」，或稍后重新打开本报告页自动拉取。'
-                    : `系统将按 ${GROK_POLL_CHECKPOINTS_SEC.join('s / ')}s 自动从网盘拉取结果，期间可先浏览下方错词与小动作轨迹。`}
-              </Text>
-              <View style={{ flexDirection: 'row', gap: 8, marginTop: 4 }}>
-                <Pressable
-                  disabled={aiRefreshing}
-                  onPress={() => void handleManualRefreshReport()}
-                  style={[
-                    styles.miniActionBtn,
-                    { backgroundColor: theme.mint, opacity: aiRefreshing ? 0.7 : 1 },
-                  ]}
-                >
-                  <LineIcon name="refresh-cw" size={12.5} color={theme.onMint} />
-                  <Text style={{ color: theme.onMint, fontSize: 12, fontWeight: '700' }}>
-                    {aiRefreshing ? '拉取中…' : '立即刷新报告'}
+                  <Text style={{ color: theme.textSecondary, fontSize: 13 }}>
+                    {pollHint ?? '正在自动触发 AI 诊断…'}
                   </Text>
-                </Pressable>
-                <Pressable
-                  disabled={aiLoading || aiRefreshing}
-                  onPress={() => void handleResendWebhook()}
-                  style={[styles.miniActionBtn, { backgroundColor: theme.card }]}
-                >
-                  <Text style={{ color: theme.textSecondary, fontSize: 12, fontWeight: '600' }}>
-                    重新发送
-                  </Text>
-                </Pressable>
-              </View>
-            </View>
-          ) : aiLoading && !aiResult?.summary ? (
-            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, paddingVertical: 8 }}>
-              <ActivityIndicator size="small" color={theme.accent} />
-              <Text style={{ color: theme.textSecondary, fontSize: 13 }}>
-                {pollHint ?? '正在自动触发 AI 报告框架…'}
-              </Text>
-            </View>
-          ) : aiResult?.status === 'ready' ? (
-            <View style={{ gap: 10 }}>
-              {aiResult.summary ? (
-                <Text style={{ color: theme.textPrimary, fontSize: 13.5, lineHeight: 21 }}>
-                  {aiResult.summary}
-                </Text>
-              ) : null}
+                </View>
+              ) : aiResult?.status === 'ready' ? (
+                <View style={{ gap: 8 }}>
+                  {cleanedSummary ? (
+                    <>
+                      <Text
+                        numberOfLines={summaryExpanded ? undefined : 4}
+                        style={{ color: theme.textPrimary, fontSize: 13.5, lineHeight: 21 }}
+                      >
+                        {cleanedSummary}
+                      </Text>
+                      {cleanedSummary.length > 110 ? (
+                        <Pressable
+                          hitSlop={6}
+                          onPress={() => {
+                            hapticSelection();
+                            setSummaryExpanded((v) => !v);
+                          }}
+                          style={{ alignSelf: 'flex-start' }}
+                        >
+                          <Text style={{ color: theme.accent, fontSize: 12, fontWeight: '700' }}>
+                            {summaryExpanded ? '收起摘要 ⌃' : '展开完整诊断 ⌄'}
+                          </Text>
+                        </Pressable>
+                      ) : null}
+                    </>
+                  ) : null}
 
-              {aiResult.weaknessPatterns.length > 0 ? (
-                <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
-                  {aiResult.weaknessPatterns.map((tag, i) => (
-                    <View key={i} style={[styles.weakChip, { backgroundColor: theme.sunken }]}>
-                      <Text style={{ color: theme.textSecondary, fontSize: 11.5 }}>{tag}</Text>
+                  {aiResult.reviewMixAudioPath ? (
+                    <ReviewMixAudioCard
+                      quizId={aiResult.remoteQuizId || record.id}
+                      audioPath={aiResult.reviewMixAudioPath}
+                    />
+                  ) : null}
+                </View>
+              ) : aiResult?.status === 'failed' || aiResult?.status === 'error' ? (
+                <View style={[styles.placeholderBox, { backgroundColor: theme.semantic.pink.bg }]}>
+                  <Text style={{ color: theme.semantic.pink.fg, fontSize: 12.5, fontWeight: '700', lineHeight: 19 }}>
+                    {aiResult.errorMessage ?? '报告生成失败，请检查外部 AI 配置。'}
+                  </Text>
+                  <View style={{ flexDirection: 'row', gap: 8, marginTop: 4 }}>
+                    <Pressable
+                      disabled={aiLoading}
+                      onPress={() => void handleResendWebhook()}
+                      style={[styles.miniActionBtn, { backgroundColor: theme.card }]}
+                    >
+                      <LineIcon name="refresh-cw" size={12.5} color={theme.accent} />
+                      <Text style={{ color: theme.textPrimary, fontSize: 12, fontWeight: '700' }}>
+                        重新发送
+                      </Text>
+                    </Pressable>
+                    <Pressable
+                      onPress={() => router.push({ pathname: '/settings', params: { expand: 'bot' } })}
+                      style={[styles.miniActionBtn, { backgroundColor: theme.card }]}
+                    >
+                      <Text style={{ color: theme.textSecondary, fontSize: 12, fontWeight: '600' }}>
+                        检查配置
+                      </Text>
+                    </Pressable>
+                  </View>
+                </View>
+              ) : (
+                <View style={[styles.placeholderBox, { backgroundColor: theme.sunken }]}>
+                  <Text style={{ color: theme.textPrimary, fontSize: 13, fontWeight: '700' }}>
+                    {aiStatus.ready
+                      ? `尚未由「${aiStatus.displayName}」生成本场深度诊断`
+                      : '可接入任意外部 AI 生成深度诊断'}
+                  </Text>
+                  <Text style={{ color: theme.textSecondary, fontSize: 12, lineHeight: 18 }}>
+                    {aiStatus.ready
+                      ? `已打包 ${compactPayload.topFocusWords.length} 个错词与 ${behaviorSummary.totalRecordedActions} 条微动作轨迹。`
+                      : '支持 Grok / Coze / Dify / OpenAI 兼容模型，测验后自动输出薄弱点拆解、词根助记与串联短文。'}
+                  </Text>
+                  <View style={{ flexDirection: 'row', gap: 8, marginTop: 4 }}>
+                    {aiStatus.ready ? (
+                      <Pressable
+                        disabled={aiLoading}
+                        onPress={() => void handleResendWebhook()}
+                        style={[styles.miniActionBtn, { backgroundColor: theme.mint }]}
+                      >
+                        <LineIcon name="send" size={12.5} color={theme.onMint} />
+                        <Text style={{ color: theme.onMint, fontSize: 12, fontWeight: '700' }}>
+                          发送给 {aiStatus.displayName}
+                        </Text>
+                      </Pressable>
+                    ) : (
+                      <Pressable
+                        onPress={() => router.push({ pathname: '/settings', params: { expand: 'bot' } })}
+                        style={[styles.miniActionBtn, { backgroundColor: theme.mint }]}
+                      >
+                        <LineIcon name="settings" size={12.5} color={theme.onMint} />
+                        <Text style={{ color: theme.onMint, fontSize: 12, fontWeight: '700' }}>
+                          去设置接入
+                        </Text>
+                      </Pressable>
+                    )}
+                  </View>
+                </View>
+              )}
+            </View>
+
+            {/* 薄弱模式手风琴列表（编号 1 行标题，点击展开详细例词，彻底消除大段文字墙） */}
+            {aiResult?.status === 'ready' && parsedWeakItems.length > 0 ? (
+              <View style={[styles.card, { backgroundColor: theme.card, borderColor: theme.cardBorder }]}>
+                <View style={styles.sectionHeaderRow}>
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                    <LineIcon name="alert-circle" size={15} color={theme.warning} />
+                    <Text style={[styles.sectionTitle, { color: theme.textPrimary }]}>
+                      主要失分点 ({parsedWeakItems.length})
+                    </Text>
+                  </View>
+                  {parsedWeakItems.some((item) => item.detail.length > 0) ? (
+                    <Pressable hitSlop={6} onPress={handleToggleAllWeak}>
+                      <Text style={{ color: theme.accent, fontSize: 11.5, fontWeight: '700' }}>
+                        {allWeakExpanded ? '全部收起' : '全部展开'}
+                      </Text>
+                    </Pressable>
+                  ) : null}
+                </View>
+
+                <View style={{ gap: 7 }}>
+                  {parsedWeakItems.map((item, idx) => {
+                    const isOpen = Boolean(expandedWeakIdx[idx]);
+                    const hasDetail = item.detail.length > 0;
+                    return (
+                      <Pressable
+                        key={idx}
+                        disabled={!hasDetail}
+                        onPress={() => toggleWeakExpand(idx)}
+                        style={[
+                          styles.accordionItem,
+                          { backgroundColor: theme.sunken, borderColor: theme.divider },
+                        ]}
+                      >
+                        <View style={styles.accordionHead}>
+                          <View style={[styles.indexBadge, { backgroundColor: theme.accentSoft }]}>
+                            <Text style={{ color: theme.accent, fontSize: 10.5, fontWeight: '800' }}>
+                              0{idx + 1}
+                            </Text>
+                          </View>
+                          <Text
+                            style={{
+                              color: theme.textPrimary,
+                              fontSize: 13,
+                              fontWeight: '700',
+                              flex: 1,
+                              lineHeight: 19,
+                            }}
+                            numberOfLines={isOpen ? undefined : 2}
+                          >
+                            {item.title}
+                          </Text>
+                          {hasDetail ? (
+                            <LineIcon
+                              name={isOpen ? 'chevron-up' : 'chevron-down'}
+                              size={15}
+                              color={theme.textTertiary}
+                            />
+                          ) : null}
+                        </View>
+                        {isOpen && hasDetail ? (
+                          <Text
+                            style={{
+                              color: theme.textSecondary,
+                              fontSize: 12.5,
+                              lineHeight: 19.5,
+                              marginTop: 7,
+                              paddingTop: 7,
+                              borderTopWidth: StyleSheet.hairlineWidth,
+                              borderTopColor: theme.divider,
+                            }}
+                          >
+                            {item.detail}
+                          </Text>
+                        ) : null}
+                      </Pressable>
+                    );
+                  })}
+                </View>
+              </View>
+            ) : null}
+
+            {/* 下步复习行动建议（拆成清晰要点清单，默认展示前 3 条） */}
+            {aiResult?.status === 'ready' && parsedPlanBullets.length > 0 ? (
+              <View style={[styles.card, { backgroundColor: theme.card, borderColor: theme.cardBorder }]}>
+                <View style={styles.sectionHeaderRow}>
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                    <LineIcon name="zap" size={15} color={theme.accent} />
+                    <Text style={[styles.sectionTitle, { color: theme.textPrimary }]}>
+                      下步复习行动
+                    </Text>
+                  </View>
+                  {parsedPlanBullets.length > 3 ? (
+                    <Pressable
+                      hitSlop={6}
+                      onPress={() => {
+                        hapticSelection();
+                        setPlanExpanded((v) => !v);
+                      }}
+                    >
+                      <Text style={{ color: theme.accent, fontSize: 11.5, fontWeight: '700' }}>
+                        {planExpanded ? '收起' : `查看全部 ${parsedPlanBullets.length} 条`}
+                      </Text>
+                    </Pressable>
+                  ) : null}
+                </View>
+
+                <View style={{ gap: 7 }}>
+                  {(planExpanded ? parsedPlanBullets : parsedPlanBullets.slice(0, 3)).map((line, i) => (
+                    <View
+                      key={i}
+                      style={[styles.planBulletRow, { backgroundColor: theme.accentSoft }]}
+                    >
+                      <View style={[styles.planDot, { backgroundColor: theme.accent }]} />
+                      <Text
+                        style={{
+                          color: theme.textPrimary,
+                          fontSize: 12.5,
+                          lineHeight: 19,
+                          flex: 1,
+                        }}
+                      >
+                        {line}
+                      </Text>
                     </View>
                   ))}
                 </View>
-              ) : null}
+              </View>
+            ) : null}
 
-              {aiResult.reviewMixAudioPath ? (
-                <ReviewMixAudioCard
-                  quizId={aiResult.remoteQuizId || record.id}
-                  audioPath={aiResult.reviewMixAudioPath}
-                />
-              ) : null}
-
-              {aiResult.nextActionTip ? (
-                <View style={[styles.planBanner, { backgroundColor: theme.accentSoft }]}>
-                  <LineIcon name="zap" size={13.5} color={theme.accent} />
-                  <Text
-                    style={{
-                      color: theme.textPrimary,
-                      fontSize: 12.5,
-                      fontWeight: '600',
-                      lineHeight: 19,
-                      flex: 1,
-                    }}
-                  >
-                    {aiResult.nextActionTip}
+            {/* 错因分布 / 易混词对（简洁收尾，无数据时不占位） */}
+            {errorBreakdown.length > 0 || confusedPairs.length > 0 ? (
+              <View style={[styles.card, { backgroundColor: theme.card, borderColor: theme.cardBorder }]}>
+                <View style={styles.sectionHeaderRow}>
+                  <Text style={[styles.sectionTitle, { color: theme.textPrimary }]}>
+                    {errorBreakdown.length > 0 ? '拼写错因分布' : '高频混淆词对'}
                   </Text>
                 </View>
-              ) : null}
-            </View>
-          ) : aiResult?.status === 'failed' || aiResult?.status === 'error' ? (
-            <View style={[styles.placeholderBox, { backgroundColor: theme.semantic.pink.bg }]}>
-              <Text style={{ color: theme.semantic.pink.fg, fontSize: 12.5, fontWeight: '700', lineHeight: 19 }}>
-                {aiResult.errorMessage ?? '报告生成失败，请检查 Webhook 与坚果云配置。'}
-              </Text>
-              <View style={{ flexDirection: 'row', gap: 8, marginTop: 4 }}>
-                <Pressable
-                  disabled={aiLoading}
-                  onPress={() => void handleResendWebhook()}
-                  style={[styles.miniActionBtn, { backgroundColor: theme.card }]}
-                >
-                  <LineIcon name="refresh-cw" size={12.5} color={theme.accent} />
-                  <Text style={{ color: theme.textPrimary, fontSize: 12, fontWeight: '700' }}>
-                    重新发送
-                  </Text>
-                </Pressable>
-                <Pressable
-                  onPress={() => router.push({ pathname: '/settings', params: { expand: 'bot' } })}
-                  style={[styles.miniActionBtn, { backgroundColor: theme.card }]}
-                >
-                  <Text style={{ color: theme.textSecondary, fontSize: 12, fontWeight: '600' }}>
-                    检查配置
-                  </Text>
-                </Pressable>
-              </View>
-            </View>
-          ) : (
-            <View style={[styles.placeholderBox, { backgroundColor: theme.sunken }]}>
-              <Text style={{ color: theme.textPrimary, fontSize: 13, fontWeight: '700' }}>
-                {aiStatus.ready
-                  ? `该历史测验尚未由「${aiStatus.displayName}」生成深度报告`
-                  : '开放外部 AI 测验诊断入口（支持任意 AI 接入）'}
-              </Text>
-              <Text style={{ color: theme.textSecondary, fontSize: 12, lineHeight: 18 }}>
-                {aiStatus.ready
-                  ? `已打包本场 ${compactPayload.topFocusWords.length} 个重点错词、${behaviorSummary.totalRecordedActions} 条微动作轨迹与 ${compactPayload.roundCount} 轮收敛指标，点击下方按钮立即生成深度诊断报告。`
-                  : `在设置中接入任意 Webhook Bot（Grok / Coze / Dify / n8n / 自建 Agent）或任意 OpenAI 兼容大模型（DeepSeek / 千问 / ChatGPT / Gemini 等）后，测验结束会自动发送本场错拼与微动作轨迹，生成深度诊断、词根助记与串联短文。`}
-              </Text>
-              <View style={{ flexDirection: 'row', gap: 8, marginTop: 4 }}>
-                {aiStatus.ready ? (
-                  <Pressable
-                    disabled={aiLoading}
-                    onPress={() => void handleResendWebhook()}
-                    style={[styles.miniActionBtn, { backgroundColor: theme.mint }]}
-                  >
-                    <LineIcon name="send" size={12.5} color={theme.onMint} />
-                    <Text style={{ color: theme.onMint, fontSize: 12, fontWeight: '700' }}>
-                      发送给 {aiStatus.displayName} 分析
-                    </Text>
-                  </Pressable>
-                ) : (
-                  <Pressable
-                    onPress={() => router.push({ pathname: '/settings', params: { expand: 'bot' } })}
-                    style={[styles.miniActionBtn, { backgroundColor: theme.mint }]}
-                  >
-                    <LineIcon name="settings" size={12.5} color={theme.onMint} />
-                    <Text style={{ color: theme.onMint, fontSize: 12, fontWeight: '700' }}>
-                      去设置接入外部 AI
-                    </Text>
-                  </Pressable>
-                )}
-              </View>
-            </View>
-          )}
-        </View>
-
-        {/* 2.5 错词串联短文卡片（Bot 返回 short_story 时展示） */}
-        {aiResult?.status === 'ready' && aiResult.shortStory ? (
-          <View style={[styles.card, { backgroundColor: theme.card, borderColor: theme.cardBorder }]}>
-            <View style={styles.sectionHeaderRow}>
-              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-                <LineIcon name="book-open" size={15} color={theme.accent} />
-                <Text style={[styles.sectionTitle, { color: theme.textPrimary }]}>
-                  {aiResult.shortStory.title || '错词串联短文'}
-                </Text>
-              </View>
-              {aiResult.shortStory.contentZh ? (
-                <Pressable
-                  onPress={() => {
-                    hapticSelection();
-                    setShowStoryZh((v) => !v);
-                  }}
-                  style={[styles.miniPill, { backgroundColor: theme.sunken }]}
-                >
-                  <Text style={{ color: theme.textSecondary, fontSize: 11, fontWeight: '700' }}>
-                    {showStoryZh ? '隐藏译文' : '显示译文'}
-                  </Text>
-                </Pressable>
-              ) : null}
-            </View>
-            {aiResult.shortStory.contentEn ? (
-              <Text style={{ color: theme.textPrimary, fontSize: 14, lineHeight: 22 }}>
-                {aiResult.shortStory.contentEn}
-              </Text>
-            ) : null}
-            {showStoryZh && aiResult.shortStory.contentZh ? (
-              <View style={[styles.storyZhBox, { backgroundColor: theme.sunken }]}>
-                <Text style={{ color: theme.textSecondary, fontSize: 13, lineHeight: 20 }}>
-                  {aiResult.shortStory.contentZh}
-                </Text>
+                {errorBreakdown.length > 0 ? (
+                  <View style={{ gap: 7 }}>
+                    {errorBreakdown.map((b) => (
+                      <View key={b.category} style={styles.roundRow}>
+                        <Text style={{ color: theme.textPrimary, fontSize: 12, width: 88 }} numberOfLines={1}>
+                          {b.label}
+                        </Text>
+                        <View style={[styles.roundBarTrack, { backgroundColor: theme.sunken }]}>
+                          <View
+                            style={[
+                              styles.roundBarFill,
+                              { backgroundColor: theme.accent, width: `${Math.max(5, b.pct)}%` },
+                            ]}
+                          />
+                        </View>
+                        <Text style={{ color: theme.textSecondary, fontSize: 11.5, width: 64, textAlign: 'right' }}>
+                          {b.count} 词 ({b.pct}%)
+                        </Text>
+                      </View>
+                    ))}
+                  </View>
+                ) : null}
+                {confusedPairs.length > 0 ? (
+                  <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
+                    {confusedPairs.map((pair) => (
+                      <View key={pair.wordId} style={[styles.heroMiniChip, { backgroundColor: theme.sunken }]}>
+                        <Text style={{ color: theme.textPrimary, fontSize: 12, fontWeight: '600' }}>
+                          {pair.spelling}{' '}
+                          <Text style={{ color: theme.danger }}>≠ {pair.confusedWithSpelling}</Text>
+                        </Text>
+                      </View>
+                    ))}
+                  </View>
+                ) : null}
               </View>
             ) : null}
           </View>
         ) : null}
 
-        {/* 3. 重点关注单词 */}
-        <View style={[styles.card, { backgroundColor: theme.card, borderColor: theme.cardBorder }]}>
-          <View style={styles.sectionHeaderRow}>
-            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-              <LineIcon name="star" size={15} color={theme.swipeStar} filled />
+        {/* ================= TAB 2：重点关注单词（分类筛选 + 紧凑卡片 + 按需展开精讲与小动作轨迹） ================= */}
+        {activeTab === 'words' ? (
+          <View style={[styles.card, { backgroundColor: theme.card, borderColor: theme.cardBorder }]}>
+            <View style={styles.sectionHeaderRow}>
               <Text style={[styles.sectionTitle, { color: theme.textPrimary }]}>
-                重点关注单词 ({focusWords.length})
+                重点关注单词 ({displayedWords.length})
               </Text>
+              {focusWords.length > 0 ? (
+                <View style={{ flexDirection: 'row', gap: 6 }}>
+                  <Pressable
+                    onPress={() => void handleStarAllFocus()}
+                    style={[styles.miniPill, { backgroundColor: theme.sunken }]}
+                  >
+                    <Text style={{ color: theme.textSecondary, fontSize: 11, fontWeight: '700' }}>
+                      全部加星
+                    </Text>
+                  </Pressable>
+                  <Pressable
+                    onPress={handleOpenFocusFlashcards}
+                    style={[styles.miniPill, { backgroundColor: theme.mint }]}
+                  >
+                    <Text style={{ color: theme.onMint, fontSize: 11, fontWeight: '700' }}>
+                      开闪卡
+                    </Text>
+                  </Pressable>
+                </View>
+              ) : null}
             </View>
-            {focusWords.length > 0 ? (
-              <View style={{ flexDirection: 'row', gap: 6 }}>
-                <Pressable
-                  onPress={() => void handleStarAllFocus()}
-                  style={[styles.miniPill, { backgroundColor: theme.sunken }]}
-                >
-                  <Text style={{ color: theme.textSecondary, fontSize: 11, fontWeight: '700' }}>
-                    全部加星
-                  </Text>
-                </Pressable>
-                <Pressable
-                  onPress={handleOpenFocusFlashcards}
-                  style={[styles.miniPill, { backgroundColor: theme.mint }]}
-                >
-                  <Text style={{ color: theme.onMint, fontSize: 11, fontWeight: '700' }}>
-                    开闪卡
-                  </Text>
-                </Pressable>
-              </View>
-            ) : null}
-          </View>
 
-          {focusWords.length === 0 ? (
-            <Text style={{ color: theme.textSecondary, fontSize: 13, paddingVertical: 6 }}>
-              本场零错词，记忆非常稳固！
-            </Text>
-          ) : (
-            <View style={{ gap: 8 }}>
-              {focusWords.map((item) => {
-                const isStarred = Boolean(starredMap[item.wordId]);
-                const detail = aiWordDetailBySpelling.get(item.spelling.trim().toLowerCase());
-                const aiTip = aiFocusNoteByWordId.get(item.wordId);
-                const timeline = formatWordActionTimeline(item);
-                const traceOpen = Boolean(expandedTraceIds[item.wordId]);
-                const attemptsList =
-                  item.wrongAttempts && item.wrongAttempts.length > 0
-                    ? item.wrongAttempts
-                    : item.lastWrongInput !== undefined
-                      ? [item.lastWrongInput]
-                      : [];
+            {/* 筛选胶囊行 */}
+            <ScrollView
+              horizontal
+              showsHorizontalScrollIndicator={false}
+              contentContainerStyle={{ gap: 6, paddingBottom: 2 }}
+            >
+              {(
+                [
+                  { key: 'all' as const, label: `全部 ${unifiedWatchWords.length}` },
+                  { key: 'wrong' as const, label: `错词 ${focusWords.length}` },
+                  { key: 'audio_hint' as const, label: `听音辅助 ${audioHintWatchWords.length}` },
+                  { key: 'slow' as const, label: `卡壳/删改 ${slowOrHesitantWatchWords.length}` },
+                ] as const
+              ).map((f) => {
+                const active = wordFilter === f.key;
                 return (
                   <Pressable
-                    key={item.wordId}
+                    key={f.key}
                     onPress={() => {
                       hapticSelection();
-                      void audioService.speakWord(item.spelling, accent);
-                    }}
-                    onLongPress={() => {
-                      hapticSelection();
-                      openWordSheet({ word: item.spelling, source: 'manual' });
+                      setWordFilter(f.key);
                     }}
                     style={[
-                      styles.focusRow,
-                      { backgroundColor: theme.sunken, borderColor: theme.divider },
+                      styles.filterChip,
+                      {
+                        backgroundColor: active ? theme.mint : theme.sunken,
+                        borderColor: active ? theme.accent : 'transparent',
+                      },
                     ]}
                   >
-                    <View style={{ flex: 1, gap: 4 }}>
-                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                        <Text style={{ color: theme.textPrimary, fontSize: 15, fontWeight: '700' }}>
-                          {item.spelling}
-                        </Text>
-                        <View
-                          style={[
-                            styles.errRoundTag,
-                            { backgroundColor: theme.semantic.pink.bg },
-                          ]}
-                        >
-                          <Text style={{ color: theme.semantic.pink.fg, fontSize: 10.5, fontWeight: '700' }}>
-                            错 {item.wrongRounds.length} 轮
-                          </Text>
-                        </View>
-                        {attemptsList.length > 0 ? (
-                          <Text style={{ color: theme.danger, fontSize: 11.5 }}>
-                            误拼：{attemptsList.map((a) => (a ? a : '空白')).join(' → ')}
-                          </Text>
-                        ) : item.confusedWithSpelling ? (
-                          <Text style={{ color: theme.danger, fontSize: 11.5 }}>
-                            误选：{item.confusedWithSpelling}
-                          </Text>
-                        ) : null}
-                      </View>
-                      <Text
-                        style={{ color: theme.textSecondary, fontSize: 12.5 }}
-                        numberOfLines={1}
-                      >
-                        {item.meaning || '长按查看词典释义'}
-                      </Text>
-
-                      {/* 逐词微动作摘要标签 + 展开小动作轨迹开关 */}
-                      {(timeline.length > 0 ||
-                        (item.audioPlayCount ?? 0) > 0 ||
-                        item.retypedCorrectlyAfterWrong ||
-                        (item.backspaceCount ?? 0) > 0) ? (
-                        <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 5, marginTop: 2 }}>
-                          {(item.audioPlayCount ?? 0) > 0 ? (
-                            <View style={[styles.microTag, { backgroundColor: theme.card }]}>
-                              <Text style={{ color: theme.accent, fontSize: 10.5, fontWeight: '700' }}>
-                                听音×{item.audioPlayCount}
-                              </Text>
-                            </View>
-                          ) : null}
-                          {item.retypedCorrectlyAfterWrong ? (
-                            <View style={[styles.microTag, { backgroundColor: theme.semantic.mintGreen.bg }]}>
-                              <Text style={{ color: theme.semantic.mintGreen.fg, fontSize: 10.5, fontWeight: '700' }}>
-                                {item.answerStudyMs
-                                  ? `看答案${(item.answerStudyMs / 1000).toFixed(1)}s重拼对`
-                                  : '看答案重拼对'}
-                              </Text>
-                            </View>
-                          ) : (item.skippedAfterWrongCount ?? 0) > 0 ? (
-                            <View style={[styles.microTag, { backgroundColor: theme.semantic.peach.bg }]}>
-                              <Text style={{ color: theme.semantic.peach.fg, fontSize: 10.5, fontWeight: '700' }}>
-                                跳过未重拼
-                              </Text>
-                            </View>
-                          ) : null}
-                          {(item.backspaceCount ?? 0) > 0 ? (
-                            <View style={[styles.microTag, { backgroundColor: theme.card }]}>
-                              <Text style={{ color: theme.textSecondary, fontSize: 10.5, fontWeight: '600' }}>
-                                删改{item.backspaceCount}次
-                              </Text>
-                            </View>
-                          ) : null}
-                          {timeline.length > 0 ? (
-                            <Pressable
-                              hitSlop={4}
-                              onPress={() => toggleWordTrace(item.wordId)}
-                              style={[styles.microTag, { backgroundColor: theme.accentSoft }]}
-                            >
-                              <Text style={{ color: theme.accent, fontSize: 10.5, fontWeight: '700' }}>
-                                {traceOpen ? '收起轨迹 ⌃' : `小动作轨迹 (${timeline.length}) ⌄`}
-                              </Text>
-                            </Pressable>
-                          ) : null}
-                        </View>
-                      ) : null}
-
-                      {traceOpen && timeline.length > 0 ? (
-                        <View style={[styles.traceBox, { backgroundColor: theme.card }]}>
-                          {timeline.map((step, sIdx) => (
-                            <Text
-                              key={sIdx}
-                              style={{ color: theme.textSecondary, fontSize: 11.5, lineHeight: 17 }}
-                            >
-                              {sIdx + 1}. {step}
-                            </Text>
-                          ))}
-                        </View>
-                      ) : null}
-
-                      {detail ? (
-                        <View style={[styles.aiDetailBox, { backgroundColor: theme.card }]}>
-                          {detail.mnemonic ? (
-                            <Text style={{ color: theme.accent, fontSize: 11.5, lineHeight: 17 }}>
-                              助记：{detail.mnemonic}
-                            </Text>
-                          ) : null}
-                          {detail.confusable ? (
-                            <Text style={{ color: theme.warning, fontSize: 11.5, lineHeight: 17 }}>
-                              辨析：{detail.confusable}
-                            </Text>
-                          ) : null}
-                          {detail.exampleEn ? (
-                            <Text style={{ color: theme.textPrimary, fontSize: 11.5, lineHeight: 17 }}>
-                              例句：{detail.exampleEn}
-                            </Text>
-                          ) : null}
-                          {detail.exampleZh ? (
-                            <Text style={{ color: theme.textSecondary, fontSize: 11.5, lineHeight: 16 }}>
-                              {detail.exampleZh}
-                            </Text>
-                          ) : null}
-                        </View>
-                      ) : aiTip ? (
-                        <Text style={{ color: theme.accent, fontSize: 11.5, marginTop: 1 }}>
-                          AI 提示：{aiTip}
-                        </Text>
-                      ) : null}
-                    </View>
-
-                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-                      <Pressable
-                        hitSlop={6}
-                        onPress={() => void handleAddTomorrowExtra(item.wordId, item.spelling)}
-                        style={[styles.iconCircle, { backgroundColor: theme.card }]}
-                      >
-                        <LineIcon name="plus" size={13} color={theme.accent} />
-                      </Pressable>
-                      <Pressable
-                        hitSlop={6}
-                        onPress={() => void handleToggleStar(item.wordId)}
-                        style={[styles.iconCircle, { backgroundColor: theme.card }]}
-                      >
-                        <LineIcon
-                          name="star"
-                          size={13}
-                          color={isStarred ? theme.swipeStar : theme.textTertiary}
-                          filled={isStarred}
-                        />
-                      </Pressable>
-                    </View>
+                    <Text
+                      style={{
+                        color: active ? theme.onMint : theme.textSecondary,
+                        fontSize: 11.5,
+                        fontWeight: active ? '700' : '600',
+                      }}
+                    >
+                      {f.label}
+                    </Text>
                   </Pressable>
                 );
               })}
-            </View>
-          )}
+            </ScrollView>
 
-          {extraAiWordDetails.length > 0 ? (
-            <View style={{ gap: 8, marginTop: 6 }}>
-              <Text style={{ color: theme.textSecondary, fontSize: 12, fontWeight: '700' }}>
-                AI 补充词条精讲（卡壳词 / 延伸辨析）
+            {displayedWords.length === 0 ? (
+              <Text style={{ color: theme.textSecondary, fontSize: 13, paddingVertical: 10 }}>
+                该分类下暂无重点单词。
               </Text>
-              {extraAiWordDetails.map((d, idx) => (
-                <Pressable
-                  key={`${d.word}_${idx}`}
-                  onPress={() => {
-                    hapticSelection();
-                    void audioService.speakWord(d.word, accent);
-                  }}
-                  onLongPress={() => {
-                    hapticSelection();
-                    openWordSheet({ word: d.word, source: 'manual' });
-                  }}
-                  style={[
-                    styles.focusRow,
-                    { backgroundColor: theme.sunken, borderColor: theme.divider },
-                  ]}
-                >
-                  <View style={{ flex: 1, gap: 3 }}>
-                    <Text style={{ color: theme.textPrimary, fontSize: 14.5, fontWeight: '700' }}>
+            ) : (
+              <View style={{ gap: 7 }}>
+                {displayedWords.map((item) => {
+                  const isStarred = Boolean(starredMap[item.wordId]);
+                  const detail = aiWordDetailBySpelling.get(item.spelling.trim().toLowerCase());
+                  const aiTip = aiFocusNoteByWordId.get(item.wordId);
+                  const timeline = formatWordActionTimeline(item);
+                  const expanded = Boolean(expandedWordIds[item.wordId]);
+                  const hasExpandable = Boolean(detail || aiTip || timeline.length > 0);
+                  const attemptsList =
+                    item.wrongAttempts && item.wrongAttempts.length > 0
+                      ? item.wrongAttempts
+                      : item.lastWrongInput !== undefined
+                        ? [item.lastWrongInput]
+                        : [];
+
+                  return (
+                    <View
+                      key={item.wordId}
+                      style={[
+                        styles.focusRowCard,
+                        { backgroundColor: theme.sunken, borderColor: theme.divider },
+                      ]}
+                    >
+                      <Pressable
+                        onPress={() => {
+                          hapticSelection();
+                          void audioService.speakWord(item.spelling, accent);
+                        }}
+                        onLongPress={() => {
+                          hapticSelection();
+                          openWordSheet({ word: item.spelling, source: 'manual' });
+                        }}
+                        style={styles.focusRowMain}
+                      >
+                        <View style={{ flex: 1, gap: 3 }}>
+                          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                            <Text style={{ color: theme.textPrimary, fontSize: 15, fontWeight: '700' }}>
+                              {item.spelling}
+                            </Text>
+                            {item.wrongRounds.length > 0 ? (
+                              <View style={[styles.errRoundTag, { backgroundColor: theme.semantic.pink.bg }]}>
+                                <Text style={{ color: theme.semantic.pink.fg, fontSize: 10, fontWeight: '700' }}>
+                                  错{item.wrongRounds.length}轮
+                                </Text>
+                              </View>
+                            ) : item.audioPlayedBeforeSubmit ? (
+                              <View style={[styles.errRoundTag, { backgroundColor: theme.accentSoft }]}>
+                                <Text style={{ color: theme.accent, fontSize: 10, fontWeight: '700' }}>
+                                  听音写出
+                                </Text>
+                              </View>
+                            ) : (
+                              <View style={[styles.errRoundTag, { backgroundColor: theme.semantic.peach.bg }]}>
+                                <Text style={{ color: theme.semantic.peach.fg, fontSize: 10, fontWeight: '700' }}>
+                                  {(item.maxElapsedMs / 1000).toFixed(1)}s
+                                </Text>
+                              </View>
+                            )}
+                            {attemptsList.length > 0 ? (
+                              <Text style={{ color: theme.danger, fontSize: 11.5 }} numberOfLines={1}>
+                                误：{attemptsList.slice(0, 2).map((a) => (a ? a : '空')).join(' → ')}
+                              </Text>
+                            ) : item.confusedWithSpelling ? (
+                              <Text style={{ color: theme.danger, fontSize: 11.5 }} numberOfLines={1}>
+                                误选：{item.confusedWithSpelling}
+                              </Text>
+                            ) : null}
+                          </View>
+
+                          <Text style={{ color: theme.textSecondary, fontSize: 12 }} numberOfLines={1}>
+                            {item.meaning || '长按查词典'}
+                          </Text>
+
+                          {/* 紧凑单行小动作标签 + 展开详情入口 */}
+                          <View style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 5, marginTop: 2 }}>
+                            {(item.audioPlayCount ?? 0) > 0 ? (
+                              <Text style={{ color: theme.accent, fontSize: 10.5, fontWeight: '600' }}>
+                                听×{item.audioPlayCount}
+                              </Text>
+                            ) : null}
+                            {(item.backspaceCount ?? 0) > 0 ? (
+                              <Text style={{ color: theme.textTertiary, fontSize: 10.5 }}>
+                                删改{item.backspaceCount}
+                              </Text>
+                            ) : null}
+                            {item.retypedCorrectlyAfterWrong ? (
+                              <Text style={{ color: theme.success, fontSize: 10.5, fontWeight: '600' }}>
+                                重拼对
+                              </Text>
+                            ) : null}
+                            {hasExpandable ? (
+                              <Pressable
+                                hitSlop={6}
+                                onPress={() => toggleWordExpand(item.wordId)}
+                                style={[styles.microTag, { backgroundColor: theme.card }]}
+                              >
+                                <Text style={{ color: theme.accent, fontSize: 10.5, fontWeight: '700' }}>
+                                  {expanded
+                                    ? '收起 ⌃'
+                                    : detail
+                                      ? '助记与轨迹 ⌄'
+                                      : `轨迹(${timeline.length}) ⌄`}
+                                </Text>
+                              </Pressable>
+                            ) : null}
+                          </View>
+                        </View>
+
+                        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5 }}>
+                          <Pressable
+                            hitSlop={6}
+                            onPress={() => void handleAddTomorrowExtra(item.wordId, item.spelling)}
+                            style={[styles.iconCircle, { backgroundColor: theme.card }]}
+                          >
+                            <LineIcon name="plus" size={13} color={theme.accent} />
+                          </Pressable>
+                          <Pressable
+                            hitSlop={6}
+                            onPress={() => void handleToggleStar(item.wordId)}
+                            style={[styles.iconCircle, { backgroundColor: theme.card }]}
+                          >
+                            <LineIcon
+                              name="star"
+                              size={13}
+                              color={isStarred ? theme.swipeStar : theme.textTertiary}
+                              filled={isStarred}
+                            />
+                          </Pressable>
+                        </View>
+                      </Pressable>
+
+                      {/* 展开后的 AI 助记/辨析/例句 + 小动作时间线 */}
+                      {expanded ? (
+                        <View style={[styles.expandedPanel, { backgroundColor: theme.card, borderTopColor: theme.divider }]}>
+                          {detail ? (
+                            <View style={{ gap: 3 }}>
+                              {detail.mnemonic ? (
+                                <Text style={{ color: theme.accent, fontSize: 12, lineHeight: 18 }}>
+                                  助记：{detail.mnemonic}
+                                </Text>
+                              ) : null}
+                              {detail.confusable ? (
+                                <Text style={{ color: theme.warning, fontSize: 12, lineHeight: 18 }}>
+                                  辨析：{detail.confusable}
+                                </Text>
+                              ) : null}
+                              {detail.exampleEn ? (
+                                <Text style={{ color: theme.textPrimary, fontSize: 12, lineHeight: 18 }}>
+                                  例句：{detail.exampleEn}
+                                </Text>
+                              ) : null}
+                              {detail.exampleZh ? (
+                                <Text style={{ color: theme.textSecondary, fontSize: 11.5, lineHeight: 17 }}>
+                                  {detail.exampleZh}
+                                </Text>
+                              ) : null}
+                            </View>
+                          ) : aiTip ? (
+                            <Text style={{ color: theme.accent, fontSize: 12, lineHeight: 18 }}>
+                              AI 提示：{aiTip}
+                            </Text>
+                          ) : null}
+
+                          {timeline.length > 0 ? (
+                            <View style={{ gap: 2.5, marginTop: detail || aiTip ? 6 : 0 }}>
+                              <Text style={{ color: theme.textTertiary, fontSize: 10.5, fontWeight: '700' }}>
+                                答题小动作轨迹
+                              </Text>
+                              {timeline.map((step, sIdx) => (
+                                <Text
+                                  key={sIdx}
+                                  style={{ color: theme.textSecondary, fontSize: 11.5, lineHeight: 17 }}
+                                >
+                                  {sIdx + 1}. {step}
+                                </Text>
+                              ))}
+                            </View>
+                          ) : null}
+                        </View>
+                      ) : null}
+                    </View>
+                  );
+                })}
+              </View>
+            )}
+
+            {extraAiWordDetails.length > 0 ? (
+              <View style={{ gap: 7, marginTop: 8 }}>
+                <Text style={{ color: theme.textSecondary, fontSize: 12, fontWeight: '700' }}>
+                  AI 补充精讲词 ({extraAiWordDetails.length})
+                </Text>
+                {extraAiWordDetails.map((d, idx) => (
+                  <Pressable
+                    key={`${d.word}_${idx}`}
+                    onPress={() => {
+                      hapticSelection();
+                      void audioService.speakWord(d.word, accent);
+                    }}
+                    onLongPress={() => {
+                      hapticSelection();
+                      openWordSheet({ word: d.word, source: 'manual' });
+                    }}
+                    style={[
+                      styles.focusRowCard,
+                      { backgroundColor: theme.sunken, borderColor: theme.divider, padding: 11, gap: 3 },
+                    ]}
+                  >
+                    <Text style={{ color: theme.textPrimary, fontSize: 14, fontWeight: '700' }}>
                       {d.word}
                     </Text>
                     {d.mnemonic ? (
@@ -1083,223 +1550,59 @@ export function QuizAnalysisReportView({
                         例句：{d.exampleEn}
                       </Text>
                     ) : null}
-                    {d.exampleZh ? (
-                      <Text style={{ color: theme.textSecondary, fontSize: 11.5, lineHeight: 16 }}>
-                        {d.exampleZh}
-                      </Text>
-                    ) : null}
-                  </View>
-                </Pressable>
-              ))}
-            </View>
-          ) : null}
-        </View>
-
-        {/* 4. 错因画像 & 答题节奏（其他高价值分析栏目） */}
-        <View style={[styles.card, { backgroundColor: theme.card, borderColor: theme.cardBorder }]}>
-          <View style={styles.sectionHeaderRow}>
-            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-              <LineIcon name="clock" size={15} color={theme.accent} />
-              <Text style={[styles.sectionTitle, { color: theme.textPrimary }]}>
-                错因画像与答题微动作
-              </Text>
-            </View>
-            <Text style={{ color: theme.textSecondary, fontSize: 11.5, fontWeight: '600' }}>
-              均速 {(record.metrics.avgMsPerWord / 1000).toFixed(1)}s/词
-            </Text>
-          </View>
-
-          {behaviorSummary.totalRecordedActions > 0 ? (
-            <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
-              <View style={[styles.weakChip, { backgroundColor: theme.sunken }]}>
-                <Text style={{ color: theme.textPrimary, fontSize: 11.5, fontWeight: '700' }}>
-                  已记录 {behaviorSummary.totalRecordedActions} 个小动作
-                </Text>
-              </View>
-              {behaviorSummary.wordsUsingAudioHint > 0 ? (
-                <View style={[styles.weakChip, { backgroundColor: theme.accentSoft }]}>
-                  <Text style={{ color: theme.accent, fontSize: 11.5, fontWeight: '700' }}>
-                    听音提示 {behaviorSummary.wordsUsingAudioHint} 词（共 {behaviorSummary.totalAudioClicks} 次）
-                  </Text>
-                </View>
-              ) : null}
-              {behaviorSummary.wordsRetypedAfterWrong > 0 ? (
-                <View style={[styles.weakChip, { backgroundColor: theme.semantic.mintGreen.bg }]}>
-                  <Text style={{ color: theme.semantic.mintGreen.fg, fontSize: 11.5, fontWeight: '700' }}>
-                    看答案重拼对 {behaviorSummary.wordsRetypedAfterWrong} 词
-                  </Text>
-                </View>
-              ) : null}
-              {behaviorSummary.totalBackspaces > 0 ? (
-                <View style={[styles.weakChip, { backgroundColor: theme.sunken }]}>
-                  <Text style={{ color: theme.textSecondary, fontSize: 11.5, fontWeight: '600' }}>
-                    中途删改 {behaviorSummary.totalBackspaces} 次
-                  </Text>
-                </View>
-              ) : null}
-              {behaviorSummary.avgThinkBeforeTypeMs > 0 ? (
-                <View style={[styles.weakChip, { backgroundColor: theme.sunken }]}>
-                  <Text style={{ color: theme.textSecondary, fontSize: 11.5, fontWeight: '600' }}>
-                    盯题起手均 {(behaviorSummary.avgThinkBeforeTypeMs / 1000).toFixed(1)}s
-                  </Text>
-                </View>
-              ) : null}
-            </View>
-          ) : null}
-
-          {microNoteworthyCorrectWords.length > 0 ? (
-            <View style={{ gap: 6 }}>
-              <Text style={{ color: theme.textSecondary, fontSize: 12, fontWeight: '600' }}>
-                答对但借助听音 / 犹豫删改词（点开看完整小动作）
-              </Text>
-              <View style={{ gap: 6 }}>
-                {microNoteworthyCorrectWords.map((item) => {
-                  const timeline = formatWordActionTimeline(item);
-                  const open = Boolean(expandedTraceIds[`ok_${item.wordId}`]);
-                  return (
-                    <Pressable
-                      key={`ok_${item.wordId}`}
-                      onPress={() => {
-                        if (timeline.length > 0) toggleWordTrace(`ok_${item.wordId}`);
-                        else void audioService.speakWord(item.spelling, accent);
-                      }}
-                      style={[
-                        styles.microWordCard,
-                        { backgroundColor: theme.sunken, borderColor: theme.divider },
-                      ]}
-                    >
-                      <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
-                        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flexWrap: 'wrap', flex: 1 }}>
-                          <Text style={{ color: theme.textPrimary, fontSize: 13.5, fontWeight: '700' }}>
-                            {item.spelling}
-                          </Text>
-                          {item.audioPlayedBeforeSubmit ? (
-                            <View style={[styles.microTag, { backgroundColor: theme.accentSoft }]}>
-                              <Text style={{ color: theme.accent, fontSize: 10, fontWeight: '700' }}>
-                                听音×{item.audioPlayCount ?? 1}后写出
-                              </Text>
-                            </View>
-                          ) : null}
-                          {(item.backspaceCount ?? 0) >= 2 ? (
-                            <View style={[styles.microTag, { backgroundColor: theme.card }]}>
-                              <Text style={{ color: theme.textSecondary, fontSize: 10, fontWeight: '600' }}>
-                                删改{item.backspaceCount}次
-                              </Text>
-                            </View>
-                          ) : null}
-                          {(item.thinkBeforeTypeMs ?? 0) >= 4000 ? (
-                            <View style={[styles.microTag, { backgroundColor: theme.semantic.peach.bg }]}>
-                              <Text style={{ color: theme.semantic.peach.fg, fontSize: 10, fontWeight: '700' }}>
-                                盯题{((item.thinkBeforeTypeMs ?? 0) / 1000).toFixed(1)}s
-                              </Text>
-                            </View>
-                          ) : null}
-                        </View>
-                        {timeline.length > 0 ? (
-                          <LineIcon
-                            name={open ? 'chevron-up' : 'chevron-down'}
-                            size={14}
-                            color={theme.textTertiary}
-                          />
-                        ) : null}
-                      </View>
-                      {open && timeline.length > 0 ? (
-                        <View style={[styles.traceBox, { backgroundColor: theme.card, marginTop: 6 }]}>
-                          {timeline.map((step, idx) => (
-                            <Text
-                              key={idx}
-                              style={{ color: theme.textSecondary, fontSize: 11.5, lineHeight: 17 }}
-                            >
-                              {idx + 1}. {step}
-                            </Text>
-                          ))}
-                        </View>
-                      ) : null}
-                    </Pressable>
-                  );
-                })}
-              </View>
-            </View>
-          ) : null}
-
-          {errorBreakdown.length > 0 ? (
-            <View style={{ gap: 7 }}>
-              <Text style={{ color: theme.textSecondary, fontSize: 12, fontWeight: '600' }}>
-                拼写错误类型分布
-              </Text>
-              {errorBreakdown.map((b) => (
-                <View key={b.category} style={styles.roundRow}>
-                  <Text style={{ color: theme.textPrimary, fontSize: 12, width: 88 }} numberOfLines={1}>
-                    {b.label}
-                  </Text>
-                  <View style={[styles.roundBarTrack, { backgroundColor: theme.sunken }]}>
-                    <View
-                      style={[
-                        styles.roundBarFill,
-                        { backgroundColor: theme.accent, width: `${Math.max(5, b.pct)}%` },
-                      ]}
-                    />
-                  </View>
-                  <Text style={{ color: theme.textSecondary, fontSize: 11.5, width: 64, textAlign: 'right' }}>
-                    {b.count} 词 ({b.pct}%)
-                  </Text>
-                </View>
-              ))}
-            </View>
-          ) : null}
-
-          {confusedPairs.length > 0 ? (
-            <View style={{ gap: 6 }}>
-              <Text style={{ color: theme.textSecondary, fontSize: 12, fontWeight: '600' }}>
-                高频混淆词对
-              </Text>
-              <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
-                {confusedPairs.map((pair) => (
-                  <View
-                    key={pair.wordId}
-                    style={[styles.weakChip, { backgroundColor: theme.sunken }]}
-                  >
-                    <Text style={{ color: theme.textPrimary, fontSize: 12, fontWeight: '600' }}>
-                      {pair.spelling}{' '}
-                      <Text style={{ color: theme.danger }}>≠ {pair.confusedWithSpelling}</Text>
-                    </Text>
-                  </View>
-                ))}
-              </View>
-            </View>
-          ) : null}
-
-          {slowWords.length > 0 ? (
-            <View style={{ gap: 6, marginTop: errorBreakdown.length > 0 || confusedPairs.length > 0 ? 6 : 0 }}>
-              <Text style={{ color: theme.textSecondary, fontSize: 12, fontWeight: '600' }}>
-                隐性卡壳词（虽答对但思考较久，建议巩固）
-              </Text>
-              <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
-                {slowWords.map((sw) => (
-                  <Pressable
-                    key={sw.wordId}
-                    onPress={() => {
-                      hapticSelection();
-                      void audioService.speakWord(sw.spelling, accent);
-                    }}
-                    style={[styles.slowChip, { backgroundColor: theme.semantic.peach.bg }]}
-                  >
-                    <Text style={{ color: theme.semantic.peach.fg, fontSize: 12, fontWeight: '700' }}>
-                      {sw.spelling}
-                    </Text>
-                    <Text style={{ color: theme.semantic.peach.fg, fontSize: 11 }}>
-                      {(sw.maxElapsedMs / 1000).toFixed(1)}s
-                    </Text>
                   </Pressable>
                 ))}
               </View>
+            ) : null}
+          </View>
+        ) : null}
+
+        {/* ================= TAB 3：错词串联短文（错词高亮可点读/查词，译文默认收起） ================= */}
+        {activeTab === 'story' && hasStory && aiResult?.shortStory ? (
+          <View style={[styles.card, { backgroundColor: theme.card, borderColor: theme.cardBorder }]}>
+            <View style={styles.sectionHeaderRow}>
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flex: 1 }}>
+                <LineIcon name="book-open" size={15} color={theme.accent} />
+                <Text style={[styles.sectionTitle, { color: theme.textPrimary }]} numberOfLines={1}>
+                  {aiResult.shortStory.title || '错词串联短文'}
+                </Text>
+              </View>
+              {aiResult.shortStory.contentZh ? (
+                <Pressable
+                  onPress={() => {
+                    hapticSelection();
+                    setShowStoryZh((v) => !v);
+                  }}
+                  style={[styles.miniPill, { backgroundColor: showStoryZh ? theme.mint : theme.sunken }]}
+                >
+                  <Text
+                    style={{
+                      color: showStoryZh ? theme.onMint : theme.textSecondary,
+                      fontSize: 11,
+                      fontWeight: '700',
+                    }}
+                  >
+                    {showStoryZh ? '隐藏译文' : '查看译文'}
+                  </Text>
+                </Pressable>
+              ) : null}
             </View>
-          ) : errorBreakdown.length === 0 && confusedPairs.length === 0 ? (
-            <Text style={{ color: theme.textSecondary, fontSize: 12.5 }}>
-              节奏流畅，无明显卡壳单词。
+
+            <Text style={{ color: theme.textTertiary, fontSize: 11.5 }}>
+              已高亮本场错词 · 轻点任意单词发音，长按打开词典卡
             </Text>
-          ) : null}
-        </View>
+
+            {renderInteractiveStory(aiResult.shortStory.contentEn)}
+
+            {showStoryZh && aiResult.shortStory.contentZh ? (
+              <View style={[styles.storyZhBox, { backgroundColor: theme.sunken }]}>
+                <Text style={{ color: theme.textSecondary, fontSize: 13.5, lineHeight: 21 }}>
+                  {aiResult.shortStory.contentZh}
+                </Text>
+              </View>
+            ) : null}
+          </View>
+        ) : null}
       </ScrollView>
 
       {/* 底部操作区：主按钮 + 次按钮 */}
@@ -1452,63 +1755,70 @@ export function QuizAnalysisReportView({
 const styles = StyleSheet.create({
   wrap: { flex: 1 },
   scrollBody: {
-    paddingHorizontal: 18,
+    paddingHorizontal: 16,
     paddingTop: 6,
-    paddingBottom: 24,
-    gap: 12,
+    paddingBottom: 20,
+    gap: 10,
   },
-  titleBlock: {
-    gap: 5,
-    paddingHorizontal: 2,
+  heroCard: {
+    borderRadius: radius.lg,
+    borderWidth: StyleSheet.hairlineWidth,
+    padding: 14,
+    gap: 10,
   },
-  badgeRow: {
+  heroHeaderRow: {
     flexDirection: 'row',
     alignItems: 'center',
+    justifyContent: 'space-between',
     gap: 8,
   },
   kindBadge: {
-    paddingHorizontal: 8,
-    paddingVertical: 2.5,
+    paddingHorizontal: 7,
+    paddingVertical: 2,
     borderRadius: radius.pill,
-  },
-  sessionHeadline: {
-    fontSize: 19,
-    fontWeight: '800',
-    letterSpacing: -0.3,
   },
   clearedBanner: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 8,
-    paddingHorizontal: 14,
-    paddingVertical: 11,
+    gap: 6,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
     borderRadius: radius.md,
     borderWidth: StyleSheet.hairlineWidth,
   },
-  card: {
-    borderRadius: radius.lg,
-    borderWidth: StyleSheet.hairlineWidth,
-    padding: 16,
-    gap: 12,
-  },
-  heroErrRow: {
+  heroMetricRow: {
     flexDirection: 'row',
-    alignItems: 'flex-start',
+    alignItems: 'center',
     justifyContent: 'space-between',
-    gap: 8,
+    gap: 10,
   },
   bigPct: {
-    fontSize: 34,
+    fontSize: 30,
     fontWeight: '800',
-    letterSpacing: -1,
+    letterSpacing: -0.8,
   },
-  accuracyPill: {
-    paddingHorizontal: 10,
-    paddingVertical: 5,
-    borderRadius: radius.pill,
+  compactKpiGrid: {
+    flexDirection: 'row',
+    gap: 6,
+  },
+  compactKpi: {
+    minWidth: 52,
+    borderRadius: radius.md,
+    paddingHorizontal: 8,
+    paddingVertical: 6,
+    alignItems: 'center',
+  },
+  compactKpiVal: {
+    fontSize: 13.5,
+    fontWeight: '800',
+  },
+  compactKpiLbl: {
+    fontSize: 10,
+    fontWeight: '600',
+    marginTop: 1,
   },
   errTrack: {
-    height: 6,
+    height: 5,
     borderRadius: 999,
     overflow: 'hidden',
   },
@@ -1516,33 +1826,24 @@ const styles = StyleSheet.create({
     height: '100%',
     borderRadius: 999,
   },
-  kpiRow: {
+  heroChipRow: {
     flexDirection: 'row',
-    gap: 8,
+    flexWrap: 'wrap',
+    gap: 5,
   },
-  kpiBox: {
-    flex: 1,
-    borderRadius: radius.md,
-    paddingVertical: 10,
-    alignItems: 'center',
+  heroMiniChip: {
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: radius.pill,
   },
-  kpiVal: {
-    fontSize: 15,
-    fontWeight: '800',
-  },
-  kpiLbl: {
-    fontSize: 10.5,
-    fontWeight: '600',
-    marginTop: 2,
-  },
-  roundsBox: {
+  roundsWrap: {
     borderTopWidth: StyleSheet.hairlineWidth,
-    paddingTop: 10,
-    gap: 7,
+    paddingTop: 8,
   },
-  subSectionLabel: {
-    fontSize: 11.5,
-    fontWeight: '700',
+  roundsToggleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
   },
   roundRow: {
     flexDirection: 'row',
@@ -1556,7 +1857,7 @@ const styles = StyleSheet.create({
   },
   roundBarTrack: {
     flex: 1,
-    height: 6,
+    height: 5,
     borderRadius: 999,
     overflow: 'hidden',
   },
@@ -1567,8 +1868,30 @@ const styles = StyleSheet.create({
   roundStat: {
     fontSize: 11,
     fontWeight: '600',
-    minWidth: 118,
+    minWidth: 96,
     textAlign: 'right',
+  },
+  segmentBar: {
+    flexDirection: 'row',
+    padding: 3.5,
+    borderRadius: radius.pill,
+    borderWidth: StyleSheet.hairlineWidth,
+    gap: 4,
+  },
+  segmentTab: {
+    flex: 1,
+    height: 34,
+    borderRadius: radius.pill,
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'transparent',
+  },
+  card: {
+    borderRadius: radius.lg,
+    borderWidth: StyleSheet.hairlineWidth,
+    padding: 14,
+    gap: 10,
   },
   sectionHeaderRow: {
     flexDirection: 'row',
@@ -1577,12 +1900,12 @@ const styles = StyleSheet.create({
     gap: 8,
   },
   sectionTitle: {
-    fontSize: 14.5,
+    fontSize: 14,
     fontWeight: '800',
   },
   statusChip: {
     paddingHorizontal: 8,
-    paddingVertical: 3,
+    paddingVertical: 2.5,
     borderRadius: radius.pill,
   },
   placeholderBox: {
@@ -1598,74 +1921,74 @@ const styles = StyleSheet.create({
     paddingVertical: 7,
     borderRadius: radius.pill,
   },
-  planBanner: {
+  accordionItem: {
+    borderRadius: radius.md,
+    borderWidth: StyleSheet.hairlineWidth,
+    paddingHorizontal: 11,
+    paddingVertical: 10,
+  },
+  accordionHead: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  indexBadge: {
+    width: 24,
+    height: 22,
+    borderRadius: 7,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  planBulletRow: {
     flexDirection: 'row',
     alignItems: 'flex-start',
-    gap: 7,
-    paddingHorizontal: 11,
-    paddingVertical: 9,
+    gap: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
     borderRadius: radius.md,
   },
-  storyZhBox: {
+  planDot: {
+    width: 5,
+    height: 5,
+    borderRadius: 2.5,
+    marginTop: 7,
+  },
+  filterChip: {
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: radius.pill,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  focusRowCard: {
     borderRadius: radius.md,
+    borderWidth: StyleSheet.hairlineWidth,
+    overflow: 'hidden',
+  },
+  focusRowMain: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
     paddingHorizontal: 11,
     paddingVertical: 9,
   },
-  aiDetailBox: {
-    borderRadius: radius.sm,
-    paddingHorizontal: 9,
-    paddingVertical: 7,
-    gap: 3,
-    marginTop: 2,
+  expandedPanel: {
+    paddingHorizontal: 11,
+    paddingVertical: 9,
+    borderTopWidth: StyleSheet.hairlineWidth,
+  },
+  errRoundTag: {
+    paddingHorizontal: 6,
+    paddingVertical: 1.5,
+    borderRadius: radius.pill,
   },
   microTag: {
     paddingHorizontal: 7,
     paddingVertical: 2,
     borderRadius: radius.pill,
   },
-  traceBox: {
-    borderRadius: radius.sm,
-    paddingHorizontal: 9,
-    paddingVertical: 7,
-    gap: 2.5,
-    marginTop: 2,
-  },
-  microWordCard: {
-    borderRadius: radius.md,
-    borderWidth: StyleSheet.hairlineWidth,
-    paddingHorizontal: 11,
-    paddingVertical: 8,
-  },
-  weakChip: {
-    paddingHorizontal: 9,
-    paddingVertical: 4,
-    borderRadius: radius.pill,
-  },
-  slowChip: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 5,
-    paddingHorizontal: 10,
-    paddingVertical: 5,
-    borderRadius: radius.pill,
-  },
   miniPill: {
     paddingHorizontal: 9,
     paddingVertical: 4,
-    borderRadius: radius.pill,
-  },
-  focusRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 10,
-    paddingHorizontal: 12,
-    paddingVertical: 10,
-    borderRadius: radius.md,
-    borderWidth: StyleSheet.hairlineWidth,
-  },
-  errRoundTag: {
-    paddingHorizontal: 6,
-    paddingVertical: 1.5,
     borderRadius: radius.pill,
   },
   iconCircle: {
@@ -1675,12 +1998,26 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
+  storyFlow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    columnGap: 4,
+    rowGap: 3,
+  },
+  storyToken: {
+    paddingVertical: 1,
+  },
+  storyZhBox: {
+    borderRadius: radius.md,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+  },
   footerBar: {
     borderTopWidth: StyleSheet.hairlineWidth,
-    paddingHorizontal: 18,
-    paddingTop: 10,
-    paddingBottom: 14,
-    gap: 6,
+    paddingHorizontal: 16,
+    paddingTop: 9,
+    paddingBottom: 13,
+    gap: 5,
   },
   footerRow: {
     flexDirection: 'row',
@@ -1717,6 +2054,6 @@ const styles = StyleSheet.create({
   },
   exitTextBtn: {
     alignItems: 'center',
-    paddingVertical: 4,
+    paddingVertical: 3,
   },
 });

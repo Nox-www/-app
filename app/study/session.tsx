@@ -11,14 +11,14 @@
  *   - 做完一组支持「再来一遍」、「下一组」、「错词交给 AI 教练」与「完成」
  */
 
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
 import { audioService } from '@core/audio/AudioService';
 import { LineIcon } from '@core/components/LineIcon';
-import type { StudyList, UserProficiencyProfile, Word } from '@core/contracts/types';
+import type { StudyList, UserProficiencyProfile, Word, WordStudyProgress } from '@core/contracts/types';
 import {
   getOrCreateWordProgress,
   getWordsByIds,
@@ -49,12 +49,22 @@ import {
   DEFAULT_USER_PROFILE,
   ZhToEnFlashcardView,
   buildUserProficiencyProfile,
+  exitDirectionForFeedback,
   useStudyPrefsStore,
   type FeedbackMap,
   type FlashcardFrontMode,
+  type FlashcardUndoRequest,
   type SessionWordItem,
   type StudyFeedback,
 } from '@features/core-study';
+
+interface FlashcardUndoEntry {
+  item: SessionWordItem;
+  index: number;
+  feedback: StudyFeedback;
+  prevFeedback: StudyFeedback | undefined;
+  prevProgressPromise: Promise<WordStudyProgress>;
+}
 
 const ALL_LEARNED_ID = '__all_learned__';
 const NOTEBOOK_UNIT_ID = '__notebook__';
@@ -145,6 +155,24 @@ export default function StudySessionScreen() {
   const [cardMode, setCardMode] = useState<FlashcardFrontMode>('zh');
   const [modeSwitchSeq, setModeSwitchSeq] = useState(0);
   const [shuffleSeq, setShuffleSeq] = useState(0);
+  const [canGoPrevious, setCanGoPrevious] = useState(false);
+  const [undoRequest, setUndoRequest] = useState<FlashcardUndoRequest | null>(null);
+
+  const undoStackRef = useRef<FlashcardUndoEntry[]>([]);
+  const feedbackByIdRef = useRef<FeedbackMap>({});
+  feedbackByIdRef.current = feedbackById;
+  const progressOpChainRef = useRef<Promise<void>>(Promise.resolve());
+  const finishTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const resetUndoHistory = useCallback(() => {
+    if (finishTimerRef.current) {
+      clearTimeout(finishTimerRef.current);
+      finishTimerRef.current = null;
+    }
+    undoStackRef.current = [];
+    setCanGoPrevious(false);
+    setUndoRequest(null);
+  }, []);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -161,6 +189,10 @@ export default function StudySessionScreen() {
       .catch(() => undefined);
     return () => {
       alive = false;
+      if (finishTimerRef.current) {
+        clearTimeout(finishTimerRef.current);
+        finishTimerRef.current = null;
+      }
       audioService.stopAll();
     };
   }, [hydratePrefs]);
@@ -227,6 +259,7 @@ export default function StudySessionScreen() {
     setLoading(true);
     setFinished(false);
     setFeedbackById({});
+    resetUndoHistory();
     try {
       let words: Word[] = [];
       let source: SessionWordItem['source'] = 'new_list';
@@ -366,7 +399,7 @@ export default function StudySessionScreen() {
     } finally {
       setLoading(false);
     }
-  }, [customWordIds, includeMastered, parsedLimit]);
+  }, [customWordIds, includeMastered, parsedLimit, resetUndoHistory]);
 
   useEffect(() => {
     const isSpecialUnit =
@@ -444,24 +477,26 @@ export default function StudySessionScreen() {
     [cardMode]
   );
 
-  // 洗牌按钮：卡片顺时针旋转一圈，保持当前「中文 / 英文」方向不变（英文在上仍保持英文在上）
+  // 洗牌按钮：保持当前「中文 / 英文」方向不变，清空本轮撤回栈
   const handleReshuffle = useCallback(() => {
     if (deckItems.length === 0) return;
     hapticSelection();
+    resetUndoHistory();
     setDeckItems((prev) => fisherYatesShuffle(prev));
     setFeedbackById({});
     setFinished(false);
     setShuffleSeq((n) => n + 1);
     showToast('已重新洗牌');
-  }, [deckItems.length, showToast]);
+  }, [deckItems.length, resetUndoHistory, showToast]);
 
   const handleRetryCurrent = useCallback(() => {
     hapticSelection();
+    resetUndoHistory();
     setDeckItems((prev) => fisherYatesShuffle(prev));
     setFeedbackById({});
     setFinished(false);
     setDeckKey((k) => k + 1);
-  }, []);
+  }, [resetUndoHistory]);
 
   const handleNextGroup = useCallback(() => {
     if (!nextList) return;
@@ -477,8 +512,10 @@ export default function StudySessionScreen() {
   );
 
   const handleFeedback = useCallback(
-    async (item: SessionWordItem, feedback: StudyFeedback) => {
-      const nextMap: FeedbackMap = { ...feedbackById, [item.word.id]: feedback };
+    async (item: SessionWordItem, feedback: StudyFeedback, itemIndex: number) => {
+      const prevFeedback = feedbackByIdRef.current[item.word.id];
+      const nextMap: FeedbackMap = { ...feedbackByIdRef.current, [item.word.id]: feedback };
+      feedbackByIdRef.current = nextMap;
       setFeedbackById(nextMap);
 
       if (item.listId) {
@@ -490,36 +527,112 @@ export default function StudySessionScreen() {
         });
       }
 
-      const curr = await getOrCreateWordProgress(item.word.id);
-      const resultKind =
-        feedback === 'mastered'
-          ? 'mastered'
-          : feedback === 'know'
-            ? 'know'
-            : feedback === 'fuzzy'
-              ? 'fuzzy'
-              : 'unfamiliar';
-      const patch = ebbinghausScheduler.calculateNextReview(curr, resultKind, todayDateKey());
-      const { unfamiliarCount: _skipUnfam, unfamiliarUpdatedAt: _skipUnfamTs, ...currRest } = curr;
-      await upsertWordProgress({
-        ...(patch.colorTag === 'mastered_green' ? curr : currRest),
-        ...patch,
-        lastStudiedAt: Date.now(),
-        lastPracticeMode: 'zh_to_en_flashcard',
+      // 串行记录旧进度并落库新进度，确保点击「上一张」可以 100% 无损回滚（含熟词移除）
+      let resolvePrevProgress!: (p: WordStudyProgress) => void;
+      const prevProgressPromise = new Promise<WordStudyProgress>((resolve) => {
+        resolvePrevProgress = resolve;
       });
+      undoStackRef.current.push({
+        item,
+        index: itemIndex,
+        feedback,
+        prevFeedback,
+        prevProgressPromise,
+      });
+      setCanGoPrevious(true);
+
+      const writeTask = progressOpChainRef.current.then(async () => {
+        const curr = await getOrCreateWordProgress(item.word.id);
+        resolvePrevProgress({ ...curr });
+        const resultKind =
+          feedback === 'mastered'
+            ? 'mastered'
+            : feedback === 'know'
+              ? 'know'
+              : feedback === 'fuzzy'
+                ? 'fuzzy'
+                : 'unfamiliar';
+        const patch = ebbinghausScheduler.calculateNextReview(curr, resultKind, todayDateKey());
+        const { unfamiliarCount: _skipUnfam, unfamiliarUpdatedAt: _skipUnfamTs, ...currRest } = curr;
+        await upsertWordProgress({
+          ...(patch.colorTag === 'mastered_green' ? curr : currRest),
+          ...patch,
+          lastStudiedAt: Date.now(),
+          lastPracticeMode: 'zh_to_en_flashcard',
+        });
+        void eventBus.emit('word:reviewed', {
+          wordId: item.word.id,
+          isCorrect: feedback === 'know' || feedback === 'mastered',
+          mode: 'zh_to_en_flashcard',
+        });
+      });
+      progressOpChainRef.current = writeTask.catch(() => undefined);
 
       const studiedCount = Object.keys(nextMap).length;
-      if (deckItems.length > 0 && studiedCount >= deckItems.length) {
-        hapticSuccess();
-        setFinished(true);
-        void eventBus.emit('session:finished', {
-          studiedCount,
-          date: todayDateKey(),
-        });
+      if (deckItems.length > 0 && itemIndex + 1 >= deckItems.length) {
+        if (finishTimerRef.current) clearTimeout(finishTimerRef.current);
+        finishTimerRef.current = setTimeout(() => {
+          finishTimerRef.current = null;
+          hapticSuccess();
+          setFinished(true);
+          void eventBus.emit('session:finished', {
+            studiedCount,
+            date: todayDateKey(),
+          });
+        }, 270);
       }
+
+      await writeTask;
     },
-    [deckItems.length, feedbackById]
+    [deckItems.length]
   );
+
+  // 返回上一张卡片（完整回滚 SQLite 学习进度与不熟度，支持撤回「熟词移除」）
+  const handleUndoPrevious = useCallback(() => {
+    const entry = undoStackRef.current.pop();
+    if (!entry) return;
+    if (finishTimerRef.current) {
+      clearTimeout(finishTimerRef.current);
+      finishTimerRef.current = null;
+    }
+    setCanGoPrevious(undoStackRef.current.length > 0);
+    setFinished(false);
+
+    const nextMap: FeedbackMap = { ...feedbackByIdRef.current };
+    if (entry.prevFeedback === undefined) {
+      delete nextMap[entry.item.word.id];
+    } else {
+      nextMap[entry.item.word.id] = entry.prevFeedback;
+    }
+    feedbackByIdRef.current = nextMap;
+    setFeedbackById(nextMap);
+
+    setUndoRequest((prev) => ({
+      seq: (prev?.seq ?? 0) + 1,
+      targetIndex: entry.index,
+      fromDirection: exitDirectionForFeedback(entry.feedback),
+    }));
+
+    showToast(
+      entry.feedback === 'mastered'
+        ? `已撤回「${entry.item.word.spelling}」的熟词移除`
+        : `已返回上一张：${entry.item.word.spelling}`
+    );
+
+    const rollbackTask = progressOpChainRef.current.then(async () => {
+      const prevProg = await entry.prevProgressPromise;
+      await upsertWordProgress({
+        ...prevProg,
+        updatedAt: Date.now(),
+      });
+      void eventBus.emit('word:reviewed', {
+        wordId: entry.item.word.id,
+        isCorrect: prevProg.colorTag === 'known_blue' || prevProg.colorTag === 'mastered_green',
+        mode: 'zh_to_en_flashcard_undo',
+      });
+    });
+    progressOpChainRef.current = rollbackTask.catch(() => undefined);
+  }, [showToast]);
 
   const handleOpenDetail = useCallback(
     (item: SessionWordItem) => {
@@ -729,9 +842,18 @@ export default function StudySessionScreen() {
               ) : null}
             </View>
 
-            <Pressable hitSlop={8} style={styles.doneLink} onPress={handleClose}>
-              <Text style={{ color: theme.accent, fontSize: 15, fontWeight: '600' }}>完成</Text>
-            </Pressable>
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 22, marginTop: 14 }}>
+              {canGoPrevious ? (
+                <Pressable hitSlop={8} style={styles.doneLink} onPress={handleUndoPrevious}>
+                  <Text style={{ color: theme.textSecondary, fontSize: 14.5, fontWeight: '600' }}>
+                    ‹ 返回上一张
+                  </Text>
+                </Pressable>
+              ) : null}
+              <Pressable hitSlop={8} style={styles.doneLink} onPress={handleClose}>
+                <Text style={{ color: theme.accent, fontSize: 15, fontWeight: '600' }}>完成</Text>
+              </Pressable>
+            </View>
           </View>
         </View>
       ) : (
@@ -745,8 +867,11 @@ export default function StudySessionScreen() {
           modeSwitchSeq={modeSwitchSeq}
           shuffleSeq={shuffleSeq}
           hideProgressBar
+          canGoPrevious={canGoPrevious}
+          undoRequest={undoRequest}
           onSpeak={handleSpeak}
-          onFeedback={(item, fb) => void handleFeedback(item, fb)}
+          onFeedback={(item, fb, idx) => void handleFeedback(item, fb, idx)}
+          onUndoPrevious={handleUndoPrevious}
           onOpenDetail={handleOpenDetail}
         />
       )}

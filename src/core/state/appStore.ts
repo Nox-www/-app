@@ -22,6 +22,7 @@ import {
   listWordBooks,
   seedBuiltinWordBooks,
 } from '../database/repositories';
+import { maybeSeedWebDemoUser } from '../database/webDemoSeeder';
 import {
   DEFAULT_DAILY_NEW_LIST_QUOTA,
   getTomorrowExtraWordCount,
@@ -268,8 +269,15 @@ export const useAppStore = create<AppStoreState>()((set, get) => ({
           allBooks.find((b) => b.id === 'book_cet4_core') ?? allBooks[0] ?? null;
         nextSettings.activeBookId = preferred ? preferred.id : null;
         // 立刻落盘默认选中词书，确保外部 AI Skill 与跨页面读库时永不出现「未选词书」
-        persistSettings(nextSettings);
+        await PluginKVStore.set(CORE_PLUGIN_ID, SETTINGS_KV_KEY, nextSettings);
       }
+
+      // 仅 Web 端带 `?demo=1` 时自动灌注「5 天真实用户」全功能演示数据（原生 App 零执行）
+      const seededDemo = await maybeSeedWebDemoUser(nextSettings.activeBookId);
+      if (seededDemo) {
+        await loadActiveReviewOffsets();
+      }
+
       set({ settings: nextSettings });
       void syncDailyReminders(nextSettings.reminderEnabled, nextSettings.reminderTimes);
       await useUserContentStore.getState().hydrate();

@@ -33,7 +33,7 @@ import { useAppTheme } from '@core/state/appStore';
 import { floatingShadow, radius } from '@core/theme/theme';
 
 import { hapticSelection } from './haptics';
-import { usePortal } from './PortalHost';
+import { usePortal, type PortalAnchorRect } from './PortalHost';
 
 export interface CapsuleExpandOption {
   id: string;
@@ -62,13 +62,6 @@ export interface CapsuleExpandProps {
   onOpenChange?: (open: boolean) => void;
   closeOnSelect?: boolean;
   gap?: number;
-}
-
-interface AnchorRect {
-  x: number;
-  y: number;
-  width: number;
-  height: number;
 }
 
 /** 方向性自然平滑滑入容器（无弹性过冲、无放大缩小） */
@@ -142,7 +135,7 @@ export function CapsuleExpand({
 
   const triggerRef = useRef<any>(null);
   const [open, setOpen] = useState(false);
-  const [rect, setRect] = useState<AnchorRect | null>(null);
+  const [rect, setRect] = useState<PortalAnchorRect | null>(null);
 
   const close = useCallback(() => {
     setOpen(false);
@@ -158,22 +151,13 @@ export function CapsuleExpand({
     const node = triggerRef.current;
     if (!node) return;
 
-    const applyRect = (x: number, y: number, width: number, height: number) => {
+    portal.measureAnchor(node, (measured) => {
       hapticSelection();
-      setRect({ x, y, width, height });
+      setRect(measured);
       setOpen(true);
       portal.claimActiveExpand(portalKey, close);
       onOpenChange?.(true);
-    };
-
-    if (typeof node.measureInWindow === 'function') {
-      node.measureInWindow((x: number, y: number, width: number, height: number) => {
-        applyRect(x, y, width, height);
-      });
-    } else if (typeof node.getBoundingClientRect === 'function') {
-      const r = node.getBoundingClientRect();
-      applyRect(r.left, r.top, r.width, r.height);
-    }
+    });
   }, [close, onOpenChange, open, portal, portalKey]);
 
   useEffect(() => {
@@ -198,7 +182,11 @@ export function CapsuleExpand({
       return;
     }
 
-    const screen = Dimensions.get('window');
+    const win = Dimensions.get('window');
+    const screen = {
+      width: rect.hostWidth > 0 ? rect.hostWidth : win.width,
+      height: rect.hostHeight > 0 ? rect.hostHeight : win.height,
+    };
     const centerY = rect.y + rect.height / 2;
     const topY = Math.round(centerY - capsuleHeight / 2);
     const shadow = floatingShadow(theme);

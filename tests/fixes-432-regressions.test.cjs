@@ -14,6 +14,7 @@ function loadTsModule(relPath, mockRequire) {
     compilerOptions: {
       module: ts.ModuleKind.CommonJS,
       target: ts.ScriptTarget.ES2022,
+      jsx: ts.JsxEmit.React,
       esModuleInterop: true,
     },
     fileName: fullPath,
@@ -625,6 +626,419 @@ test('AudioService synthesizes valid crisp mechanical clicks and refined chimes,
   assert.match(choiceSrc, /bottomLeftGroup[\s\S]*上一题/, 'Choice ‹ 上一题 button must live in bottom-left bar');
   assert.doesNotMatch(choiceSrc, /styles\.topLeft[\s\S]*?prevWordPill[\s\S]*?styles\.topRight/, 'Choice top bar should not render ‹ 上一题');
   assert.match(choiceSrc, /答对了 · 精准掌握/);
+});
+
+// ==========================================================
+// 7. 精听纯文本流式 WAV 音轨对齐修复、长视频零卡顿/原样还原/卡片放大动画、紧凑分栏诊断报告
+// ==========================================================
+
+test('decodeWavPcmSpeechBounds handles streaming WAV headers (0xFFFFFFFF data size) without 4x MP3 fallback drift', async () => {
+  const trackMod = loadTsModule('src/features/ext-miraa-studio/audioTrackStore.ts', (spec) => {
+    if (spec === 'react-native') return { Platform: { OS: 'android' } };
+    if (spec === 'expo-file-system') return { Directory: class {}, File: class {}, Paths: {} };
+    return {};
+  });
+
+  // 构造 3.0 秒 24kHz 16-bit mono WAV，刻意将 data chunk size 写成 0xFFFFFFFF（模拟阿里云百炼/Android TTS 流式头）
+  const sampleRate = 24000;
+  const totalFrames = sampleRate * 3;
+  const pcmBytes = totalFrames * 2;
+  const buf = new ArrayBuffer(44 + pcmBytes);
+  const view = new DataView(buf);
+  const writeAscii = (off, s) => {
+    for (let i = 0; i < s.length; i += 1) view.setUint8(off + i, s.charCodeAt(i));
+  };
+  writeAscii(0, 'RIFF');
+  view.setUint32(4, 0xffffffff, true);
+  writeAscii(8, 'WAVE');
+  writeAscii(12, 'fmt ');
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true);
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  writeAscii(36, 'data');
+  view.setUint32(40, 0xffffffff, true);
+
+  // 在 0.2s ~ 2.7s 之间写入真实正弦发声能量，模拟开口与尾音静音
+  for (let i = Math.round(sampleRate * 0.2); i < Math.round(sampleRate * 2.7); i += 1) {
+    view.setInt16(44 + i * 2, Math.round(Math.sin(i * 0.05) * 14000), true);
+  }
+
+  const parsed = trackMod.decodeWavPcmSpeechBounds(buf);
+  assert.ok(parsed, 'Streaming WAV with 0xFFFFFFFF data size must still parse cleanly');
+  assert.equal(parsed.durationMs, 3000, 'Must recover exact 3000ms duration instead of 12000ms MP3 rough estimate');
+  assert.ok(parsed.islands[0].startMs >= 180 && parsed.islands[0].startMs <= 240, 'Should detect ~200ms speech start');
+  assert.ok(parsed.islands[0].endMs >= 2650 && parsed.islands[0].endMs <= 2760, 'Should detect ~2700ms speech end');
+
+  // isTimelineSaneForDuration 必须拒绝 4x 错位时间轴和跨句累计偏移，接受正常时间轴
+  assert.equal(
+    trackMod.isTimelineSaneForDuration(
+      [
+        { startMs: 120, endMs: 4200 },
+        { startMs: 4200, endMs: 12000 },
+      ],
+      2,
+      3000
+    ),
+    false,
+    '4x stretched timeline must be rejected for self-healing'
+  );
+  assert.equal(
+    trackMod.isTimelineSaneForDuration(
+      [
+        { startMs: 13500, endMs: 15000 },
+        { startMs: 15000, endMs: 16500 },
+      ],
+      2,
+      3000
+    ),
+    false,
+    'Cumulative multi-cue offset timeline must be rejected'
+  );
+  assert.equal(
+    trackMod.isTimelineSaneForDuration(
+      [
+        { startMs: 180, endMs: 1450 },
+        { startMs: 1450, endMs: 2820 },
+      ],
+      2,
+      3000
+    ),
+    true,
+    'Well-calibrated cue-relative timeline must pass'
+  );
+
+  const engineSrc = readFileSync(path.join(ROOT, 'src/features/ext-miraa-studio/engine.ts'), 'utf8');
+  assert.match(engineSrc, /updateInterval:\s*50/, 'TTS player must poll at 50ms for crisp word sync');
+  assert.match(engineSrc, /syncTimelineWithRealDuration/, 'Playback must self-heal mismatched cached timelines');
+});
+
+test('Miraa reader virtualizes transcript with FlatList + exact UI restore + card zoom transition', () => {
+  const readerSrc = readFileSync(path.join(ROOT, 'src/features/ext-miraa-studio/MiraaReaderScreen.tsx'), 'utf8');
+  assert.match(readerSrc, /<FlatList/, 'Transcript must use virtualized FlatList to prevent 18-min video entry lag');
+  assert.match(readerSrc, /React\.memo\(function MiraaCueItem/, 'Cue rows must be memoized');
+  assert.match(readerSrc, /registerReaderUiSnapshotGetter/, 'Reader must snapshot exact UI state on exit');
+  assert.match(readerSrc, /attemptRestoreInitialScroll/, 'Reader must immediately restore exact scroll position on entry');
+  assert.match(readerSrc, /applyPendingSeek/, 'VideoView must re-apply saved timestamp on sourceLoad');
+
+  const studioSrc = readFileSync(path.join(ROOT, 'src/features/ext-miraa-studio/MiraaStudioScreen.tsx'), 'utf8');
+  assert.match(studioSrc, /handleOpenEpisodeFromCard/, 'Opening card must measure card origin for zoom animation');
+  assert.match(studioSrc, /handleAnimatedCloseEpisode/, 'Closing reader must animate smoothly back to card');
+  assert.match(studioSrc, /readerOverlay/, 'Reader must expand in an animated overlay above library');
+});
+
+test('Miraa keeps the tapped cover on screen until expansion and reader layout both finish', async () => {
+  const rect = { x: 204, y: 401, width: 168, height: 164, hostWidth: 390, hostHeight: 844 };
+  const item = { id: 'article', title: 'Long article', cueCount: 300, durationMs: 0 };
+  const noop = () => {};
+  const frames = [];
+  const animations = [];
+  let cover, back, opens = 0, closes = 0;
+  const studio = {
+    episode: null, episodes: [item], pendingImport: null,
+    openEpisode: async () => { opens++; studio.episode = item; return true; },
+    closeEpisode: () => { closes++; studio.episode = null; },
+  };
+  const portal = {
+    measureAnchor: (_, done, opts) => { assert.ok(opts.includeScrollOffset); done(rect); },
+    mount: (_, node) => { cover = node; },
+    unmount: () => { cover = null; },
+  };
+  const slots = [];
+  let cursor;
+  function useRef(initial) {
+    return slots[cursor++] ??= { current: initial };
+  }
+  const react = {
+    createElement: (type, props, ...children) => ({ type, props, children: children.flat() }),
+    useMemo: fn => fn(), useCallback: fn => fn, useEffect: noop, useId: () => 'zoom', useRef,
+    useState: initial => {
+      const slot = useRef(initial);
+      return [slot.current, next => { slot.current = next; }];
+    },
+  };
+  const mocks = {
+    react,
+    'react-native': {
+      StyleSheet: { create: s => s }, View: 'View', Pressable: 'Pressable',
+      BackHandler: { addEventListener: (_, cb) => { back = cb; } },
+    },
+    'react-native-reanimated': {
+      Easing: { bezier: noop, out: noop },
+      useSharedValue: value => useRef({ value }).current,
+      useAnimatedStyle: fn => fn,
+      withTiming: (to, options, finish) => { animations.push({ to, finish }); return to; },
+    },
+    'react-native-worklets': { scheduleOnRN: fn => fn() },
+    'expo-router': { useFocusEffect: fn => fn(), useRouter: () => ({}) },
+    '@core/state/appStore': { useAppTheme: () => ({ semantic: new Proxy({}, { get: () => ({}) }) }) },
+    '@core/theme/theme': { radius: { lg: 18 }, floatingShadow: noop },
+    './MiraaReaderScreen': { MiraaReaderScreen: 'Reader' },
+    './useMiraaStudio': { useMiraaStudio: () => studio },
+  };
+  const resolve = spec => mocks[spec] ?? {};
+  const flip = loadTsModule('src/core/ui/CardExpandTransition.tsx', resolve);
+  mocks['@core/ui'] = { ...flip, usePortal: () => portal, hapticSelection: noop };
+  const { MiraaStudioScreen } = loadTsModule('src/features/ext-miraa-studio/MiraaStudioScreen.tsx', resolve);
+  const render = () => { cursor = 0; return MiraaStudioScreen(); };
+  function find(node, predicate) {
+    if (!node?.children) return;
+    if (predicate(node)) return node;
+    for (const child of node.children) {
+      const found = find(child, predicate);
+      if (found) return found;
+    }
+  }
+  const getReader = () => find(render(), n => n.children.some(c => c?.type === 'Reader'));
+  const press = () => {
+    const card = find(render(), n => n.props?.key === item.id);
+    card.props.ref({});
+    card.children[0].props.onPress();
+  };
+  const finishNext = to => {
+    const anim = animations.shift();
+    assert.equal(anim.to, to);
+    anim.finish(true);
+  };
+  const oldFrame = global.requestAnimationFrame;
+  global.requestAnimationFrame = fn => frames.push(fn);
+  try {
+    press();
+    press();
+    assert.equal(opens, 0);
+    const overlay = cover.type(cover.props);
+    const surface = () => overlay.children[1].props.style.at(-1)().transform;
+    const [{translateX}, {translateY}, {scaleX}, {scaleY}] = surface();
+    assert.equal(translateX + 195, rect.x + rect.width / 2);
+    assert.equal(translateY + 422, rect.y + rect.height / 2);
+    assert.ok(Math.abs(scaleX * 390 - rect.width) < 1e-6);
+    assert.ok(Math.abs(scaleY * 844 - rect.height) < 1e-6);
+    overlay.props.onLayout();
+    frames.shift()();
+    await Promise.resolve();
+    assert.equal(opens, 1);
+    assert.equal(getReader(), undefined, 'Fast cached article must not cover an unfinished animation');
+    finishNext(1);
+    assert.deepEqual(surface(), [{translateX: 0}, {translateY: 0}, {scaleX: 1}, {scaleY: 1}]);
+    assert.ok(cover);
+    getReader().props.onLayout();
+    finishNext(0);
+    assert.equal(cover, null);
+    back();
+    cover.props.onReady();
+    finishNext(1);
+    assert.equal(closes, 1);
+    finishNext(0);
+    assert.equal(cover, null);
+    press();
+    cover.props.onReady();
+    back();
+    frames.shift()();
+    finishNext(1); // A late completion cannot remount a cancelled reader.
+    finishNext(0);
+    assert.equal(opens, 1);
+    assert.equal(getReader(), undefined);
+    assert.equal(cover, null);
+
+    // Slow storage keeps the cover visible after the motion ends.
+    let resolveOpen;
+    studio.openEpisode = () => new Promise(resolve => { resolveOpen = resolve; });
+    press();
+    cover.props.onReady();
+    frames.shift()();
+    finishNext(1);
+    assert.equal(getReader(), undefined);
+    assert.ok(cover);
+    studio.episode = item;
+    resolveOpen(true);
+    await Promise.resolve();
+    getReader().props.onLayout();
+    finishNext(0);
+    back();
+    cover.props.onReady();
+    finishNext(1);
+    finishNext(0);
+
+    // A missing article must release the overlay and leave the library accessible.
+    studio.openEpisode = async () => false;
+    press();
+    cover.props.onReady();
+    frames.shift()();
+    await Promise.resolve();
+    finishNext(1);
+    finishNext(0);
+    assert.equal(cover, null);
+    assert.equal(getReader(), undefined);
+  } finally {
+    if (oldFrame) global.requestAnimationFrame = oldFrame;
+    else delete global.requestAnimationFrame;
+  }
+});
+
+test('QuizAnalysisReportView provides clean prose formatting, collapsible weakness accordions, and 3-tab layout', () => {
+  const reportSrc = readFileSync(path.join(ROOT, 'src/features/ext-quiz-center/QuizAnalysisReportView.tsx'), 'utf8');
+  assert.match(reportSrc, /segmentBar/, 'Report must organize content with a compact segmented tab switcher');
+  assert.match(reportSrc, /主要失分点/, 'Weak patterns must render as collapsible accordion rows');
+  assert.match(reportSrc, /cleanAiProseForDisplay/, 'Report must humanize raw protocol keys in AI prose');
+  assert.match(reportSrc, /splitWeakPatternItem/, 'Report must split dense weakness paragraphs into headline + expandable detail');
+  assert.match(reportSrc, /renderInteractiveStory/, 'Short story tab must highlight wrong words for tap-to-pronounce');
+
+  const viewMod = loadTsModule('src/features/ext-quiz-center/QuizAnalysisReportView.tsx', (spec) => {
+    if (spec === 'react') return { default: { memo: (x) => x }, useCallback: () => () => {}, useEffect: () => {}, useMemo: (f) => f(), useState: (v) => [v, () => {}] };
+    if (spec === 'react-native') return { ActivityIndicator: 'V', Pressable: 'V', ScrollView: 'V', StyleSheet: { create: (s) => s, hairlineWidth: 1 }, Text: 'V', View: 'V' };
+    if (spec === 'expo-router') return { useRouter: () => ({ push: () => {} }) };
+    if (spec.startsWith('@core/') || spec.startsWith('@features/') || spec.startsWith('./')) {
+      return { radius: { pill: 99, lg: 16, md: 12, sm: 8 } };
+    }
+    return {};
+  });
+
+  const cleaned = viewMod.cleanAiProseForDisplay(
+    '这是一次普通拼写测验(quiz_kind=normal，来源AI推荐)。word_traces显示：active为audio_hint_correct。batch_lookup_words为空。本次请求的options.generate_audio含review_mix_mp3，review_mix_audio_path留空。'
+  );
+  assert.doesNotMatch(cleaned, /word_traces|audio_hint_correct|batch_lookup_words|review_mix_audio_path/);
+  assert.match(cleaned, /答题轨迹/);
+  assert.match(cleaned, /听音后拼对/);
+
+  const weak = viewMod.splitWeakPatternItem(
+    '只写出开头或单个字母就提交。schedule 听音1次后只写了「s」，properly 只写「e」。'
+  );
+  assert.equal(weak.title, '只写出开头或单个字母就提交');
+  assert.match(weak.detail, /schedule/);
+
+  const bullets = viewMod.splitPlanBullets('先重测 schedule 和 gradually。再对比 efficient 与 effectively。三天后抽查。');
+  assert.equal(bullets.length, 3);
+});
+
+// ==========================================================
+// 8. 物理 3D 悬浮闪卡：渐进阻力、360° 悬浮、过阈值翻面、方向飞出、未翻面停 1s、圆形熟词确认与撤回回滚
+// ==========================================================
+
+test('flashcard faces stay coplanar and switch visibility once at each edge', () => {
+  const { computeFlashcardPlanes } = loadTsModule('src/features/core-study/flashcardPhysics.ts', () => ({}));
+  const { zh, en } = computeFlashcardPlanes(55, -22, 1);
+  assert.deepEqual(zh.transform, [
+    { perspective: 1400 }, { rotateZ: '1deg' }, { rotateX: '-22deg' }, { rotateY: '55deg' },
+  ]);
+  assert.deepEqual(en.transform, [...zh.transform.slice(0, 3), { rotateY: '235deg' }]);
+  for (const angle of [-180, -91, -90, -89, 0, 89, 90, 91, 180, 270, 360, 540]) {
+    const faces = computeFlashcardPlanes(angle, 0, 13);
+    assert.equal(faces.zh.opacity + faces.en.opacity, 1);
+    if (Math.abs(angle) % 180 === 90) assert.ok(Math.abs(faces.matte.opacity - 0.14) < 1e-9);
+    if (Math.abs(angle) % 180 === 0) assert.equal(faces.en.opacity, Math.abs(angle) % 360 === 180 ? 1 : 0);
+  }
+});
+
+test('fixed light casts a wider, softer penumbra at the lifted edge of the flashcard', () => {
+  const { computeGroundShadow, projectShadowRay, SHADOW_RAYS } =
+    loadTsModule('src/features/core-study/flashcardShadow.ts', () => ({}));
+  const rest = computeGroundShadow(340, 382, 0, 0, 0, 1, 1400);
+  const lift = computeGroundShadow(340, 382, 0, 0, 0, 1.024, 1400);
+  const light = SHADOW_RAYS[0];
+  const center = (p) => projectShadowRay(p, light.x, light.y);
+  assert.ok(center(rest).centerX > 0 && center(lift).centerY > center(rest).centerY);
+  assert.ok(lift.density < rest.density);
+
+  for (const angle of [-55, 55]) {
+    const p = computeGroundShadow(340, 382, angle, 28, 1, 1.024, 1400);
+    const ys = (x, y) => SHADOW_RAYS.map(ray => {
+      const s = projectShadowRay(p, ray.x, ray.y);
+      return s.centerY + x * s.uy + y * s.vy;
+    });
+    const spread = values => Math.max(...values) - Math.min(...values);
+    const highX = -Math.sign(angle) * p.halfW;
+    const near = ys(-highX, -p.halfH);
+    const far = ys(highX, p.halfH);
+    assert.ok(spread(far) > 3 * spread(near), 'High corner must cast a softer shadow');
+    assert.ok(near[0] > (-highX * p.uy - p.halfH * p.vy) * p.scale, 'Low corner stays above board');
+    assert.ok(far[0] > (highX * p.uy + p.halfH * p.vy) * p.scale + 50, 'High corner projects farther');
+  }
+});
+
+test('ground shadow survives edge-on flips and keeps the same footprint after a half turn', () => {
+  const { computeGroundShadow, projectShadowRay, groundShadowPath, SHADOW_RAYS } =
+    loadTsModule('src/features/core-study/flashcardShadow.ts', () => ({}));
+  const pose = angle => computeGroundShadow(320, 360, angle, 0, 0, 1, 1400);
+  const edge = pose(90);
+  const { x, y } = SHADOW_RAYS[0];
+  assert.ok(Math.abs(edge.ux) < 1e-9);
+  assert.ok(Math.abs(projectShadowRay(edge, x, y).ux) * 320 > 25, 'Slanted rays still hit the board');
+  for (const angle of [-270, -90, 0, 45, 89.99, 90, 90.01, 180, 270, 360, 540]) {
+    const a = pose(angle);
+    const b = pose(angle + 180);
+    for (const ray of SHADOW_RAYS) {
+      const u = projectShadowRay(a, ray.x, ray.y);
+      const v = projectShadowRay(b, ray.x, ray.y);
+      assert.ok(Math.abs(u.centerX - v.centerX) < 1e-9 && Math.abs(u.centerY - v.centerY) < 1e-9);
+      assert.ok(Math.abs(u.ux + v.ux) < 1e-9 && Math.abs(u.uy + v.uy) < 1e-9);
+      assert.ok(Math.abs(u.vx - v.vx) < 1e-9 && Math.abs(u.vy - v.vy) < 1e-9);
+      assert.match(groundShadowPath(a, ray.x, ray.y), /^M[-0-9 LQ]+Z$/);
+    }
+  }
+});
+
+test('flashcardPhysics enforces nonlinear resistance, threshold flip, and directional exits', () => {
+  const phys = loadTsModule('src/features/core-study/flashcardPhysics.ts', () => ({}));
+
+  // 渐进阻尼：位移翻倍时增量明显递减，绝不超过极限值
+  const s1 = phys.computeHoverTransform(60, 0, 320);
+  const s2 = phys.computeHoverTransform(120, 0, 320);
+  const s4 = phys.computeHoverTransform(400, 0, 320);
+  assert.ok(s1.dragRotateYDeg > 0 && s2.dragRotateYDeg > s1.dragRotateYDeg);
+  assert.ok(
+    s2.dragRotateYDeg - s1.dragRotateYDeg < s1.dragRotateYDeg,
+    'Marginal rotation must decrease as resistance builds'
+  );
+  assert.ok(s4.dragRotateYDeg < 152, 'Rotation must asymptotically stay below limit');
+
+  // 360° 垂直俯仰与更大上下拖动自由度
+  const vUp = phys.computeHoverTransform(0, -140, 320);
+  assert.ok(vUp.tiltRotateXDeg > 20 && vUp.tiltRotateXDeg < 49, 'Upward drag tilts top edge away with generous range and resistance');
+  assert.ok(Math.abs(vUp.hoverTranslateY) > 25 && Math.abs(vUp.hoverTranslateY) < 53, 'Vertical drag amplitude must be noticeably responsive');
+  assert.ok(vUp.hoverScale > 1 && vUp.hoverScale <= 1.036, 'Card subtly floats upward on grab');
+  assert.ok(vUp.sheenOpacity > 0, 'Specular sheen activates with 3D tilt');
+
+  // 过临界角松手自动翻面，未过阈值弹性归位
+  assert.equal(phys.resolveDragFlipDirection(20, 0), 0, 'Small slow drag must spring back');
+  assert.equal(phys.resolveDragFlipDirection(50, 0), 1, 'Crossing +46deg commits clockwise flip');
+  assert.equal(phys.resolveDragFlipDirection(-50, 0), -1, 'Crossing -46deg commits counterclockwise flip');
+  assert.equal(phys.resolveDragFlipDirection(18, 0.7), 1, 'Brisk flick past 15deg commits flip');
+  assert.equal(phys.resolveDragFlipDirection(18, -0.7), 0, 'Conflicting flick direction springs back');
+
+  // 分类对应物理飞出方向：不熟/模糊向左，认识向右，熟词向上
+  assert.equal(phys.exitDirectionForFeedback('unfamiliar'), 'left');
+  assert.equal(phys.exitDirectionForFeedback('fuzzy'), 'left');
+  assert.equal(phys.exitDirectionForFeedback('know'), 'right');
+  assert.equal(phys.exitDirectionForFeedback('mastered'), 'up');
+  assert.equal(phys.UNFLIPPED_AUTO_FLIP_PAUSE_MS, 1000);
+
+  const viewSrc = readFileSync(path.join(ROOT, 'src/features/core-study/ZhToEnFlashcardView.tsx'), 'utf8');
+  assert.match(viewSrc, /styles\.stage, stageAnimStyle[\s\S]*<FlashcardGroundShadow[\s\S]*zhFaceAnimStyle/, 'Shadow travels behind the faces during exit and undo');
+  const shadowSrc = readFileSync(path.join(ROOT, 'src/features/core-study/FlashcardGroundShadow.tsx'), 'utf8');
+  assert.doesNotMatch(shadowSrc, /\b(?:elevation|perspective|rotateX|rotateY|backfaceVisibility):/, 'Ground must stay flat');
+  assert.doesNotMatch(viewSrc, /borderBottomWidth:\s*[2-9]/, 'Card face must not draw a fake thick bottom line');
+  assert.doesNotMatch(viewSrc, /拖动 360° 悬浮翻转/, 'Bottom flip instruction text must be removed');
+  assert.doesNotMatch(viewSrc, /elevation:\s*\d/, '3D-rotated card faces must NOT use Android elevation to avoid shadow triangle tearing');
+  assert.match(viewSrc, /SHUFFLE_SPIN_MS \* 0\.5/, 'Shuffle must perform 360-degree spin and swap words mid-spin');
+  assert.match(viewSrc, /masteredCircleBtn/, 'Mastered button must be a compact circle above bottom row right');
+  assert.match(viewSrc, /是否标记为熟词并移除？/, 'Mastered button must require confirmation dialog');
+  assert.match(viewSrc, /UNFLIPPED_AUTO_FLIP_PAUSE_MS/, 'Unflipped card must auto-flip and pause 1s before exit');
+  assert.match(viewSrc, /prevCardPill/, 'Flashcard must expose ‹ 上一张 button');
+
+  const portalSrc = readFileSync(path.join(ROOT, 'src/core/ui/PortalHost.tsx'), 'utf8');
+  assert.match(portalSrc, /measureAnchor/, 'PortalHost must measure anchors relative to its own root to eliminate Android status-bar drift');
+
+  const studioSrc = readFileSync(path.join(ROOT, 'src/features/ext-miraa-studio/MiraaStudioScreen.tsx'), 'utf8');
+  assert.match(studioSrc, /computeFlipCardTransform/, 'Miraa must use pure-GPU FLIP card transform instead of per-frame layout animation');
+  assert.match(studioSrc, /readerContentMounted && episode !== null/, 'Both article data and the completed zoom are required to show the reader');
+
+  const sessionSrc = readFileSync(path.join(ROOT, 'app/study/session.tsx'), 'utf8');
+  assert.match(sessionSrc, /handleUndoPrevious/, 'Session must support full undo rollback');
+  assert.match(sessionSrc, /prevProgressPromise/, 'Undo must restore prior SQLite WordStudyProgress including mastered');
+  assert.match(sessionSrc, /已撤回/, 'Undoing mastered removal must confirm rollback via toast');
 });
 
 
